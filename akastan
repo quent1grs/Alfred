@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Akastan — démarrage / arrêt à la demande. Rien ne tourne en dehors de `start`.
+#
+#   ./akastan start     Ollama (s'il ne tourne pas déjà) + backend
+#   ./akastan app       ouvre l'app desktop (démarre le backend si besoin)
+#   ./akastan stop      arrête tout ce qu'Akastan a lancé
+#   ./akastan status    ce qui tourne
+#   ./akastan logs      suit les logs du backend
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+RUN="$ROOT/backend/data/run"
+LOGS="$ROOT/backend/data/logs"
+mkdir -p "$RUN" "$LOGS"
+
+alive() { [[ -f "$RUN/$1.pid" ]] && kill -0 "$(cat "$RUN/$1.pid")" 2>/dev/null; }
+port_up() { curl -sf -o /dev/null "$1"; }
+
+wait_for() {  # url, nom, secondes
+  for _ in $(seq 1 "$3"); do port_up "$1" && return 0; sleep 1; done
+  echo "✗ $2 ne répond pas — voir $LOGS/$2.log" >&2; return 1
+}
+
+start_ollama() {
+  if port_up http://127.0.0.1:11434/api/version; then
+    echo "• Ollama déjà actif (lancé hors Akastan, laissé tel quel)"; return
+  fi
+  # OLLAMA_KEEP_ALIVE : le modèle quitte la RAM 2 min après le dernier appel
+  OLLAMA_KEEP_ALIVE=2m nohup ollama serve >"$LOGS/ollama.log" 2>&1 &
+  echo $! >"$RUN/ollama.pid"
+  wait_for http://127.0.0.1:11434/api/version ollama 20 && echo "✓ Ollama"
+}
+
+start_backend() {
+  if alive backend; then echo "• backend déjà actif"; return; fi
+  [[ -x "$ROOT/backend/.venv/bin/uvicorn" ]] || (cd "$ROOT/backend" && uv sync -q)
+  # uvicorn lancé directement (pas via `uv run`) : le PID enregistré est celui du serveur lui-même
+  (cd "$ROOT/backend" && nohup "$ROOT/backend/.venv/bin/uvicorn" main:api --host 127.0.0.1 --port 8310 \
+     >"$LOGS/backend.log" 2>&1 & echo $! >"$RUN/backend.pid")
+  wait_for http://127.0.0.1:8310/api/health backend 40 && echo "✓ backend → http://127.0.0.1:8310"
+}
+
+kill_tree() {  # arrête un processus et toute sa descendance (npm -> tauri -> next / fenêtre)
+  local pid=$1 child
+  for child in $(pgrep -P "$pid" 2>/dev/null); do kill_tree "$child"; done
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
+stop_one() {
+  local name=$1
+  if alive "$name"; then
+    local pid; pid=$(cat "$RUN/$name.pid")
+    kill_tree "$pid"
+    for _ in $(seq 1 10); do kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+    kill -KILL "$pid" 2>/dev/null || true
+    echo "✓ $name arrêté"
+  fi
+  rm -f "$RUN/$name.pid"
+}
+
+case "${1:-status}" in
+  start)
+    start_ollama
+    start_backend ;;
+  app)
+    start_ollama
+    start_backend
+    if alive app; then echo "• app déjà ouverte"; exit 0; fi
+    # le HUD reçoit le jeton d'API au lancement (variable d'environnement locale, jamais écrite ailleurs)
+    token="$(grep -E '^AKASTAN_API_TOKEN=' "$ROOT/backend/.env" | head -1 | cut -d= -f2- | sed 's/[[:space:]]*#.*//')"
+    (cd "$ROOT/frontend" && AKASTAN_HUD_TOKEN="$token" nohup npm run tauri dev >"$LOGS/app.log" 2>&1 & echo $! >"$RUN/app.pid")
+    echo "✓ app desktop en cours d'ouverture (1re fois : compilation ~1 min)" ;;
+  stop)
+    stop_one app
+    stop_one backend
+    stop_one ollama
+    echo "Tout est arrêté." ;;
+  status)
+    for n in ollama backend app; do
+      if alive "$n"; then echo "● $n (pid $(cat "$RUN/$n.pid"))"; else echo "○ $n"; fi
+    done
+    port_up http://127.0.0.1:11434/api/version && ! alive ollama && echo "  (Ollama tourne, lancé hors Akastan)"
+    true ;;
+  logs)
+    tail -f "$LOGS/backend.log" ;;
+  *)
+    sed -n '2,9p' "$0"; exit 1 ;;
+esac

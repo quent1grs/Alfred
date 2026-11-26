@@ -1,0 +1,10 @@
+{
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "/data/notes"],
+      "sensitivity": "SENSITIVE",
+      "autonomous_tools": ["read_file", "list_directory", "search_files"]
+    }
+  }
+}

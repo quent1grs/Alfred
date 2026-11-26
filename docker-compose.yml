@@ -1,0 +1,65 @@
+# Akastan — orchestration.
+# macOS : lance Ollama en natif (accélération Metal, impossible dans Docker) et garde
+#   AKASTAN_LOCAL_API_BASE=http://host.docker.internal:11434
+# Linux + GPU : `docker compose --profile ollama up -d` et AKASTAN_LOCAL_API_BASE=http://ollama:11434
+# Webhooks (GitHub / WhatsApp / Twilio) : `--profile tunnel` avec un Cloudflare Tunnel.
+
+services:
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      AKASTAN_DATABASE_URL: postgresql+asyncpg://akastan:${POSTGRES_PASSWORD:?}@postgres:5432/akastan
+      AKASTAN_TTS_URL: http://tts:8880/v1/audio/speech
+    volumes:
+      - ./backend/data:/app/data
+      - ./backend/mcp_servers.json:/app/mcp_servers.json:ro
+    ports:
+      - "127.0.0.1:8310:8000"   # jamais exposé sur le LAN ; l'extérieur passe par le tunnel
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: akastan
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: akastan
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U akastan"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  tts:
+    image: ghcr.io/remsky/kokoro-fastapi-cpu:latest
+    restart: unless-stopped
+
+  ollama:
+    profiles: ["ollama"]
+    image: ollama/ollama:latest
+    volumes:
+      - ollama:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: all, capabilities: [gpu]}]
+    restart: unless-stopped
+
+  tunnel:
+    profiles: ["tunnel"]
+    image: cloudflare/cloudflared:latest
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?}
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  ollama:
