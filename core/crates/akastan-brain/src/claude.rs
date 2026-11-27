@@ -45,6 +45,25 @@ pub fn find_claude() -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Fichier lisible par Monsieur seul (dossier temporaire 0700, fichier 0600), effacé avec la session.
+fn private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::io::Write;
+        if let Some(dir) = path.parent() {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| Error::Provider(e.to_string()))?;
+        }
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| Error::Provider(e.to_string()))?;
+        f.write_all(data).map_err(|e| Error::Provider(e.to_string()))
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows : le dossier temporaire du profil n'est lisible que par l'utilisateur
+        std::fs::write(path, data).map_err(|e| Error::Provider(e.to_string()))
+    }
+}
+
 impl ClaudeSession {
     pub async fn start(model: &str, system: &str, tools: ToolBox) -> Result<Self> {
         let claude = find_claude().ok_or_else(|| Error::Provider("programme « claude » introuvable".into()))?;
@@ -56,13 +75,21 @@ impl ClaudeSession {
             "env": {TOKEN_ENV: bridge.token},
         }}});
         let dir = tempfile::Builder::new().prefix("akastan-claude-").tempdir().map_err(|e| Error::Provider(e.to_string()))?;
+        // consignes (notes de Monsieur, agenda) et jeton du pont dans des fichiers privés, jamais sur la ligne de
+        // commande : `ps` montre les arguments de tous les processus
+        let system_file = dir.path().join("system.txt");
+        let mcp_file = dir.path().join("mcp.json");
+        private_file(&system_file, system.as_bytes())?;
+        private_file(&mcp_file, mcp.to_string().as_bytes())?;
         let mut child = Command::new(claude)
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
-            .args(["--model", model, "--system-prompt", system])
+            .args(["--model", model])
+            .arg("--system-prompt-file")
+            .arg(&system_file)
             .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
             .args(["--permission-mode", "dontAsk", "--allowedTools", "mcp__akastan", "--effort", "low"])
             .arg("--mcp-config")
-            .arg(mcp.to_string())
+            .arg(&mcp_file)
             .current_dir(dir.path())
             .env_remove("ANTHROPIC_API_KEY") // toujours l'abonnement, jamais une clé d'API traînant dans l'environnement
             .stdin(Stdio::piped())
