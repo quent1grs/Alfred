@@ -106,3 +106,71 @@ Reste connu :
 - Agenda du Mac (EventKit) écrit mais pas encore autorisé ni essayé.
 - ElevenLabs Scribe : option des réglages (Voix > Reconnaissance au téléphone), désactivée par défaut ; après la phrase secrète seulement, parole envoyée au fil de l'eau, repli sur Whisper local en cas de souci. Pas encore essayé en appel réel.
 - Écouteur de webhooks GitHub volontairement non lancé : il faudrait une adresse publique (tunnel), contraire au principe « pas de serveur ». Les notifications sont relevées toutes les 10 min.
+
+## 7. Noyau et clients (décidé le 27/11/2026)
+
+Alfred n'est plus lié à un seul ordinateur : un **noyau** toujours allumé fait le travail de fond, et un **client**
+sur chaque appareil affiche le HUD là où Monsieur se trouve. Même code Rust, deux exécutables.
+
+### Répartition
+
+| | Noyau (`akastand`) | Client (`akastan`) |
+|---|---|---|
+| Systèmes | macOS ou Linux (VPS ou machine à la maison) ; jamais Windows | macOS, Windows, Linux |
+| Rôle | connecteurs, Vigile (Ollama), cerveau et MCP distants, mémoire et journal, profils, appels Linphone/OVH (et leur transcription), voix ElevenLabs, rappels, briefing, débrief, secrets | HUD, confirmations, assistant de démarrage, réglages, carte des connexions, Alfred Medic ; micro et haut-parleur ; « Alfred », détection de voix, Smart Turn et **transcription** (la voix ne quitte pas l'appareil, seul le texte part au noyau) ; MCP qui ont besoin du poste (fichiers, applications) |
+| Données | base chiffrée, secrets (trousseau sur macOS ; sur Linux sans écran : coffre chiffré dont la clé vient de `systemd-creds` / TPM) | rien de sensible : clé d'appareil dans le trousseau du système, modèles vocaux |
+| Démarrage | service système (launchd, systemd) | à l'ouverture de session |
+
+Transcription sur le client : modèle choisi selon la machine (Whisper large-v3-turbo avec Metal, CUDA ou Vulkan ;
+modèle plus petit sur processeur seul ; Scribe en option). Les appels sont transcrits par le noyau (modèle adapté à
+sa machine, ou Scribe).
+
+### Liaison et sécurité
+
+- QUIC (`quinn` + rustls, Rust pur), authentification mutuelle ; protocole versionné (client trop ancien prévenu).
+- **Appairage** : le noyau affiche un code à 6 chiffres (ou un QR) ; l'appareil reçoit sa propre clé, révocable à
+  l'unité. Le premier appareil configure le noyau, les suivants le rejoignent.
+- Jamais exposé directement sur Internet : réseau local, et WireGuard / Tailscale depuis l'extérieur.
+- Secrets saisis sur le client, envoyés par la liaison chiffrée, gardés seulement sur le noyau ; jamais réaffichés.
+
+### Profils
+
+Chaque personne a son profil : surnom (« Monsieur », prénom…), mémoire, journal, connecteurs, appareils, lignes
+téléphoniques, phrase secrète. Base prévue par profil dès le départ ; un seul profil au début. (Reconnaissance du
+locuteur plus tard, pour savoir qui parle.)
+
+### Présence automatique
+
+Un client avec de l'activité récente (clavier, souris) = Monsieur est devant : le HUD et la voix vont sur cet
+appareil. Aucun client actif = absent : Alfred appelle. La case « À la maison » disparaît.
+
+### Assistant de démarrage (client)
+
+1. Appairage avec le noyau. 2. Profil et surnom. 3. Cerveau : abonnement Claude (jeton `claude setup-token` créé
+sur le poste et envoyé au noyau), passerelle d'IA, clé d'API, modèle sur serveur à soi — chacun **testé sur place**.
+4. Voix : ElevenLabs (clé, choix et écoute de la voix) ; voix locale seulement en secours (⚠️ exige espeak-ng, C).
+5. Reconnaissance : Whisper local adapté à la machine, ou Scribe. 6. Vérification par Alfred Medic, puis « Alfred
+est prêt ». Chaque étape se reprend depuis les réglages.
+
+### Réglages
+
+- **Carte des connexions** (GPUI natif) : noyau au centre ; cerveau, voix, reconnaissance, connecteurs, MCP, lignes
+  téléphoniques, appareils autour. Pour chacun : état, dernière activité, **où il tourne** (noyau / cet appareil),
+  badge **local / cloud**. Un clic ouvre son réglage ; « + » pour ajouter. Carte de l'état réel, pas un tableau blanc.
+- **Alfred Medic** : état de chaque service et latences mesurées — liaison client↔noyau, premier mot du cerveau,
+  première syllabe de la voix, transcription, Smart Turn, Ollama, SIP (OPTIONS Linphone, REGISTER OVH), dernier
+  relevé et erreurs de chaque connecteur, mémoire et disque du noyau ; historique court ; bouton « Diagnostiquer »
+  (les `selftest` actuels, lancés à distance).
+- Export chiffré de la base du noyau (changement de machine) ; mises à jour du noyau et des clients séparées.
+
+### Étapes
+
+| # | Étape | Terminé quand |
+|---|---|---|
+| 10 | Crate `akastan-proto` (messages noyau/client, versionnés) ; noyau sans interface ; client = interface + son ; les deux sur la même machine | même comportement qu'aujourd'hui, en deux processus |
+| 11 | Liaison QUIC, appairage par code, clés d'appareil, révocation | un deuxième appareil rejoint le noyau par code |
+| 12 | Profils (base, surnom, mémoire, phrase secrète par profil) | deux profils séparés sans fuite entre eux |
+| 13 | Son côté client : « Alfred », Smart Turn, transcription adaptée à la machine ; texte vers le noyau, voix vers le client | conversation complète depuis un client distant |
+| 14 | Présence automatique, HUD qui suit l'appareil actif | le HUD s'affiche sur l'appareil utilisé, l'appel part quand tous sont inactifs |
+| 15 | Assistant de démarrage, carte des connexions, Alfred Medic | installation neuve opérationnelle sans terminal |
+| 16 | Noyau Linux sans écran (coffre `systemd-creds`, service systemd), paquets des clients (`.dmg`, `.msi`, AppImage/`.deb`) | noyau sur VPS Linux + clients sur les trois systèmes |
