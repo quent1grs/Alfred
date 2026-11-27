@@ -18,6 +18,7 @@ use akastan_core::domain::{Alert, Event, Level};
 use akastan_core::hud::{Card, CardKind, Confirm, HudCommand, HudEvent, Row};
 use akastan_core::llm::{Ollama, Router};
 use akastan_core::memory::{Cooldowns, Memory};
+use akastan_core::journal::Journal;
 use akastan_core::notes::Notes;
 use akastan_core::pipeline::{Escalation, Pipeline, Presence};
 use akastan_core::scheduler::{Reminders, next_daily};
@@ -95,6 +96,48 @@ pub struct Engine {
     pub phone: Arc<crate::phone::Phone>,
     pub ollama: crate::ollama::OnDemand,
     pub notes: Notes,
+    pub journal: Journal,
+}
+
+/// Session d'Alfred qui tient le journal de la conversation (transcriptions chiffrées, 24 h au plus, résumées
+/// la nuit). Les consignes internes d'Akastan et les notes du moteur n'y sont pas copiées.
+struct Journaled {
+    inner: Box<dyn akastan_brain::Session>,
+    journal: Journal,
+    conv: String,
+    channel: &'static str,
+}
+
+#[async_trait]
+impl akastan_brain::Session for Journaled {
+    async fn say(&mut self, user: &str, out: mpsc::UnboundedSender<String>, cancel: tokio_util::sync::CancellationToken) -> akastan_brain::Result<()> {
+        if !user.starts_with("[Consigne d'Akastan]") {
+            let _ = self.journal.record(&self.conv, self.channel, "monsieur", user).await;
+        }
+        // le texte d'Alfred part vers la voix au fil de l'eau, et une copie est gardée pour le journal
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let copy = tokio::spawn(async move {
+            let mut said = String::new();
+            while let Some(chunk) = rx.recv().await {
+                said.push_str(&chunk);
+                if out.send(chunk).is_err() {
+                    break;
+                }
+            }
+            said
+        });
+        let r = self.inner.say(user, tx, cancel).await;
+        if let Ok(said) = copy.await {
+            let _ = self.journal.record(&self.conv, self.channel, "alfred", &said).await;
+        }
+        r
+    }
+    async fn note(&mut self, text: &str) {
+        self.inner.note(text).await;
+    }
+    async fn close(&mut self) {
+        self.inner.close().await;
+    }
 }
 
 fn tasks_actions(db: &Db, reminders: &Reminders) -> Vec<ActionSpec> {
@@ -236,6 +279,7 @@ impl Engine {
             registry.register(a)?;
         }
         let notes = Notes::new(db.clone());
+        let journal = Journal::new(db.clone());
         for a in notes.actions() {
             registry.register(a)?;
         }
@@ -275,6 +319,7 @@ impl Engine {
             phone,
             ollama: crate::ollama::OnDemand::new(&local.base_url),
             notes,
+            journal,
         });
         engine.phone.set_engine(&engine);
         engine.clone().spawn_background();
@@ -282,6 +327,8 @@ impl Engine {
     }
 
     fn spawn_background(self: Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move { me.night_loop().await });
         // relevés périodiques, décalés au démarrage
         for (i, c) in self.connectors.iter().enumerate() {
             let Some(every) = c.poll_every() else { continue };
@@ -494,10 +541,41 @@ impl Engine {
         (lines.join("\n"), external)
     }
 
-    /// Notes d'Alfred et situation du moment, prêtes pour le cerveau (voir [`persona::knowledge`]).
+    /// Notes d'Alfred, résumés des trois derniers jours, questions en suspens et situation du moment, prêts pour
+    /// le cerveau (voir [`persona::knowledge`]).
     pub async fn knowledge(&self) -> (String, bool) {
         let (moment, external) = self.moment().await;
-        (persona::knowledge(&self.notes.prompt().await, &moment), external)
+        let tz = self.settings.read().await.tz();
+        let history = self.journal.prompt(3, tz).await;
+        (persona::knowledge(&self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
+    }
+
+    /// Chaque nuit (à partir de 3 h, ou au premier réveil du Mac après), avec le modèle local : résumés des
+    /// conversations, rangement de la mémoire, purge des transcriptions de plus de 24 h. Ollama n'est lancé que
+    /// s'il y a quelque chose à faire.
+    async fn night_loop(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            let (tz, model, base, timeout) = {
+                let s = self.settings.read().await;
+                let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
+                (s.tz(), s.brain.vigile_model.clone(), local.base_url, s.brain.timeout_secs.max(120))
+            };
+            let now = Utc::now().with_timezone(&tz);
+            let today = now.date_naive().to_string();
+            let done = self.db.kv_get("journal_night").await.ok().flatten().and_then(|v| v.as_str().map(String::from));
+            if chrono::Timelike::hour(&now) >= 3 && done.as_deref() != Some(today.as_str()) {
+                let busy = self.db.call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM transcripts) + (SELECT count(*) FROM notes)", [], |r| r.get::<_, i64>(0))?)).await.unwrap_or(0);
+                if busy > 0 && self.ollama.ensure().await
+                    && let Ok(llm) = Ollama::new(&base, &model, false, Duration::from_secs(timeout)) {
+                        let r = self.journal.consolidate(&self.notes, &llm).await;
+                        tracing::info!(resumes = r.summarized, fusions = r.merged, expires = r.expired, questions = r.questions, "mémoire consolidée");
+                    }
+                let _ = self.db.kv_set("journal_night", &json!(today)).await;
+            }
+            // 24 h au plus, que la consolidation ait pu se faire ou non
+            let _ = self.journal.purge().await;
+        }
     }
 
     /// Ouvre une conversation avec le cerveau choisi.
@@ -520,7 +598,8 @@ impl Engine {
                     }
                     persona::home(Utc::now(), s.tz(), &s.general.home_city) + &known
                 };
-                let session = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
+                let inner = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
+                let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" } });
                 Ok((session, tools))
             })
         })

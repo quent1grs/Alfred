@@ -97,7 +97,7 @@ fn main() {
                 return;
             }
         };
-        let _ = engine_notes.set(engine.notes.clone());
+        let _ = engine_notes.set((engine.notes.clone(), engine.journal.clone()));
         if let Some(only) = test_call {
             engine.presence.set(false);
             let mut a = akastan_core::domain::Alert::new("test-appel", akastan_core::domain::Level::Call, "test", "Appel de test", "Ceci est un appel de test demandé par Monsieur pour vérifier la ligne. Rien d'autre à signaler.");

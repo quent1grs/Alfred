@@ -38,7 +38,8 @@ Prérequis de compilation : Rust stable, `cmake` (whisper.cpp, Opus). Linux : vo
 - Secrets : une entrée du trousseau, service `fr.akastan.alfred`, compte `vault`.
 - Base chiffrée et modèles vocaux : `~/Library/Application Support/fr.Akastan.Akastan/` (`akastan.db`, `models/`).
 
-- Mémoire d'Alfred : table `notes` de la base chiffrée ; visible et effaçable dans Réglages > Mémoire d'Alfred.
+- Mémoire d'Alfred : tables `notes` (faits datés), `transcripts` (24 h au plus) et `episodes` (résumés, 30 jours) de la base chiffrée ; visibles et effaçables dans Réglages > Mémoire d'Alfred. Consolidation chaque nuit à partir de 3 h, par le modèle local.
+- Modèle Smart Turn : `models/smart-turn-v3.2.onnx` (révision et empreinte figées).
 
 En développement (`cargo run`), chaque recompilation change la signature de l'exécutable : macOS redemande l'accès
 au trousseau au lancement suivant (« Toujours autoriser »). `Akastan.app`, signée avec le certificat local, garde

@@ -68,9 +68,25 @@ CREATE TABLE IF NOT EXISTS kv (
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS notes (
+    id          TEXT PRIMARY KEY,
+    text        TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    valid_until INTEGER
+);
+CREATE TABLE IF NOT EXISTS transcripts (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    conv    TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    at      INTEGER NOT NULL,
+    role    TEXT NOT NULL,
+    text    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS transcripts_conv ON transcripts(conv, at);
+CREATE TABLE IF NOT EXISTS episodes (
     id         TEXT PRIMARY KEY,
-    text       TEXT NOT NULL,
-    created_at INTEGER NOT NULL
+    channel    TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    summary    TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS reminders (
     id      TEXT PRIMARY KEY,
@@ -80,6 +96,15 @@ CREATE TABLE IF NOT EXISTS reminders (
     payload TEXT NOT NULL DEFAULT '{}'
 );
 "#;
+
+fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
+    let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let exists = st.query_map([], |r| r.get::<_, String>(1))?.filter_map(std::result::Result::ok).any(|c| c == column);
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"))?;
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -114,6 +139,8 @@ impl Db {
         }
         conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
         conn.execute_batch(SCHEMA)?;
+        // colonnes ajoutées après coup (bases créées par une version précédente)
+        add_column(&conn, "notes", "valid_until", "INTEGER")?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
     }
 

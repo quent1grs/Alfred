@@ -7,6 +7,7 @@ pub mod domain;
 pub mod error;
 pub mod finance;
 pub mod hud;
+pub mod journal;
 pub mod llm;
 pub mod memory;
 pub mod migrate;

@@ -22,6 +22,21 @@ pub struct Note {
     pub id: String,
     pub text: String,
     pub created_at: i64,
+    /// Fait temporaire : plus vrai après cette date (ms), oublié à la consolidation de la nuit suivante.
+    pub valid_until: Option<i64>,
+}
+
+/// « 27/11/2026 ».
+fn day(ms: i64) -> String {
+    crate::store::from_ms(ms).format("%d/%m/%Y").to_string()
+}
+
+impl Note {
+    /// Ligne pour le cerveau : identifiant, texte, date de la note, validité.
+    pub fn line(&self) -> String {
+        let until = self.valid_until.map(|u| format!(", vrai jusqu'au {}", day(u))).unwrap_or_default();
+        format!("- [{}] {} (noté le {}{until})", self.id, self.text, day(self.created_at))
+    }
 }
 
 #[derive(Clone)]
@@ -51,7 +66,7 @@ fn clean(text: &str) -> Result<String> {
     Ok(t)
 }
 
-fn add_sync(c: &mut rusqlite::Connection, text: &str) -> Result<(String, bool)> {
+fn add_sync(c: &mut rusqlite::Connection, text: &str, until: Option<i64>) -> Result<(String, bool)> {
     let t = clean(text)?;
     let existing: Option<String> = c
         .query_row("SELECT id FROM notes WHERE lower(text) = lower(?1)", [&t], |r| r.get(0))
@@ -64,13 +79,13 @@ fn add_sync(c: &mut rusqlite::Connection, text: &str) -> Result<(String, bool)> 
         return Err(Error::InvalidParams("mémoire pleine : oubliez d'abord une note".into()));
     }
     let id = short_id();
-    c.execute("INSERT INTO notes (id, text, created_at) VALUES (?1, ?2, ?3)", params![id, t, now_ms()])?;
+    c.execute("INSERT INTO notes (id, text, created_at, valid_until) VALUES (?1, ?2, ?3, ?4)", params![id, t, now_ms(), until])?;
     Ok((id, true))
 }
 
 fn list_sync(c: &mut rusqlite::Connection) -> Result<Vec<Note>> {
-    let mut st = c.prepare("SELECT id, text, created_at FROM notes ORDER BY created_at")?;
-    let rows = st.query_map([], |r| Ok(Note { id: r.get(0)?, text: r.get(1)?, created_at: r.get(2)? }))?.collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut st = c.prepare("SELECT id, text, created_at, valid_until FROM notes ORDER BY created_at")?;
+    let rows = st.query_map([], |r| Ok(Note { id: r.get(0)?, text: r.get(1)?, created_at: r.get(2)?, valid_until: r.get(3)? }))?.collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
 }
 
@@ -81,8 +96,40 @@ impl Notes {
 
     /// Ajoute une note ; une note identique n'est pas dupliquée. Rend (id, nouvelle).
     pub async fn add(&self, text: &str) -> Result<(String, bool)> {
+        self.add_until(text, None).await
+    }
+
+    /// Fait temporaire, vrai jusqu'à `until` (ms).
+    pub async fn add_until(&self, text: &str, until: Option<i64>) -> Result<(String, bool)> {
         let text = text.to_string();
-        self.db.call(move |c| add_sync(c, &text)).await
+        self.db.call(move |c| add_sync(c, &text, until)).await
+    }
+
+    /// Remplace plusieurs notes par une seule (consolidation) ; garde la date de la plus ancienne.
+    pub async fn merge(&self, ids: Vec<String>, text: &str) -> Result<bool> {
+        let t = clean(text)?;
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let mut oldest: Option<i64> = None;
+                for id in &ids {
+                    let at: Option<i64> = tx.query_row("SELECT created_at FROM notes WHERE id = ?1", [id], |r| r.get(0)).ok();
+                    let Some(at) = at else { return Ok(false) }; // identifiant inconnu : rien n'est touché
+                    oldest = Some(oldest.map_or(at, |o: i64| o.min(at)));
+                }
+                for id in &ids {
+                    tx.execute("DELETE FROM notes WHERE id = ?1", [id])?;
+                }
+                tx.execute("INSERT INTO notes (id, text, created_at) VALUES (?1, ?2, ?3)", params![short_id(), t, oldest.unwrap_or_else(now_ms)])?;
+                tx.commit()?;
+                Ok(true)
+            })
+            .await
+    }
+
+    /// Oublie les faits temporaires dépassés.
+    pub async fn drop_expired(&self) -> Result<usize> {
+        self.db.call(|c| Ok(c.execute("DELETE FROM notes WHERE valid_until IS NOT NULL AND valid_until < ?1", [now_ms()])?)).await
     }
 
     pub async fn forget(&self, id: &str) -> Result<bool> {
@@ -106,10 +153,12 @@ impl Notes {
         self.db.blocking(|c| Ok(c.execute("DELETE FROM notes", [])?))
     }
 
-    /// Bloc pour le cerveau : une note par ligne, avec son identifiant (pour l'oublier).
+    /// Bloc pour le cerveau : une note par ligne, avec son identifiant (pour l'oublier) et sa date ; les faits
+    /// temporaires dépassés n'y sont plus.
     pub async fn prompt(&self) -> String {
+        let now = now_ms();
         let notes = self.list().await.unwrap_or_default();
-        notes.iter().map(|n| format!("- [{}] {}", n.id, n.text)).collect::<Vec<_>>().join("\n")
+        notes.iter().filter(|n| n.valid_until.is_none_or(|u| u >= now)).map(Note::line).collect::<Vec<_>>().join("\n")
     }
 
     /// Actions `memoire.noter` et `memoire.oublier`, sans validation sauf contexte contaminé.
@@ -118,12 +167,16 @@ impl Notes {
         vec![
             ActionSpec::new(
                 "memoire.noter",
-                "Retenir durablement un fait sur Monsieur : préférence, personne de son entourage, projet, décision, habitude. Une phrase autonome et datée si besoin (pas de « demain »). Jamais de secret.",
-                json!({"type": "object", "required": ["texte"], "properties": {"texte": {"type": "string", "maxLength": MAX_LEN}}}),
+                "Retenir durablement un fait sur Monsieur : préférence, personne de son entourage, projet, décision, habitude. Une phrase autonome, avec des dates absolues (jamais « demain »). Fait temporaire (« à Paris cette semaine ») : indique jusqu_au. Jamais de secret.",
+                json!({"type": "object", "required": ["texte"], "properties": {
+                    "texte": {"type": "string", "maxLength": MAX_LEN},
+                    "jusqu_au": {"type": "string", "description": "AAAA-MM-JJ : dernier jour où c'est vrai, pour un fait temporaire"}
+                }}),
                 move |p: Value| {
                     let a = a.clone();
                     async move {
-                        let (id, new) = a.add(p["texte"].as_str().unwrap_or_default()).await?;
+                        let until = p["jusqu_au"].as_str().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok()).and_then(|d| d.and_hms_opt(23, 59, 59)).map(|d| d.and_utc().timestamp_millis());
+                        let (id, new) = a.add_until(p["texte"].as_str().unwrap_or_default(), until).await?;
                         Ok(json!({"ok": true, "id": id, "deja_connu": !new}))
                     }
                 },
@@ -156,9 +209,24 @@ mod tests {
         assert!(new);
         let (id2, new2) = n.add("monsieur préfère le thé au café").await.unwrap();
         assert_eq!((id2.as_str(), new2), (id.as_str(), false));
-        assert!(n.prompt().await.contains(&format!("[{id}] Monsieur préfère le thé au café")));
+        assert!(n.prompt().await.contains(&format!("[{id}] Monsieur préfère le thé au café (noté le")));
         assert!(n.forget(&id).await.unwrap());
         assert!(n.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn temporary_facts_expire_and_merge_keeps_oldest_date() {
+        let n = Notes::new(Db::memory().unwrap());
+        n.add_until("Monsieur est à Paris", Some(now_ms() - 1000)).await.unwrap();
+        let (a, _) = n.add("Monsieur aime le jazz").await.unwrap();
+        let (b, _) = n.add("Monsieur écoute du jazz le soir").await.unwrap();
+        assert!(!n.prompt().await.contains("Paris"), "un fait dépassé ne part plus vers le cerveau");
+        assert_eq!(n.drop_expired().await.unwrap(), 1);
+        assert!(!n.merge(vec![a.clone(), "inconnu".into()], "x").await.unwrap(), "identifiant inconnu : rien ne change");
+        assert!(n.merge(vec![a, b], "Monsieur aime le jazz, surtout le soir").await.unwrap());
+        let all = n.list().await.unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].text, "Monsieur aime le jazz, surtout le soir");
     }
 
     #[tokio::test]

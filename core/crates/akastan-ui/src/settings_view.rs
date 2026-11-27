@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use akastan_core::hud::HudEvent;
 use akastan_core::llm::SensitivePolicy;
+use akastan_core::journal::{Episode, Journal};
 use akastan_core::notes::{Note, Notes};
 use akastan_core::secrets::{self, Vault, names};
 use akastan_core::settings::{CalendarSource, McpServer, McpTransport, Provider, ProviderKind, Settings, SttMode};
@@ -160,14 +161,14 @@ pub struct SettingsWindow {
     toast: Option<(String, bool)>,
     /// Mémoire d'Alfred (prête quand le moteur a ouvert la base).
     notes: NotesSlot,
-    notes_cache: Option<Vec<Note>>,
+    notes_cache: Option<(Vec<Note>, Vec<Episode>)>,
     /// Serveur MCP qu'Alfred vient de préparer : mis en avant.
     focus: String,
     _search_sub: Subscription,
 }
 
 /// La mémoire d'Alfred, remplie par le moteur au démarrage.
-pub type NotesSlot = std::sync::Arc<std::sync::OnceLock<Notes>>;
+pub type NotesSlot = std::sync::Arc<std::sync::OnceLock<(Notes, Journal)>>;
 
 impl SettingsWindow {
     fn new(settings: Settings, path: PathBuf, vault: Vault, events: UnboundedSender<HudEvent>, notes: NotesSlot, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -715,13 +716,13 @@ impl SettingsWindow {
     }
 
     fn memory(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(store) = self.notes.get().cloned() else {
+        let Some((store, journal)) = self.notes.get().cloned() else {
             return vec![group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("La mémoire s'ouvre avec Akastan…").into_any_element()], None)];
         };
         if self.notes_cache.is_none() {
-            self.notes_cache = Some(store.list_now().unwrap_or_default());
+            self.notes_cache = Some((store.list_now().unwrap_or_default(), journal.episodes_now().unwrap_or_default()));
         }
-        let notes = self.notes_cache.clone().unwrap_or_default();
+        let (notes, episodes) = self.notes_cache.clone().unwrap_or_default();
         let mut rows: Vec<AnyElement> = notes
             .iter()
             .map(|n| {
@@ -732,7 +733,19 @@ impl SettingsWindow {
                     .gap(px(12.0))
                     .px(px(14.0))
                     .py(px(9.0))
-                    .child(div().flex_1().text_size(px(13.0)).child(n.text.clone()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(13.0)).child(n.text.clone()))
+                            .child(div().text_size(px(11.0)).text_color(c_muted()).child(format!(
+                                "Noté le {}{}",
+                                akastan_core::store::from_ms(n.created_at).format("%d/%m/%Y"),
+                                n.valid_until.map(|u| format!(" · vrai jusqu'au {}", akastan_core::store::from_ms(u).format("%d/%m/%Y"))).unwrap_or_default()
+                            ))),
+                    )
                     .child(small_button(SharedString::from(format!("forget-{}", n.id)), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         if let Err(e) = st.forget_now(&id) {
                             this.toast = Some((e.to_string(), true));
@@ -747,7 +760,7 @@ impl SettingsWindow {
             rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… », ou laissez-le noter ce que vous lui confiez.").into_any_element());
         }
         let count = notes.len();
-        let mut out = vec![group(Some("Ce qu'Alfred sait de vous"), rows, Some("Gardé chiffré sur ce Mac et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code."))];
+        let mut out = vec![group(Some("Ce qu'Alfred sait de vous"), rows, Some("Gardé chiffré sur ce Mac et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question."))];
         if count > 0 {
             out.push(
                 div()
@@ -765,6 +778,55 @@ impl SettingsWindow {
                     .into_any_element(),
             );
         }
+        // conversations passées
+        let mut rows: Vec<AnyElement> = episodes
+            .iter()
+            .rev()
+            .map(|e| {
+                let (id, j) = (e.id.clone(), journal.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_size(px(13.0)).child(e.summary.clone()))
+                            .child(div().text_size(px(11.0)).text_color(c_muted()).child(format!("{} · {}", akastan_core::store::from_ms(e.started_at).format("%d/%m/%Y %H:%M"), e.channel))),
+                    )
+                    .child(small_button(SharedString::from(format!("forget-ep-{}", e.id)), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Err(e) = j.forget_episode_now(&id) {
+                            this.toast = Some((e.to_string(), true));
+                        }
+                        this.notes_cache = None;
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun résumé encore : ils sont écrits la nuit qui suit chaque conversation.").into_any_element());
+        }
+        out.push(group(Some("Vos conversations"), rows, Some("Transcriptions gardées chiffrées sur ce Mac 24 h au plus, résumées la nuit par le modèle local puis effacées. Résumés gardés 30 jours ; Alfred relit ceux des trois derniers jours. La phrase secrète n'est jamais enregistrée.")));
+        out.push(
+            div()
+                .flex()
+                .justify_end()
+                .child(small_button("forget-history", "Effacer l'historique", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.toast = Some(match journal.clear_now() {
+                        Ok(()) => ("Historique effacé".into(), false),
+                        Err(e) => (e.to_string(), true),
+                    });
+                    this.notes_cache = None;
+                    cx.notify();
+                })))
+                .into_any_element(),
+        );
         out
     }
 
