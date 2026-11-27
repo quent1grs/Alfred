@@ -474,6 +474,9 @@ impl SettingsWindow {
                     })),
                 ),
             ], None),
+            group(Some("Mises à jour"), vec![
+                self.text_row("upd", "Adresse du manifeste", "HTTPS ; seule une mise à jour signée par votre clé est proposée.", s.general.update_url.clone(), |s, v| s.general.update_url = v, window, cx),
+            ], None),
             group(Some("Présence"), vec![
                 self.stepper_row("away", "Absent après", "Sans activité sur aucun appareil : Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
             ], None),
@@ -988,7 +991,7 @@ impl SettingsWindow {
                 self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
             ], None),
             group(Some("Écoute et voix"), vec![
-                self.segmented_row("m-stt", "Transcription sur l'appareil", "« Auto » : grand modèle avec accélération graphique, plus petit sinon. Votre voix ne quitte pas l'appareil.", &[("auto", "Auto"), ("turbo", "Grand (turbo)"), ("small", "Petit")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
+                self.segmented_row("m-stt", "Transcription sur l'appareil", if s.voice.stt_device == "scribe" { "⚠ Scribe : après « Alfred », votre phrase part chez ElevenLabs (via le noyau, sans conservation)." } else { "« Auto » : grand modèle avec accélération graphique, plus petit sinon. Votre voix ne quitte pas l'appareil." }, &[("auto", "Auto"), ("turbo", "Grand"), ("small", "Petit"), ("scribe", "Scribe")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
                 self.segmented_row("m-end", "Fin de parole", "Smart Turn comprend qu'une phrase est finie ; « Silence » attend 0,7 s.", &[("smart_turn", "Smart Turn"), ("silence", "Silence")], &s.voice.endpoint, |s, v| s.voice.endpoint = v.into(), cx),
                 self.toggle_row("m-unload", "Libérer la transcription au repos", "≈ 1 Go rendu après 10 min sans conversation ; ≈ 1 s de plus sur la demande suivante.", s.voice.unload_idle, |s, v| s.voice.unload_idle = v, cx),
                 self.segmented_row("m-call", "Transcription des appels", "Après la phrase secrète (elle, toujours en local).", &[("local", "Whisper local"), ("elevenlabs", "ElevenLabs Scribe")], if s.voice.stt_after_unlock == SttMode::Local { "local" } else { "elevenlabs" }, |s, v| s.voice.stt_after_unlock = if v == "local" { SttMode::Local } else { SttMode::Elevenlabs }, cx),

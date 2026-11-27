@@ -8,9 +8,13 @@ description = "Liaison noyau ↔ clients : protocole versionné, QUIC, identité
 
 [dependencies]
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
+getrandom = "0.3"
 hex = "0.4.3"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "pem", "ring"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

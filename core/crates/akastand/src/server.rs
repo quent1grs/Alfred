@@ -157,6 +157,10 @@ impl Core {
             match msg {
                 ToCore::Event(ev) => hub.event(&device.id, ev).await,
                 ToCore::Utterance { text, wake } => hub.heard(&device.id, text, wake),
+                ToCore::UtteranceAudio { pcm16, wake } => {
+                    let (hub, id) = (hub.clone(), device.id.clone());
+                    tokio::spawn(async move { hub.heard_audio(&id, &pcm16, wake).await });
+                }
                 ToCore::Interrupt => hub.interrupt(),
                 ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
                 ToCore::Playback { .. } => {}

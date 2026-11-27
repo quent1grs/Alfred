@@ -258,6 +258,8 @@ pub async fn turn(tts: &ElevenLabs, speaker: &dyn AudioOut, hud: Option<&mpsc::U
 pub enum Heard {
     /// Phrase transcrite sur l'appareil ; `wake` : elle commençait par « Alfred ».
     Utterance { text: String, wake: bool },
+    /// Option Scribe : la phrase elle-même, à transcrire par le noyau.
+    Audio { pcm: Vec<f32>, wake: bool },
     /// Monsieur reprend la parole pendant qu'Alfred parle (le haut-parleur est déjà vidé).
     Interrupt,
 }
@@ -274,6 +276,8 @@ pub struct Ears {
     pub unload_idle: Arc<std::sync::atomic::AtomicBool>,
     /// Fin de parole sémantique (Smart Turn) ; sinon au silence.
     pub smart_turn: Arc<std::sync::atomic::AtomicBool>,
+    /// Transcription confiée au noyau (ElevenLabs Scribe) au lieu du grand modèle local.
+    pub scribe: Arc<std::sync::atomic::AtomicBool>,
     pub speaker: Arc<Speaker>,
     /// Monsieur peut couper Alfred (avec un casque) ; sinon l'écoute se tait pendant qu'Alfred parle.
     pub barge_in: Arc<std::sync::atomic::AtomicBool>,
@@ -339,6 +343,10 @@ impl Ears {
                 Seg::Done(rec) => {
                     last_use = std::time::Instant::now();
                     if active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed) {
+                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = out.send(Heard::Audio { pcm: rec, wake: !active });
+                            continue;
+                        }
                         let said = self.full(rec).await;
                         if !said.trim().is_empty() {
                             let _ = out.send(Heard::Utterance { text: said, wake: !active });
@@ -347,12 +355,20 @@ impl Ears {
                         // « Alfred » : petit modèle d'abord ; le grand seulement si une demande suit le mot d'appel
                         let heard = Self::transcribe(&self.wake, rec.clone(), WAKE_PROMPT).await;
                         let Some(rest) = wake_request(&heard) else { continue };
+                        if rest.split_whitespace().count() >= 2 && self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                            continue;
+                        }
                         let text = if rest.split_whitespace().count() >= 2 { self.full(rec).await } else { heard };
                         let _ = out.send(Heard::Utterance { text, wake: true });
                     } else if rec.len() as f32 / RATE as f32 <= MAX_SEGMENT {
                         // phrase longue : « Alfred, … » suivi d'une vraie demande
                         let heard = Self::transcribe(&self.wake, rec[..(RATE as usize * MAX_WAKE_SEGMENT as usize).min(rec.len())].to_vec(), WAKE_PROMPT).await;
                         if wake_request(&heard).is_some() {
+                            if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                                continue;
+                            }
                             let text = self.full(rec).await;
                             let _ = out.send(Heard::Utterance { text, wake: true });
                         }

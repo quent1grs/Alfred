@@ -36,7 +36,8 @@ pub struct Scribe {
     pending: usize,
 }
 
-fn tls() -> Arc<rustls::ClientConfig> {
+/// Racines du système pour les WebSocket TLS (Scribe, voix en flux).
+pub fn tls() -> Arc<rustls::ClientConfig> {
     let mut roots = rustls::RootCertStore::empty();
     for c in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(c);

@@ -33,6 +33,7 @@ pub struct Device {
     pub wake_word: Arc<AtomicBool>,
     pub smart_turn: Arc<AtomicBool>,
     pub unload_idle: Arc<AtomicBool>,
+    pub scribe: Arc<AtomicBool>,
     pub stt_choice: watch::Sender<Option<String>>,
     pub paired: Notify,
 }
@@ -255,7 +256,7 @@ impl Device {
         });
         // réglages d'écoute
         let remote = self.remote.clone();
-        let flags = (self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone());
+        let flags = (self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone());
         tokio::spawn(async move {
             if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                 apply_listening(&settings, &flags);
@@ -276,7 +277,7 @@ impl Device {
                 }
                 Ok(Some(ToClient::Reply { id, result })) => {
                     if let Ok(Response::Settings { settings, .. }) = &result {
-                        apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone()));
+                        apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone()));
                     }
                     self.remote.resolve(id, result);
                 }
@@ -313,14 +314,21 @@ impl Device {
         .unwrap_or_else(|_| "auto".into());
         local_check(&self.local, "Modèles vocaux", Health::Warn, None, "préparation (premier lancement : téléchargement)…");
         let t0 = Instant::now();
-        let model = akastan_voice::models::device_stt(&choice);
+        // option Scribe : pas de grand modèle sur l'appareil (le petit modèle d'« Alfred » sert de secours)
+        let scribe = choice == "scribe";
+        let model = if scribe { akastan_voice::models::WAKE } else { akastan_voice::models::device_stt(&choice) };
         let loaded = async {
             let vad = akastan_voice::models::ensure(akastan_voice::models::VAD).await?;
             let wake = akastan_voice::models::ensure(akastan_voice::models::WAKE).await?;
             let stt_path = akastan_voice::models::ensure(model).await?;
-            let w = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&wake)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
-            let p = stt_path.clone();
-            let s = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&p)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
+            let wp = wake.clone();
+            let w = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&wp)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
+            let s = if scribe {
+                w.clone()
+            } else {
+                let p = stt_path.clone();
+                tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&p)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared()
+            };
             Ok::<_, akastan_voice::Error>((vad, w, stt_path, s))
         };
         let (vad, wake, stt_path, stt) = match loaded.await {
@@ -330,7 +338,7 @@ impl Device {
                 return;
             }
         };
-        local_check(&self.local, "Modèles vocaux", Health::Ok, Some(t0.elapsed().as_millis() as u32), format!("transcription : {}", model.file));
+        local_check(&self.local, "Modèles vocaux", Health::Ok, Some(t0.elapsed().as_millis() as u32), if scribe { "transcription : ElevenLabs Scribe (via le noyau)".to_string() } else { format!("transcription : {}", model.file) });
         let smart = akastan_voice::models::turn().await.is_some();
         local_check(&self.local, "Fin de parole (Smart Turn)", if smart { Health::Ok } else { Health::Warn }, None, if smart { "local" } else { "indisponible : au silence" });
         let (tx, mut rx) = mpsc::unbounded_channel::<Heard>();
@@ -341,6 +349,11 @@ impl Device {
                 match h {
                     Heard::Utterance { text, wake } => {
                         remote.send(ToCore::Utterance { text, wake });
+                    }
+                    Heard::Audio { pcm, wake } => {
+                        use base64::Engine as _;
+                        let bytes: Vec<u8> = pcm.iter().flat_map(|s| ((s.clamp(-1.0, 1.0) * 32767.0) as i16).to_le_bytes()).collect();
+                        remote.send(ToCore::UtteranceAudio { pcm16: base64::engine::general_purpose::STANDARD.encode(bytes), wake });
                     }
                     Heard::Interrupt => {
                         m.flush(0);
@@ -356,6 +369,7 @@ impl Device {
             stt: std::sync::Mutex::new(Some(stt)),
             unload_idle: self.unload_idle.clone(),
             smart_turn: self.smart_turn.clone(),
+            scribe: self.scribe.clone(),
             speaker: mouth.speaker().clone(),
             barge_in: self.barge_in.clone(),
             wake_word: self.wake_word.clone(),
@@ -367,13 +381,14 @@ impl Device {
     }
 }
 
-type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>);
+type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>, Arc<AtomicBool>);
 
 fn apply_listening(s: &Settings, f: &Flags) {
     f.0.store(s.voice.local_barge_in, Ordering::Relaxed);
     f.1.store(s.voice.wake_word, Ordering::Relaxed);
     f.2.store(s.voice.endpoint != "silence", Ordering::Relaxed);
     f.3.store(s.voice.unload_idle, Ordering::Relaxed);
+    f.5.store(s.voice.stt_device == "scribe", Ordering::Relaxed);
     f.4.send_if_modified(|c| {
         let new = Some(s.voice.stt_device.clone());
         if *c == new {

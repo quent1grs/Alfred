@@ -4,6 +4,7 @@
 //! - `akastand pair` : affiche un code d'appairage pour un nouvel appareil (valable 10 minutes).
 //! - `akastand devices` : liste des appareils appairés.
 //! - `akastand service install|uninstall` : démarrage automatique (LaunchAgent macOS, systemd Linux).
+//! - `akastand update keygen|sign|check` : mises à jour signées (Ed25519).
 //! - `akastand selftest [net]`, `akastand migrate [dossier]`, `akastand --test-call[=linphone|ovh]`.
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
@@ -66,6 +67,7 @@ fn main() {
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
         (Some("devices"), _) => std::process::exit(list_devices(&layout)),
+        (Some("update"), Some(action)) => std::process::exit(update_cmd(action, args.get(2).map(String::as_str))),
         (Some("service"), Some(action)) => {
             let r = match action {
                 "install" => service::install(),
@@ -151,6 +153,81 @@ fn exit_now(code: i32) -> ! {
     }
     #[cfg(not(unix))]
     std::process::exit(code)
+}
+
+/// `akastand update keygen [fichier]` : paire de clés (privée dans un fichier 0600, publique affichée, à mettre
+/// dans `packaging/update-key.pub`) ; `update sign <manifeste.json> [clé]` : écrit `manifeste.json.sig` ;
+/// `update check <url>` : vérifie un manifeste publié.
+fn update_cmd(action: &str, arg: Option<&str>) -> i32 {
+    use akastan_link::update;
+    let default_key = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".akastan-update.key");
+    match action {
+        "keygen" => {
+            let path = arg.map(PathBuf::from).unwrap_or(default_key);
+            if path.exists() {
+                eprintln!("{} existe déjà : je ne l'écrase pas", path.display());
+                return 1;
+            }
+            let Ok((sk, pk)) = update::keygen() else { return 1 };
+            #[cfg(unix)]
+            let written = {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path).and_then(|mut f| f.write_all(sk.as_bytes()))
+            };
+            #[cfg(not(unix))]
+            let written = std::fs::write(&path, sk.as_bytes());
+            if let Err(e) = written {
+                eprintln!("{e}");
+                return 1;
+            }
+            println!("Clé privée : {} (à sauvegarder, jamais dans le dépôt)", path.display());
+            println!("Clé publique, à mettre dans core/packaging/update-key.pub :\n{pk}");
+            0
+        }
+        "sign" => {
+            let Some(manifest) = arg else {
+                eprintln!("akastand update sign <manifeste.json>");
+                return 2;
+            };
+            let (Ok(m), Ok(sk)) = (std::fs::read(manifest), std::fs::read_to_string(default_key)) else {
+                eprintln!("manifeste ou clé privée (~/.akastan-update.key) illisible");
+                return 1;
+            };
+            match update::sign(&m, &sk) {
+                Ok(sig) if std::fs::write(format!("{manifest}.sig"), &sig).is_ok() => {
+                    println!("Signature écrite : {manifest}.sig");
+                    0
+                }
+                Ok(_) => 1,
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        "check" => {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio");
+            match rt.block_on(update::available(arg.unwrap_or_default())) {
+                Ok(Some(m)) => {
+                    println!("Mise à jour {} disponible (signature vérifiée). {}", m.version, m.notes);
+                    0
+                }
+                Ok(None) => {
+                    println!("À jour (ou mises à jour non configurées).");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("akastand update keygen|sign|check");
+            2
+        }
+    }
 }
 
 /// `akastand pair` : nouveau code d'appairage.

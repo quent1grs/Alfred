@@ -153,6 +153,37 @@ impl Hub {
         let _ = self.home.send(HomeCommand::Heard { text, wake });
     }
 
+    /// Option Scribe : la phrase est transcrite ici (la clé ElevenLabs reste sur le noyau), puis traitée comme
+    /// une phrase entendue. Rien n'est gardé : ni l'audio, ni la session.
+    pub async fn heard_audio(&self, id: &str, pcm16_b64: &str, wake: bool) {
+        use base64::Engine as _;
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(pcm16_b64) else { return };
+        if bytes.len() > 16_000 * 2 * 30 {
+            return; // 30 s au plus
+        }
+        let pcm: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
+        let Some(key) = self.engine.vault.get(akastan_core::secrets::names::ELEVENLABS_API_KEY) else {
+            self.route(ToClient::Hud(HudCommand::Show(akastan_core::hud::Card::new("scribe", akastan_core::hud::CardKind::Info, "Transcription en ligne").rows(vec![akastan_core::hud::Row::text("Clé ElevenLabs manquante : Réglages > Voix")]))));
+            return;
+        };
+        let t0 = Instant::now();
+        let text = async {
+            let mut sc = akastan_voice::scribe::Scribe::connect(key.expose(), &akastan_voice::scribe::KEYTERMS).await?;
+            sc.feed(&pcm).await?;
+            let t = sc.commit(Duration::from_secs(5)).await?;
+            sc.close().await;
+            Ok::<_, akastan_voice::Error>(t.unwrap_or_default())
+        };
+        match text.await {
+            Ok(t) if !t.trim().is_empty() => {
+                self.engine.latency.lock().await.insert("scribe", t0.elapsed().as_millis() as u32);
+                self.heard(id, t, wake);
+            }
+            Ok(_) => {}
+            Err(e) => tracing::warn!(erreur = %e, "Scribe (appareil)"),
+        }
+    }
+
     pub fn interrupt(&self) {
         let _ = self.home.send(HomeCommand::Interrupt);
     }
@@ -188,6 +219,7 @@ impl Hub {
 
     pub async fn stop(&self) {
         let _ = self.home.send(HomeCommand::Stop);
-        self.engine.ollama.stop().await;
+        tokio::time::sleep(Duration::from_millis(300)).await; // la conversation en cours se ferme
+        self.engine.shutdown().await;
     }
 }

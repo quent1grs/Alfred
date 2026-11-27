@@ -205,3 +205,11 @@ téléphone. Préréglages : « Tout local », « Équilibré » (actuel), « Qu
 | Libérer le gros Whisper au repos (option, 10 min) | ~1 Go de mémoire rendu au client | ~1 s de plus sur la première demande suivante |
 | Consignes du cerveau du plus stable au plus changeant (date et situation du moment en dernier) | cache du fournisseur mieux utilisé : plus rapide, moins cher avec une clé d'API | aucun — **fait le 27/11** |
 | Mises à jour signées (clé Ed25519 de Monsieur) pour le noyau et les clients | aucune mise à jour piégée ne s'installe | aucun |
+
+### Décisions du 27/11 (suite)
+
+- **Détecteur dédié du mot « Alfred »** : remis à plus tard (entraînement unique du modèle hors projet), à garder en tête.
+- **Voix locale** : abandonnée (exigerait espeak-ng, bibliothèque C) ; la voix d'Alfred reste ElevenLabs.
+- **Scribe pour la transcription de l'appareil** : proposé en option (Modèles par besoin). La voix ne part qu'une fois
+  « Alfred » reconnu sur l'appareil (ou pendant une conversation), passe par le noyau qui détient la clé, et n'est pas
+  conservée par ElevenLabs.

@@ -103,7 +103,18 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     let notes = e.notes.list().await.map(|n| n.len()).unwrap_or(0);
     let eps = e.journal.episodes(0).await.map(|n| n.len()).unwrap_or(0);
     checks.push(check("système", "Mémoire d'Alfred", false, Health::Ok, None, format!("{notes} note(s), {eps} résumé(s)")));
-    checks.push(check("système", "Noyau", false, Health::Ok, None, system_detail(&e.settings_path)));
+    checks.push(check("système", "Noyau", false, Health::Ok, None, format!("version {} · {}", env!("CARGO_PKG_VERSION"), system_detail(&e.settings_path))));
+    let upd = e.db.kv_get("update").await.ok().flatten();
+    let signed = !akastan_link::update::PUBLIC_KEY.trim().is_empty();
+    checks.push(check("système", "Mises à jour signées", false, if upd.is_some() { Health::Warn } else if signed && !s.general.update_url.is_empty() { Health::Ok } else { Health::Off }, None, match upd {
+        Some(u) => format!("version {} disponible", u["version"].as_str().unwrap_or("?")),
+        None if !signed => "aucune clé de signature livrée".into(),
+        None if s.general.update_url.is_empty() => "adresse non réglée".into(),
+        None => "à jour".into(),
+    }));
+    if s.voice.stt_device == "scribe" {
+        checks.push(check("voix", "Transcription de l'appareil (Scribe)", true, if e.vault.has(names::ELEVENLABS_API_KEY) { Health::Ok } else { Health::Down }, lat.get("scribe").copied(), "via le noyau, après « Alfred »"));
+    }
     MedicReport { checks, at: now_ms() }
 }
 

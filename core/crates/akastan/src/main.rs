@@ -73,6 +73,7 @@ fn main() {
         wake_word: Arc::new(AtomicBool::new(true)),
         smart_turn: Arc::new(AtomicBool::new(true)),
         unload_idle: Arc::new(AtomicBool::new(false)),
+        scribe: Arc::new(AtomicBool::new(false)),
         stt_choice: choice_tx,
         paired: tokio::sync::Notify::new(),
     });

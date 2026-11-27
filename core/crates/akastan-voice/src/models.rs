@@ -35,7 +35,7 @@ pub const SMALL: Model = Model { file: "ggml-small-q5_1.bin", url: "https://hugg
 pub fn device_stt(choice: &str) -> Model {
     match choice {
         "turbo" => STT,
-        "small" => SMALL,
+        "small" | "scribe" => SMALL,
         _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => STT,
         _ => SMALL,
     }

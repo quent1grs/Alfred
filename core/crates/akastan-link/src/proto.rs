@@ -34,6 +34,9 @@ pub enum ToCore {
     Event(HudEvent),
     /// Ce que Monsieur vient de dire, transcrit sur le client. `wake` : la phrase commençait par « Alfred ».
     Utterance { text: String, wake: bool },
+    /// Option « Scribe » : la phrase (16 kHz, PCM 16 bits, base64) est transcrite par le noyau chez ElevenLabs.
+    /// N'est envoyée qu'après « Alfred » reconnu sur l'appareil, ou pendant une conversation.
+    UtteranceAudio { pcm16: String, wake: bool },
     /// Monsieur coupe la parole à Alfred (le client a déjà vidé son haut-parleur).
     Interrupt,
     /// Voix d'Alfred encore en attente de lecture sur le client (ms).

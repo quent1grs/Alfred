@@ -313,27 +313,70 @@ impl RemoteHome {
         let speak = async move {
             let mut s = Sentences::default();
             let mut spoke = false;
-            let mut say = async |p: String| {
-                if cancel_v.is_cancelled() {
-                    return;
-                }
-                if !spoke {
-                    let _ = hud.send(HudCommand::Presence(Presence::Speaking));
-                    spoke = true;
-                }
-                if let Some(t) = &tts
-                    && let Err(e) = t.speak(&p, voice.as_ref(), &cancel_v).await {
-                        tracing::warn!(erreur = %e, "voix");
-                    }
-            };
+            // une seule connexion ElevenLabs pour toute la réponse, ouverte pendant que le cerveau réfléchit
+            // (repli : une requête par phrase)
+            let mut opening = tts.clone().map(|t| {
+                let (v, c) = (voice.clone() as Arc<dyn AudioOut>, cancel_v.clone());
+                tokio::spawn(async move { t.stream(v, c).await })
+            });
+            let mut stream: Option<akastan_voice::tts::TtsStream> = None;
+            let mut fallback = false;
             while let Some(chunk) = text_rx.recv().await {
                 for p in s.push(&chunk) {
-                    say(p).await;
+                    if cancel_v.is_cancelled() {
+                        break;
+                    }
+                    if !spoke {
+                        let _ = hud.send(HudCommand::Presence(Presence::Speaking));
+                        spoke = true;
+                    }
+                    let Some(t) = &tts else { continue };
+                    if stream.is_none() && !fallback {
+                        let opened = match opening.take() {
+                            Some(h) => h.await.unwrap_or_else(|e| Err(akastan_voice::Error::Tts(e.to_string()))),
+                            None => t.stream(voice.clone() as Arc<dyn AudioOut>, cancel_v.clone()).await,
+                        };
+                        match opened {
+                            Ok(st) => stream = Some(st),
+                            Err(e) => {
+                                tracing::warn!(erreur = %e, "voix en flux indisponible : phrase par phrase");
+                                fallback = true;
+                            }
+                        }
+                    }
+                    match &stream {
+                        Some(st) => {
+                            st.say(p);
+                        }
+                        None => {
+                            if let Err(e) = t.speak(&p, voice.as_ref(), &cancel_v).await {
+                                tracing::warn!(erreur = %e, "voix");
+                            }
+                        }
+                    }
                 }
             }
-            if let Some(p) = s.finish() {
-                say(p).await;
-            }
+            if let Some(p) = s.finish()
+                && !cancel_v.is_cancelled()
+                && let Some(t) = &tts {
+                    match &stream {
+                        Some(st) => {
+                            st.say(p);
+                        }
+                        None => {
+                            let _ = t.speak(&p, voice.as_ref(), &cancel_v).await;
+                        }
+                    }
+                }
+            if let Some(st) = stream
+                && let Err(e) = st.finish().await {
+                    tracing::warn!(erreur = %e, "voix");
+                }
+            // réponse vide : la connexion ouverte d'avance est refermée
+            if let Some(h) = opening
+                && let Ok(Ok(st)) = h.await {
+                    let _ = st.finish().await;
+                }
             while voice.pending_secs() > 0.05 && !cancel_v.is_cancelled() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }

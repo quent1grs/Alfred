@@ -306,7 +306,7 @@ impl Wizard {
                 col()
                     .child(text("L'écoute, sur cet appareil : votre voix ne le quitte pas, seul le texte part au noyau."))
                     .child(
-                        div().flex().gap(px(8.0)).children([("auto", "Auto"), ("turbo", "Grand modèle"), ("small", "Petit modèle")].into_iter().map(|(k, l)| {
+                        div().flex().gap(px(8.0)).children([("auto", "Auto"), ("turbo", "Grand modèle"), ("small", "Petit modèle"), ("scribe", "Scribe (en ligne)")].into_iter().map(|(k, l)| {
                             chip(SharedString::from(format!("stt-{k}")), l, s.voice.stt_device == k).on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
                                 w.put(cx, |s| s.voice.stt_device = k.into());
                                 cx.notify();

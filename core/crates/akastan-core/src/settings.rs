@@ -67,6 +67,8 @@ pub struct General {
     pub briefing_time: String,
     /// Absent après ce temps sans activité sur aucun appareil (minutes) : Alfred appelle au lieu de parler.
     pub away_after_min: u32,
+    /// Manifeste de mise à jour signé (HTTPS ; vide = pas de vérification).
+    pub update_url: String,
 }
 
 impl Default for General {
@@ -79,6 +81,7 @@ impl Default for General {
             quiet_end: 7,
             briefing_time: "07:30".into(),
             away_after_min: 10,
+            update_url: String::new(),
         }
     }
 }
@@ -284,7 +287,8 @@ pub struct Voice {
     pub local_idle_secs: u32,
     /// Reconnaissance après la phrase secrète : ElevenLabs Scribe ou Whisper local tout l'appel.
     pub stt_after_unlock: SttMode,
-    /// Transcription sur l'appareil : `auto` (selon la machine), `turbo` (Whisper large-v3-turbo), `small`.
+    /// Transcription sur l'appareil : `auto` (selon la machine), `turbo` (Whisper large-v3-turbo), `small`, ou
+    /// `scribe` (ElevenLabs, via le noyau : la phrase quitte l'appareil après « Alfred »).
     pub stt_device: String,
     /// Fin de parole : `smart_turn` (sémantique, local) ou `silence`.
     pub endpoint: String,
@@ -563,6 +567,15 @@ impl Settings {
                     }
                 }
             }
+        }
+        if !self.general.update_url.is_empty() && !self.general.update_url.starts_with("https://") {
+            return bad("adresse de mise à jour : HTTPS obligatoire".into());
+        }
+        if !matches!(self.voice.stt_device.as_str(), "auto" | "turbo" | "small" | "scribe") {
+            return bad("transcription de l'appareil : auto, turbo, small ou scribe".into());
+        }
+        if !matches!(self.voice.endpoint.as_str(), "smart_turn" | "silence") {
+            return bad("fin de parole : smart_turn ou silence".into());
         }
         if !(0.0..=1.0).contains(&self.voice.gain) {
             return bad("volume de la voix entre 0 et 1".into());
