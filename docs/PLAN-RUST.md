@@ -152,6 +152,26 @@ sur le poste et envoyé au noyau), passerelle d'IA, clé d'API, modèle sur serv
 5. Reconnaissance : Whisper local adapté à la machine, ou Scribe. 6. Vérification par Alfred Medic, puis « Alfred
 est prêt ». Chaque étape se reprend depuis les réglages.
 
+### Un modèle par besoin
+
+Une seule liste de **fournisseurs** (abonnement Claude, clé d'API, passerelle d'IA, compatible OpenAI, serveur à soi,
+local : Ollama, Whisper, voix locale ; ElevenLabs, Scribe) ; chaque **besoin** choisit le sien, testé sur place et
+mesuré dans Alfred Medic :
+
+| Besoin | Où | Choix possibles |
+|---|---|---|
+| Conversation (maison) | noyau | tout modèle à outils : abonnement, API, passerelle, local |
+| Conversation (téléphone) | noyau | idem (peut différer : plus rapide) |
+| Vigile (tri des mails, banque…) | noyau | local par défaut ; ⚠️ cloud = données sensibles qui sortent (politique Demander / Pseudonymiser) |
+| Résumés et rangement de la nuit | noyau | local par défaut ; ⚠️ cloud = transcriptions qui sortent |
+| Transcription (maison) | client | Whisper local (taille selon la machine), Scribe, API de transcription compatible OpenAI |
+| Transcription (appels) | noyau | idem |
+| Voix d'Alfred | noyau → client | ElevenLabs, API compatible OpenAI, voix locale (secours ; ⚠️ espeak-ng, C) |
+| Fin de parole | client | Smart Turn local, ou silence seul |
+
+Toujours locaux, non réglables : le mot « Alfred » (sinon le micro partirait en continu) et la phrase secrète au
+téléphone. Préréglages : « Tout local », « Équilibré » (actuel), « Qualité maximale » ; chaque besoin reste modifiable.
+
 ### Réglages
 
 - **Carte des connexions** (GPUI natif) : noyau au centre ; cerveau, voix, reconnaissance, connecteurs, MCP, lignes
