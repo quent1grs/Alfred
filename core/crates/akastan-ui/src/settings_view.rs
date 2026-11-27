@@ -772,8 +772,9 @@ impl SettingsWindow {
                 self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
             ], None),
             group(Some("Internet"), vec![
-                self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search", window, cx),
-            ], Some("Recherche sur Internet (clé gratuite sur brave.com/search/api). La lecture d'une page marche sans clé ; ce qui vient du web demande votre accord avant toute action, et les adresses de la maison sont refusées.")),
+                self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
+                self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
+            ], Some("Recherche sur Internet : Staan en priorité (index européen, données dans l'UE), Brave en secours. La lecture d'une page marche sans clé ; ce qui vient du web demande votre accord avant toute action, et les adresses de la maison sont refusées.")),
             group(Some("Marchés"), vec![
                 self.text_row("watch", "Valeurs suivies", "Symboles Yahoo séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
                 self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
@@ -1114,7 +1115,7 @@ impl SettingsWindow {
         if self.secrets.contains(names::GITHUB_TOKEN) {
             nodes.push(("GitHub".into(), s.github.login.clone(), true, Page::Connectors));
         }
-        nodes.push(("Internet".into(), if self.secrets.contains(names::BRAVE_API_KEY) { "recherche + lecture".into() } else { "lecture de pages".into() }, true, Page::Connectors));
+        nodes.push(("Internet".into(), if self.secrets.contains(names::STAAN_API_KEY) { "Staan + lecture".into() } else if self.secrets.contains(names::BRAVE_API_KEY) { "Brave + lecture".into() } else { "lecture de pages".into() }, true, Page::Connectors));
         if !s.markets.watchlist.is_empty() {
             nodes.push(("Marchés".into(), format!("{} valeur(s)", s.markets.watchlist.len()), true, Page::Connectors));
         }

@@ -1,4 +1,4 @@
-//! Internet pour Alfred : recherche (Brave Search) et lecture d'une page (texte nettoyé).
+//! Internet pour Alfred : recherche (Staan, index européen, sinon Brave Search) et lecture d'une page (texte nettoyé).
 //!
 //! Tout ce qui vient d'ici est du **contenu externe** : la conversation devient « contaminée » et toute écriture
 //! (mail, action) demande l'accord de Monsieur. La lecture refuse les adresses de la maison (réseau local,
@@ -23,7 +23,8 @@ const MAX_TEXT: usize = 8000;
 
 pub struct Web {
     http: reqwest::Client,
-    brave: Option<Secret>,
+    /// Clés lues au moment de chercher : une clé saisie dans les réglages sert aussitôt.
+    vault: akastan_core::secrets::Vault,
 }
 
 /// Adresse publique (pas la maison, pas la machine elle-même).
@@ -98,12 +99,64 @@ pub fn html_to_text(html: &str) -> (String, String) {
 }
 
 impl Web {
-    pub fn new(http: reqwest::Client, brave: Option<Secret>) -> Arc<Self> {
-        Arc::new(Self { http, brave })
+    pub fn new(http: reqwest::Client, vault: akastan_core::secrets::Vault) -> Arc<Self> {
+        Arc::new(Self { http, vault })
+    }
+
+    fn brave(&self) -> Option<Secret> {
+        self.vault.get(akastan_core::secrets::names::BRAVE_API_KEY)
+    }
+
+    fn staan(&self) -> Option<Secret> {
+        self.vault.get(akastan_core::secrets::names::STAAN_API_KEY)
+    }
+
+    pub fn can_search(&self) -> bool {
+        self.brave().is_some() || self.staan().is_some()
+    }
+
+    /// Staan (index européen, données dans l'UE) : `GET /v2/search/web`, résultats et extraits de pages.
+    async fn search_staan(&self, key: &Secret, query: &str) -> Result<Value> {
+        let q: String = query.chars().take(400).collect();
+        let r = self
+            .http
+            .get("https://api.staan.ai/v2/search/web")
+            .query(&[("q", q.as_str()), ("market", "fr-FR"), ("extra_snippets", "true"), ("max_snippets", "2")])
+            .bearer_auth(key.expose())
+            .header("Accept", "application/json")
+            .send()
+            .await?;
+        if !r.status().is_success() {
+            return Err(Error::Remote(format!("Staan : HTTP {}", r.status())));
+        }
+        let v: Value = r.json().await?;
+        let results: Vec<Value> = v["web"]["results"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(6)
+            .map(|x| {
+                let mut extract = x["snippet"].as_str().unwrap_or_default().to_string();
+                for c in x["extra_snippets"].as_array().into_iter().flatten().filter_map(|e| e["chunk"].as_str()) {
+                    extract.push('\n');
+                    extract.push_str(c);
+                }
+                json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(&extract).1.chars().take(1200).collect::<String>()})
+            })
+            .collect();
+        Ok(json!(results))
     }
 
     pub async fn search(&self, query: &str) -> Result<Value> {
-        let key = self.brave.as_ref().ok_or(Error::Missing("clé Brave Search (Réglages > Connecteurs > Internet)"))?;
+        let brave = self.brave();
+        if let Some(k) = self.staan() {
+            match self.search_staan(&k, query).await {
+                Ok(v) => return Ok(v),
+                Err(e) if brave.is_none() => return Err(e),
+                Err(e) => tracing::warn!(erreur = %e, "Staan indisponible : Brave"),
+            }
+        }
+        let key = brave.as_ref().ok_or(Error::Missing("clé de recherche (Réglages > Connecteurs > Internet)"))?;
         let q: String = query.chars().take(300).collect();
         let r = self
             .http
@@ -194,7 +247,7 @@ impl Connector for Web {
         Ok(Vec::new())
     }
     async fn snapshot(&self) -> Value {
-        json!({"recherche": self.brave.is_some()})
+        json!({"recherche": self.can_search()})
     }
     fn actions(self: Arc<Self>) -> Vec<ActionSpec> {
         let (a, b) = (self.clone(), self.clone());
@@ -208,7 +261,7 @@ impl Connector for Web {
             },
         )
         .read_only()];
-        if self.brave.is_some() {
+        {
             v.push(
                 ActionSpec::new(
                     "web.chercher",
@@ -252,7 +305,7 @@ mod tests {
     #[ignore]
     async fn live_read() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let w = Web::new(crate::http_client(), None);
+        let w = Web::new(crate::http_client(), akastan_core::secrets::Vault::in_memory());
         let p = w.read("https://fr.wikipedia.org/wiki/Lyon").await.unwrap();
         eprintln!("{} : {} caractères", p["titre"], p["texte"].as_str().unwrap().len());
         assert!(p["texte"].as_str().unwrap().contains("Lyon"));

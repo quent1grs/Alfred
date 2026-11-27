@@ -303,7 +303,7 @@ impl Engine {
             connectors.push(b.clone());
         }
         // Internet : lecture de pages toujours ; recherche si une clé Brave est donnée
-        connectors.push(akastan_connectors::web::Web::new(http.clone(), vault.get(names::BRAVE_API_KEY)));
+        connectors.push(akastan_connectors::web::Web::new(http.clone(), vault.clone()));
         if !settings.markets.watchlist.is_empty() {
             connectors.push(akastan_connectors::markets::Markets::new(http.clone(), settings.markets.watchlist.clone(), settings.markets.alert_pct));
         }

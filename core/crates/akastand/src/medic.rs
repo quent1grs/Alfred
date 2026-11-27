@@ -78,7 +78,7 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
         };
         checks.push(check("connecteurs", label, true, if st.ok { Health::Ok } else { Health::Down }, Some(st.latency_ms), if st.ok { format!("relevé {}", ago(st.at)) } else { format!("{} · {}", ago(st.at), st.error.chars().take(120).collect::<String>()) }));
     }
-    checks.push(check("connecteurs", "Internet", true, Health::Ok, None, if e.vault.has(names::BRAVE_API_KEY) { "recherche (Brave) et lecture de pages" } else { "lecture de pages seulement (pas de clé Brave)" }));
+    checks.push(check("connecteurs", "Internet", true, Health::Ok, None, if e.vault.has(names::STAAN_API_KEY) { "recherche (Staan, UE) et lecture de pages" } else if e.vault.has(names::BRAVE_API_KEY) { "recherche (Brave) et lecture de pages" } else { "lecture de pages seulement (aucune clé de recherche)" }));
     if e.connectors.is_empty() {
         checks.push(check("connecteurs", "Connecteurs", false, Health::Off, None, "aucun configuré"));
     }
