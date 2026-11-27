@@ -18,13 +18,15 @@ pub struct Core {
     pub identity: Identity,
     pub devices: Devices,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
+    /// Demande de redémarrage (réglages des services) : traitée par `main`.
+    pub restart: tokio::sync::Notify,
 }
 
 impl Core {
     pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
         let dir = layout.core_dir();
         let identity = Identity::load_or_create(&dir, "core")?;
-        Ok(Arc::new(Self { devices: Devices::new(&dir), identity, layout, hubs: Mutex::new(HashMap::new()) }))
+        Ok(Arc::new(Self { devices: Devices::new(&dir), identity, layout, hubs: Mutex::new(HashMap::new()), restart: tokio::sync::Notify::new() }))
     }
 
     /// Le profil en marche (démarré à la première demande).
@@ -241,6 +243,11 @@ impl Core {
             }
             Request::Medic => Response::Medic { report: crate::medic::report(hub, device).await },
             Request::Try { need } => crate::medic::try_need(hub, &need).await?,
+            Request::RestartCore => {
+                tracing::info!(appareil = %device.name, "redémarrage du noyau demandé");
+                self.restart.notify_one();
+                Response::Done
+            }
             Request::Onboarded => {
                 self.layout.update(&e.profile, |p| p.onboarded = true).map_err(|x| err(&x))?;
                 Response::Done

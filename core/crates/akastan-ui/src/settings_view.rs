@@ -184,6 +184,27 @@ impl Page {
 
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
 
+/// Fenêtre de configuration d'une connexion.
+#[derive(Debug, Clone, PartialEq)]
+enum Dialog {
+    Service(&'static str),
+    Provider(usize),
+    Mcp(usize),
+}
+
+/// Services intégrés : (identifiant, titre, pictogramme, couleur, rôle, nom dans Alfred Medic, essai).
+/// (identifiant, titre, pictogramme, couleur, rôle, nom dans Alfred Medic, essai)
+type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str, &'static str, Option<&'static str>);
+
+const SERVICES: [ServiceSpec; 6] = [
+    ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
+    ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
+    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", "Banque", None),
+    ("internet", "Internet", "◍", 0x0a84ff, "Recherche (Staan, index européen ; Brave en secours) et lecture de pages.", "Internet", Some("internet")),
+    ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
+    ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
+];
+
 struct Field {
     state: Entity<InputState>,
     commit: Commit,
@@ -192,7 +213,18 @@ struct Field {
 
 /// Réglages tenus par le noyau : chaque modification lui est envoyée ; ses réponses reviennent ici.
 pub struct SettingsWindow {
+    /// Réglages enregistrés sur le noyau.
     settings: Settings,
+    /// Brouillon : ce que Monsieur modifie, envoyé seulement avec « Enregistrer ».
+    draft: Settings,
+    /// Secrets saisis, pas encore envoyés ; secrets à retirer.
+    pending_secrets: HashMap<String, String>,
+    pending_deletes: std::collections::HashSet<String>,
+    /// Un service a changé : pris en compte au redémarrage du noyau.
+    needs_restart: bool,
+    /// Fenêtre de configuration ouverte (service, fournisseur, serveur MCP) et l'état d'avant, pour « Annuler ».
+    dialog: Option<Dialog>,
+    dialog_base: Option<(Settings, HashMap<String, String>, std::collections::HashSet<String>)>,
     /// Noms des secrets renseignés sur le noyau (jamais leurs valeurs).
     secrets: std::collections::HashSet<String>,
     /// Réglages reçus du noyau (sinon : « connexion… »).
@@ -255,6 +287,12 @@ impl SettingsWindow {
         });
         Self {
             settings: Settings::default(),
+            draft: Settings::default(),
+            pending_secrets: HashMap::new(),
+            pending_deletes: Default::default(),
+            needs_restart: false,
+            dialog: None,
+            dialog_base: None,
             secrets: Default::default(),
             loaded: false,
             outbox,
@@ -288,10 +326,17 @@ impl SettingsWindow {
             Err(e) => self.toast = Some((e, true)),
             Ok(Response::Done) => {}
             Ok(Response::Settings { settings, secrets }) => {
+                self.draft = (*settings).clone();
+                self.pending_secrets.clear();
+                self.pending_deletes.clear();
                 self.settings = *settings;
                 self.secrets = secrets.into_iter().collect();
                 self.loaded = true;
                 self.fields.clear();
+                if !self.focus.is_empty()
+                    && let Some(i) = self.draft.mcp.iter().position(|m| m.name == self.focus) {
+                        self.open_dialog(Dialog::Mcp(i));
+                    }
             }
             Ok(Response::Memory { notes, episodes }) => self.notes_cache = Some((notes, episodes)),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
@@ -318,35 +363,279 @@ impl SettingsWindow {
         }
     }
 
-    /// Modifie, valide, enregistre ; rien ne change si la nouvelle version est refusée.
+    /// Modifie le brouillon ; rien ne part au noyau avant « Enregistrer ».
     fn edit(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
-        let mut next = self.settings.clone();
-        f(&mut next);
-        match next.validate() {
-            Ok(()) => {
-                self.settings = next.clone();
-                self.toast = None;
-                self.saved_at = Some(std::time::Instant::now());
-                self.send(Request::PutSettings { settings: Box::new(next) });
-                Ok(())
-            }
-            Err(e) => {
-                self.toast = Some((e.to_string(), true));
-                Err(e.to_string())
-            }
-        }
+        f(&mut self.draft);
+        Ok(())
     }
 
     fn set_secret(&mut self, name: &str, value: &str) -> Result<(), String> {
         let v = value.trim();
         if v.is_empty() {
-            return Ok(());
+            self.pending_secrets.remove(name);
+        } else {
+            self.pending_secrets.insert(name.into(), v.into());
+            self.pending_deletes.remove(name);
         }
-        self.send(Request::SetSecret { name: name.into(), value: v.into() });
-        self.secrets.insert(name.into());
-        self.open.remove(&format!("replace:{name}"));
-        self.saved_at = Some(std::time::Instant::now());
         Ok(())
+    }
+
+    fn delete_secret(&mut self, name: &str) {
+        self.pending_secrets.remove(name);
+        if self.secrets.contains(name) {
+            self.pending_deletes.insert(name.into());
+        }
+    }
+
+    fn delete_secret_prefix(&mut self, prefix: &str) {
+        let names: Vec<String> = self.secrets.iter().filter(|n| n.starts_with(prefix)).cloned().collect();
+        for n in names {
+            self.delete_secret(&n);
+        }
+        self.pending_secrets.retain(|k, _| !k.starts_with(prefix));
+    }
+
+    fn dirty(&self) -> bool {
+        self.draft != self.settings || !self.pending_secrets.is_empty() || !self.pending_deletes.is_empty()
+    }
+
+    /// « Enregistrer » : vérifie le brouillon, l'envoie au noyau avec les secrets.
+    fn save(&mut self) {
+        if let Err(e) = self.draft.validate() {
+            self.toast = Some((e.to_string(), true));
+            return;
+        }
+        let services = |s: &Settings| (s.mail.clone(), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
+        let service_secret = |n: &str| [names::GMAIL_APP_PASSWORD, names::CALENDAR_ICS_URL, names::GOCARDLESS_SECRET_ID, names::GOCARDLESS_SECRET_KEY, names::GITHUB_TOKEN].contains(&n);
+        let restart = services(&self.draft) != services(&self.settings) || self.pending_secrets.keys().chain(self.pending_deletes.iter()).any(|n| service_secret(n));
+        if self.draft != self.settings {
+            self.send(Request::PutSettings { settings: Box::new(self.draft.clone()) });
+        }
+        for (name, value) in std::mem::take(&mut self.pending_secrets) {
+            self.send(Request::SetSecret { name: name.clone(), value });
+            self.secrets.insert(name);
+        }
+        for name in std::mem::take(&mut self.pending_deletes) {
+            self.send(Request::DeleteSecret { name: name.clone() });
+            self.secrets.remove(&name);
+        }
+        self.settings = self.draft.clone();
+        self.needs_restart |= restart;
+        self.open.retain(|k| !k.starts_with("replace:"));
+        self.toast = None;
+        self.saved_at = Some(std::time::Instant::now());
+        self.medic = None;
+    }
+
+    fn open_dialog(&mut self, d: Dialog) {
+        self.dialog_base = Some((self.draft.clone(), self.pending_secrets.clone(), self.pending_deletes.clone()));
+        self.dialog = Some(d);
+        self.toast = None;
+    }
+
+    /// Ferme la fenêtre de configuration ; sans `keep`, ce qui y a été modifié est annulé.
+    fn close_dialog(&mut self, keep: bool) {
+        if !keep && let Some((draft, secrets, deletes)) = self.dialog_base.take() {
+            self.draft = draft;
+            self.pending_secrets = secrets;
+            self.pending_deletes = deletes;
+            self.fields.clear();
+            self.open.retain(|k| !k.starts_with("replace:"));
+        }
+        self.dialog = None;
+        self.dialog_base = None;
+    }
+
+    /// « ✓ Enregistrée » / « Configuré » : ce qui manque à un service intégré.
+    fn service_configured(&self, id: &str) -> bool {
+        let s = &self.draft;
+        let has = |n: &str| self.secrets.contains(n) || self.pending_secrets.contains_key(n);
+        match id {
+            "gmail" => !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD),
+            "agenda" => true,
+            "banque" => has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY),
+            "internet" => true,
+            "marches" => !s.markets.watchlist.is_empty(),
+            "github" => has(names::GITHUB_TOKEN),
+            _ => false,
+        }
+    }
+
+    /// Champs d'un service intégré (dans sa fenêtre de configuration).
+    fn service_rows(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> (Vec<AnyElement>, Option<&'static str>) {
+        let s = self.draft.clone();
+        match id {
+            "gmail" => (vec![
+                self.text_row("gmail", "Adresse Gmail", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
+                self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
+            ], Some("Mot de passe d'application : myaccount.google.com › Sécurité › Mots de passe des applications (validation en deux étapes requise).")),
+            "agenda" => {
+                let cal = match s.calendar.source {
+                    CalendarSource::Auto => "auto",
+                    CalendarSource::Mac => "mac",
+                    CalendarSource::Ics => "ics",
+                };
+                (vec![
+                    self.segmented_row("cal", "Source", "« Mac » lit tous les agendas configurés sur le Mac du noyau (iCloud, Google…).", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
+                        s.calendar.source = match v {
+                            "mac" => CalendarSource::Mac,
+                            "ics" => CalendarSource::Ics,
+                            _ => CalendarSource::Auto,
+                        }
+                    }, cx),
+                    self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
+                ], Some("L'adresse iCal secrète se trouve dans les réglages de partage de votre agenda."))
+            }
+            "banque" => (vec![
+                self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
+                self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
+                self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
+                self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
+            ], Some("Accès en lecture seule à vos comptes (GoCardless Bank Account Data).")),
+            "internet" => (vec![
+                self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
+                self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
+            ], Some("Ce qui vient du web demande votre accord avant toute action ; les adresses de la maison sont refusées. La lecture de pages marche sans clé.")),
+            "marches" => (vec![
+                self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
+                self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
+            ], Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent.")),
+            "github" => (vec![
+                self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
+                self.secret_row(names::GITHUB_TOKEN.into(), "Jeton d'accès", window, cx),
+            ], Some("Jeton à créer sur github.com › Settings › Developer settings (droits : notifications, repo en lecture).")),
+            _ => (Vec::new(), None),
+        }
+    }
+
+    /// Fenêtre de configuration : en-tête, champs, Tester / Annuler / Enregistrer.
+    fn dialog_view(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (title, subtitle, glyph, tint, body, footer, test): (String, String, String, Rgba, Vec<AnyElement>, Option<&'static str>, Option<String>) = match &d {
+            Dialog::Service(id) => {
+                let (_, t, g, tint, purpose, _, test) = SERVICES.iter().find(|x| x.0 == *id).copied()?;
+                let (rows, footer) = self.service_rows(id, window, cx);
+                (t.into(), purpose.into(), g.into(), rgb(tint), rows, footer, test.map(String::from))
+            }
+            Dialog::Provider(i) => {
+                let p = self.draft.providers.get(*i)?.clone();
+                let el = self.provider_group(*i, &p, window, cx);
+                (p.label.clone(), "Fournisseur de modèles".into(), "✦".into(), Page::Brain.tint(), vec![el], None, Some(format!("fournisseur:{}", p.id)))
+            }
+            Dialog::Mcp(i) => {
+                let m = self.draft.mcp.get(*i)?.clone();
+                let el = self.mcp_group(*i, &m, window, cx);
+                (m.name.clone(), "Serveur MCP : de nouveaux outils pour Alfred".into(), "⌘".into(), Page::Mcp.tint(), vec![el], Some("Ajoutez seulement des serveurs de confiance : leurs outils agissent pour Alfred. Les actions qui écrivent demandent votre accord."), Some(format!("mcp:{}", m.name)))
+            }
+        };
+        let result = test.as_ref().and_then(|t| self.tries.get(t).cloned());
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(20.0))
+            .py(px(16.0))
+            .border_b(px(0.5))
+            .border_color(c_sep())
+            .child(div().size(px(36.0)).rounded(px(9.0)).bg(tint).flex().items_center().justify_center().text_size(px(17.0)).text_color(rgb(0xffffff)).child(glyph))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(px(12.0)).text_color(c_muted()).child(subtitle)));
+        let n = body.len();
+        let content = div()
+            .id("dialog-body")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .px(px(20.0))
+            .py(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(div().flex().flex_col().rounded(px(10.0)).bg(c_card()).border(px(0.5)).border_color(rgba(0xffffff0f)).children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r))))
+                    .when_some(footer, |d, f| d.child(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(f.to_string()))),
+            );
+        let test_key = test.clone();
+        let foot = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .px(px(20.0))
+            .py(px(14.0))
+            .border_t(px(0.5))
+            .border_color(c_sep())
+            .when_some(test_key, |d, t| {
+                d.child(small_button("dlg-test", "Tester", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    // l'essai porte sur ce qui est enregistré : on enregistre d'abord
+                    if this.dirty() {
+                        this.save();
+                        if this.toast.as_ref().is_some_and(|t| t.1) {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(b) = this.dialog_base.as_mut() {
+                            b.0 = this.draft.clone();
+                            b.1.clear();
+                            b.2.clear();
+                        }
+                    }
+                    this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
+                    this.send(Request::Try { need: t.clone() });
+                    cx.notify();
+                })))
+            })
+            .child(div().flex_1().min_w_0().text_size(px(12.0)).truncate().when_some(result, |d, (ok, ms, detail)| {
+                let color = if detail.ends_with('…') { c_muted() } else if ok { rgb(0x30d158) } else { c_danger() };
+                d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
+            }))
+            .child(small_button("dlg-cancel", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.close_dialog(false);
+                cx.notify();
+            })))
+            .child(small_button("dlg-save", "Enregistrer", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.save();
+                if !this.toast.as_ref().is_some_and(|t| t.1) {
+                    this.close_dialog(true);
+                }
+                cx.notify();
+            })));
+        let toast = self.toast.clone().filter(|t| t.1);
+        let card = div()
+            .w(px(560.0))
+            .max_h(px(620.0))
+            .flex()
+            .flex_col()
+            .rounded(px(14.0))
+            .bg(c_window())
+            .border(px(0.5))
+            .border_color(rgba(0xffffff26))
+            .shadow_lg()
+            .child(header)
+            .child(content)
+            .when_some(toast, |d, (m, _)| d.child(div().px(px(20.0)).py(px(8.0)).text_size(px(12.0)).text_color(c_danger()).child(m)))
+            .child(foot);
+        Some(
+            div()
+                .id("dialog-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x00000099))
+                .flex()
+                .items_center()
+                .justify_center()
+                .occlude()
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// « Annuler » : le brouillon revient aux réglages enregistrés.
+    fn discard(&mut self) {
+        self.draft = self.settings.clone();
+        self.pending_secrets.clear();
+        self.pending_deletes.clear();
+        self.open.retain(|k| !k.starts_with("replace:"));
+        self.fields.clear();
+        self.toast = None;
     }
 
     /// Champ texte (créé une fois, gardé ensuite). Validé à la sortie du champ ou avec Entrée.
@@ -357,17 +646,15 @@ impl SettingsWindow {
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(p).masked(masked).default_value(v));
             let k = key.to_string();
             let sub = cx.subscribe_in(&state, window, move |this: &mut Self, s, ev: &InputEvent, window, cx| {
-                if !matches!(ev, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                if !matches!(ev, InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     return;
                 }
                 let Some(f) = this.fields.get(&k) else { return };
                 let commit = f.commit.clone();
                 let text = s.read(cx).value().to_string();
-                // une valeur refusée reste affichée pour être corrigée (l'erreur s'affiche en bas) ;
-                // un secret enregistré ne reste jamais à l'écran
-                if commit(this, text).is_ok() && masked {
-                    s.update(cx, |st, cx| st.set_value(String::new(), window, cx));
-                }
+                // le brouillon suit la saisie ; rien ne part avant « Enregistrer »
+                let _ = commit(this, text);
+                let _ = (masked, &window);
                 cx.notify();
             });
             self.fields.insert(key.into(), Field { state, commit, _sub: sub });
@@ -381,14 +668,26 @@ impl SettingsWindow {
     fn text_row(&mut self, key: &str, title: &str, caption: &str, value: String, write: fn(&mut Settings, String), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.trim().to_string())));
         let input = self.input(key, &value, "", false, commit, window, cx);
-        row(title, caption, div().w(px(240.0)).child(input))
+        row(title, caption, div().w(px(260.0)).child(input))
     }
 
     /// Clé ou mot de passe : « ✓ Enregistrée » avec Remplacer / Retirer ; le champ n'apparaît que pour saisir.
     fn secret_row(&mut self, name: String, title: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let present = self.secrets.contains(&name);
+        let present = self.secrets.contains(&name) && !self.pending_deletes.contains(&name);
         let replacing = self.open.contains(&format!("replace:{name}"));
-        if present && !replacing {
+        let staged = self.pending_secrets.contains_key(&name);
+        if self.pending_deletes.contains(&name) {
+            let undo = name.clone();
+            return row(
+                title,
+                "Sera retirée à l'enregistrement.",
+                div().flex().items_center().gap(px(8.0)).child(pill("À retirer", rgb(0xff9f0a))).child(small_button(SharedString::from(format!("undo-{name}")), "Garder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pending_deletes.remove(&undo);
+                    cx.notify();
+                }))),
+            );
+        }
+        if present && !replacing && !staged {
             let (r, d) = (name.clone(), name.clone());
             return row(
                 title,
@@ -403,22 +702,23 @@ impl SettingsWindow {
                         cx.notify();
                     })))
                     .child(small_button(SharedString::from(format!("clr-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.send(Request::DeleteSecret { name: d.clone() });
-                        this.secrets.remove(&d);
+                        this.delete_secret(&d);
                         cx.notify();
                     }))),
             );
         }
         let n = name.clone();
         let commit: Commit = Rc::new(move |this, v| this.set_secret(&n, &v));
-        let input = self.input(&format!("secret:{name}"), "", "Coller ici, puis Entrée", true, commit, window, cx);
+        let input = self.input(&format!("secret:{name}"), "", "Coller ici", true, commit, window, cx);
         let cancel = name.clone();
         row(
             title,
-            "Envoyée au coffre du noyau, jamais réaffichée.",
+            if staged { "Prête : envoyée au coffre du noyau à l'enregistrement." } else { "Envoyée au coffre du noyau, jamais réaffichée." },
             div().flex().items_center().gap(px(8.0)).child(div().w(px(220.0)).child(input)).when(replacing, |d| {
                 d.child(small_button(SharedString::from(format!("cancel-{name}")), "Annuler", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.open.remove(&format!("replace:{cancel}"));
+                    this.pending_secrets.remove(&cancel);
+                    this.fields.remove(&format!("secret:{cancel}"));
                     cx.notify();
                 })))
             }),
@@ -463,43 +763,38 @@ impl SettingsWindow {
         if configured { ("Configuré", rgb(0x64d2ff), String::new()) } else { ("À configurer", rgb(0x8e8e93), String::new()) }
     }
 
-    /// Carte d'un service : icône, rôle, état, « Configurer » qui déplie ses réglages.
+    /// Carte d'une connexion : pictogramme, nom, rôle (ou état détaillé), pastille d'état, « Configurer ».
     #[allow(clippy::too_many_arguments)]
-    fn service_card(&mut self, id: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, state: (&'static str, Rgba, String), body: Vec<AnyElement>, footer: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
-        let key = format!("card:{id}");
-        let opened = self.open.contains(&key) || self.focus == id;
-        let k = key.clone();
-        let header = div()
+    fn connection_card(&mut self, key: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
+        let primary = state.0 == "À configurer";
+        div()
+            .w_full()
             .flex()
             .items_center()
             .gap(px(12.0))
             .px(px(14.0))
             .py(px(12.0))
-            .child(div().size(px(32.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(15.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
+            .rounded(px(12.0))
+            .bg(c_card())
+            .border(px(0.5))
+            .border_color(rgba(0xffffff14))
+            .child(div().flex_none().size(px(34.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(16.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
             .child(
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
                     .child(div().text_size(px(11.0)).text_color(c_muted()).child(if state.2.is_empty() { purpose.to_string() } else { state.2.clone() })),
             )
-            .child(pill(state.0, state.1))
-            .child(small_button(SharedString::from(key), if opened { "Fermer" } else { "Configurer" }, !opened && state.0 == "À configurer").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if !this.open.remove(&k) {
-                    this.open.insert(k.clone());
-                }
+            .child(div().flex_none().child(pill(state.0, state.1)))
+            .child(div().flex_none().child(small_button(SharedString::from(format!("cfg-{key}")), "Configurer", primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.open_dialog(dialog.clone());
                 cx.notify();
-            })));
-        let mut card = div().flex().flex_col().rounded(px(12.0)).bg(c_card()).border(px(0.5)).border_color(rgba(0xffffff14)).child(header);
-        if opened {
-            let n = body.len();
-            card = card
-                .child(div().border_t(px(0.5)).border_color(c_sep()).children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r))))
-                .when_some(footer, |d, f| d.child(div().px(px(14.0)).py(px(10.0)).border_t(px(0.5)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child(f.to_string())));
-        }
-        card.into_any_element()
+            }))))
+            .into_any_element()
     }
 
     fn toggle_row(&self, id: &str, title: &str, caption: &str, on: bool, write: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
@@ -568,7 +863,7 @@ impl SettingsWindow {
     // -------------------------------------------------------------- pages
 
     fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         vec![
             group(Some("Identité"), vec![
                 self.text_row("name", "Surnom", "Comment Alfred s'adresse à vous, avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
@@ -588,7 +883,7 @@ impl SettingsWindow {
     }
 
     fn brain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         // choix du fournisseur d'Alfred : lignes à cocher, comme un menu de choix macOS
         let choices: Vec<AnyElement> = s
             .providers
@@ -638,13 +933,25 @@ impl SettingsWindow {
         let vigile = vec![self.text_row("vigile", "Modèle du Vigile", "Modèle Ollama du noyau ; toujours local : il lit vos mails et votre banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)];
         let mut out = vec![to_models, self.advanced("vigile", vigile, cx)];
         for (i, p) in s.providers.iter().enumerate() {
-            out.push(self.provider_group(i, p, window, cx));
+            let kind = match p.kind {
+                ProviderKind::ClaudeCli => "Abonnement Claude",
+                ProviderKind::OpenAi if p.local => "Compatible OpenAI · local",
+                ProviderKind::OpenAi => "Compatible OpenAI · en ligne",
+                ProviderKind::Ollama => "Ollama · sur le noyau",
+            };
+            let ready = match p.kind {
+                ProviderKind::OpenAi if !p.local => self.secrets.contains(&secrets::provider_key(&p.id)) || self.pending_secrets.contains_key(&secrets::provider_key(&p.id)),
+                _ => true,
+            };
+            let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", rgb(0x30d158), String::new()) } else { ("Clé manquante", rgb(0xff9f0a), String::new()) };
+            out.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, &format!("{kind} · {}", p.model), st, Dialog::Provider(i), cx));
         }
         out.push(
             div()
                 .flex()
                 .justify_end()
                 .child(small_button("add-provider", "Ajouter un fournisseur compatible OpenAI…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                     let _ = this.edit(|st| {
                         let n = (1..).find(|n| !st.providers.iter().any(|p| p.id == format!("api-{n}"))).unwrap_or(1);
                         st.providers.push(Provider {
@@ -687,7 +994,7 @@ impl SettingsWindow {
             .when(!builtin, |d| {
                 d.child(small_button(SharedString::from(format!("rm-{id}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let id = id.clone();
-                    this.send(Request::DeleteSecret { name: secrets::provider_key(&id) });
+                    this.delete_secret(&secrets::provider_key(&id));
                     let _ = this.edit(|s| {
                         s.providers.retain(|p| p.id != id);
                         if s.brain.voice_provider == id {
@@ -723,26 +1030,34 @@ impl SettingsWindow {
         group(None, rows, None)
     }
 
-    fn mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let servers = self.settings.mcp.clone();
+    fn mcp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.medic.is_none() {
+            self.send(Request::Medic);
+        }
+        let servers = self.draft.mcp.clone();
         let mut out: Vec<AnyElement> = Vec::new();
         if servers.is_empty() {
-            out.push(group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun serveur. Ajoutez-en un pour donner de nouveaux outils à Alfred.").into_any_element()], None));
+            out.push(group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun serveur. Un serveur MCP donne de nouveaux outils à Alfred (Notion, agenda d'équipe, domotique…).").into_any_element()], None));
         }
         for (i, m) in servers.iter().enumerate() {
-            out.push(self.mcp_group(i, m, window, cx));
+            let target = match &m.transport {
+                McpTransport::Http { url, .. } => url.clone(),
+                McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
+            };
+            let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
+            let st = if st.2.is_empty() || st.2 == "activé" { (st.0, st.1, target) } else { st };
+            out.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, "", st, Dialog::Mcp(i), cx));
         }
         let add = |http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                let _ = this.edit(|st| {
-                    let n = (1..).find(|n| !st.mcp.iter().any(|m| m.name == format!("serveur-{n}"))).unwrap_or(1);
-                    st.mcp.push(McpServer {
-                        name: format!("serveur-{n}"),
-                        transport: if http { McpTransport::Http { url: "https://".into(), headers: vec![] } } else { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } },
-                        sensitive: true,
-                        autonomous_tools: vec![],
-                        enabled: true,
-                    });
+                this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
+                let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("serveur-{n}"))).unwrap_or(1);
+                this.draft.mcp.push(McpServer {
+                    name: format!("serveur-{n}"),
+                    transport: if http { McpTransport::Http { url: "https://".into(), headers: vec![] } } else { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } },
+                    sensitive: true,
+                    autonomous_tools: vec![],
+                    enabled: true,
                 });
                 cx.notify();
             }
@@ -752,10 +1067,11 @@ impl SettingsWindow {
                 .flex()
                 .justify_end()
                 .gap(px(8.0))
-                .child(small_button("add-mcp-http", "Serveur distant (HTTP)…", false).on_click(cx.listener(add(true))))
-                .child(small_button("add-mcp-stdio", "Serveur local (commande)…", true).on_click(cx.listener(add(false))))
+                .child(small_button("add-mcp-http", "Ajouter un serveur distant (HTTPS)…", true).on_click(cx.listener(add(true))))
+                .child(small_button("add-mcp-stdio", "Ajouter un programme local…", false).on_click(cx.listener(add(false))))
                 .into_any_element(),
         );
+        out.push(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Préférez les serveurs distants (une adresse HTTPS) : rien à installer sur le noyau.").into_any_element());
         out
     }
 
@@ -779,7 +1095,7 @@ impl SettingsWindow {
             .child(div().flex_1())
             .child(small_button(SharedString::from(format!("rm-mcp-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let name = name.clone();
-                this.send(Request::DeleteSecretPrefix { prefix: format!("mcp:{name}:") });
+                this.delete_secret_prefix(&format!("mcp:{name}:"));
                 let _ = this.edit(|s| s.mcp.retain(|m| m.name != name));
                 cx.notify();
             })))
@@ -862,70 +1178,15 @@ impl SettingsWindow {
         }
     }
 
-    fn connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn connectors(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.send(Request::Medic); // états des services
         }
-        let s = self.settings.clone();
-        let cal = match s.calendar.source {
-            CalendarSource::Auto => "auto",
-            CalendarSource::Mac => "mac",
-            CalendarSource::Ics => "ics",
-        };
-        let secrets = self.secrets.clone();
-        let has = |n: &str| secrets.contains(n);
         let mut out = Vec::new();
-
-        let body = vec![
-            self.text_row("gmail", "Adresse", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
-            self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
-        ];
-        let st = self.service_state("Gmail", !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD));
-        out.push(self.service_card("gmail", "✉", rgb(0xff453a), "Gmail", "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", st, body, Some("Mot de passe d'application : myaccount.google.com › Sécurité › Mots de passe des applications."), cx));
-
-        let body = vec![
-            self.segmented_row("cal", "Source", "« Mac » lit tous les agendas configurés sur le Mac (iCloud, Google…).", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
-                s.calendar.source = match v {
-                    "mac" => CalendarSource::Mac,
-                    "ics" => CalendarSource::Ics,
-                    _ => CalendarSource::Auto,
-                }
-            }, cx),
-            self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
-        ];
-        let st = self.service_state("Agenda", true);
-        out.push(self.service_card("agenda", "▦", rgb(0xff9f0a), "Agenda", "Rendez-vous à venir et conflits ; lecture seule.", st, body, None, cx));
-
-        let body = vec![
-            self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
-            self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
-            self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
-            self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
-        ];
-        let st = self.service_state("Banque", has(names::GOCARDLESS_SECRET_ID));
-        out.push(self.service_card("banque", "€", rgb(0x30d158), "Banque", "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", st, body, None, cx));
-
-        let body = vec![
-            self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
-            self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
-        ];
-        let st = self.service_state("Internet", true);
-        out.push(self.service_card("internet", "◍", rgb(0x0a84ff), "Internet", "Recherche (Staan, index européen ; Brave en secours) et lecture de pages.", st, body, Some("Ce qui vient du web demande votre accord avant toute action ; les adresses de la maison sont refusées. La lecture de pages marche sans clé."), cx));
-
-        let body = vec![
-            self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
-            self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
-        ];
-        let st = self.service_state("Marchés", !s.markets.watchlist.is_empty());
-        out.push(self.service_card("marches", "↗", rgb(0xbf5af2), "Marchés", "Cours, variation du jour, courbes dans le HUD, alertes.", st, body, Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent. Nouvelle liste prise en compte au prochain démarrage du noyau."), cx));
-
-        let body = vec![
-            self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
-            self.secret_row(names::GITHUB_TOKEN.into(), "Jeton", window, cx),
-        ];
-        let st = self.service_state("GitHub", has(names::GITHUB_TOKEN));
-        out.push(self.service_card("github", "⌥", rgb(0x636366), "GitHub", "Notifications, issues et revues qui vous concernent.", st, body, None, cx));
-
+        for (id, title, glyph, tint, purpose, medic, _) in SERVICES {
+            let st = self.service_state(medic, self.service_configured(id));
+            out.push(self.connection_card(id, glyph, rgb(tint), title, purpose, st, Dialog::Service(id), cx));
+        }
         out.push(
             div()
                 .flex()
@@ -978,7 +1239,7 @@ impl SettingsWindow {
         });
         let presence = checks.iter().find(|c| c.name == "Présence").map(|c| c.detail.clone()).unwrap_or_default();
         let version = checks.iter().find(|c| c.name == "Noyau").map(|c| c.detail.split(" · ").next().unwrap_or_default().to_string()).unwrap_or_default();
-        let nickname = self.settings.general.user_name.clone();
+        let nickname = self.draft.general.user_name.clone();
         let hero = div()
             .flex()
             .items_center()
@@ -1063,7 +1324,7 @@ impl SettingsWindow {
     }
 
     fn voice(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         let adv = vec![self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx)];
         let adv = self.advanced("voice", adv, cx);
         vec![
@@ -1083,7 +1344,7 @@ impl SettingsWindow {
     }
 
     fn phone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         vec![
             group(Some("Linphone"), vec![
                 self.text_row("lin", "Compte appelé", "Exemple : pseudo@sip.linphone.org.", s.phone.linphone_to.clone(), |s, v| s.phone.linphone_to = v, window, cx),
@@ -1245,15 +1506,15 @@ impl SettingsWindow {
     }
 
     fn providers(&self, filter: impl Fn(&Provider) -> bool) -> Vec<(String, String)> {
-        self.settings.providers.iter().filter(|p| p.enabled && filter(p)).map(|p| (p.id.clone(), p.label.clone())).collect()
+        self.draft.providers.iter().filter(|p| p.enabled && filter(p)).map(|p| (p.id.clone(), p.label.clone())).collect()
     }
 
     fn is_cloud(&self, id: &str) -> bool {
-        self.settings.provider(id).is_some_and(|p| !(p.kind == ProviderKind::Ollama || p.local))
+        self.draft.provider(id).is_some_and(|p| !(p.kind == ProviderKind::Ollama || p.local))
     }
 
     fn models(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         let presets = div()
             .flex()
             .gap(px(8.0))
@@ -1331,7 +1592,7 @@ impl SettingsWindow {
             }),
         ], None));
         if self.loaded {
-            let url = self.settings.general.update_url.clone();
+            let url = self.draft.general.update_url.clone();
             out.push(group(Some("Mises à jour"), vec![
                 self.text_row("upd", "Adresse du manifeste", "HTTPS ; seule une mise à jour signée par votre clé est proposée.", url, |s, v| s.general.update_url = v, window, cx),
             ], Some("Le noyau vérifie chaque jour et vous prévient ; l'installation reste votre geste.")));
@@ -1392,7 +1653,7 @@ impl SettingsWindow {
     }
 
     fn map(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         let mut nodes: Vec<(String, String, bool, Page)> = Vec::new();
         if let Some(p) = s.provider(&s.brain.voice_provider) {
             nodes.push(("Cerveau".into(), p.label.clone(), self.is_cloud(&p.id), Page::Models));
@@ -1423,12 +1684,12 @@ impl SettingsWindow {
         if !s.phone.ovh_login.is_empty() {
             nodes.push(("Ligne OVH".into(), s.phone.mobile_to.clone(), true, Page::Phone));
         }
-        let (w, h) = (620.0_f32, 460.0_f32);
+        let (w, h) = (600.0_f32, 440.0_f32);
         let (cxp, cyp) = (w / 2.0, h / 2.0);
         let n = nodes.len().max(1);
         let pos: Vec<(f32, f32)> = (0..nodes.len()).map(|i| {
             let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
-            (cxp + 230.0 * a.cos(), cyp + 180.0 * a.sin())
+            (cxp + 220.0 * a.cos(), cyp + 170.0 * a.sin())
         }).collect();
         let lines = pos.clone();
         let cloud_flags: Vec<bool> = nodes.iter().map(|n| n.2).collect();
@@ -1496,7 +1757,7 @@ impl SettingsWindow {
     }
 
     fn privacy(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let s = self.settings.clone();
+        let s = self.draft.clone();
         let pol = if s.brain.sensitive_policy == SensitivePolicy::Anonymize { "anonymize" } else { "ask" };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
@@ -1578,22 +1839,24 @@ fn matches_query(p: Page, q: &str) -> bool {
 
 fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
     div()
+        .w_full()
         .flex()
         .items_center()
         .gap(px(16.0))
         .px(px(14.0))
         .min_h(px(44.0))
-        .py(px(8.0))
+        .py(px(10.0))
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
                 .child(div().text_size(px(13.0)).child(title.to_string()))
                 .when(!caption.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child(caption.to_string()))),
         )
-        .child(control)
+        .child(div().flex_none().max_w(px(320.0)).child(control))
         .into_any_element()
 }
 
@@ -1733,6 +1996,7 @@ impl Render for SettingsWindow {
             .detach();
         }
         let toast = self.toast.clone();
+        let (dirty, needs_restart) = (self.dirty(), self.needs_restart);
         let content = div()
             .flex_1()
             .h_full()
@@ -1754,7 +2018,7 @@ impl Render for SettingsWindow {
                     .id("content")
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(div().flex().flex_col().gap(px(22.0)).px(px(28.0)).py(px(22.0)).max_w(px(680.0)).children(groups)),
+                    .child(div().w_full().flex().flex_col().gap(px(22.0)).px(px(28.0)).pt(px(22.0)).pb(px(90.0)).max_w(px(700.0)).children(groups)),
             )
             .when_some(toast, |d, (msg, err)| {
                 d.child(
@@ -1767,18 +2031,56 @@ impl Render for SettingsWindow {
                         .text_color(if err { c_danger() } else { c_muted() })
                         .child(msg),
                 )
+            })
+            .when(dirty || needs_restart, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(28.0))
+                        .py(px(12.0))
+                        .border_t(px(0.5))
+                        .border_color(c_sep())
+                        .bg(rgb(0x252527))
+                        .when(dirty, |d| {
+                            d.child(div().size(px(8.0)).rounded_full().bg(rgb(0xff9f0a)))
+                                .child(div().flex_1().text_size(px(13.0)).child("Modifications non enregistrées"))
+                                .child(small_button("discard", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.discard();
+                                    cx.notify();
+                                })))
+                                .child(small_button("save", "Enregistrer", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.save();
+                                    cx.notify();
+                                })))
+                        })
+                        .when(!dirty && needs_restart, |d| {
+                            d.child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Les services modifiés seront pris en compte au redémarrage du noyau."))
+                                .child(small_button("restart", "Redémarrer le noyau", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.send(Request::RestartCore);
+                                    this.needs_restart = false;
+                                    this.toast = Some(("Le noyau redémarre ; reconnexion automatique dans quelques secondes.".into(), false));
+                                    cx.notify();
+                                })))
+                        }),
+                )
             });
 
-        div().size_full().flex().font_family(FONT).text_color(c_text()).bg(c_window()).child(sidebar).child(content)
+        let dialog = self.dialog.clone().and_then(|d| self.dialog_view(d, window, cx));
+        if self.dialog.is_some() && dialog.is_none() {
+            self.close_dialog(true); // l'élément a été retiré
+        }
+        div().relative().size_full().flex().font_family(FONT).text_color(c_text()).bg(c_window()).child(sidebar).child(content).when_some(dialog, |d, dl| d.child(dl))
     }
 }
 
 pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalChecks, cx: &mut App) -> Option<(AnyWindowHandle, Entity<SettingsWindow>)> {
-    let bounds = Bounds::centered(None, size(px(860.0), px(620.0)), cx);
+    let bounds = Bounds::centered(None, size(px(960.0), px(680.0)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some("Réglages d'Akastan".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
-        window_min_size: Some(size(px(760.0), px(480.0))),
+        window_min_size: Some(size(px(860.0), px(560.0))),
         focus: true,
         ..Default::default()
     };

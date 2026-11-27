@@ -136,9 +136,16 @@ fn main() {
         }
         let c = core.clone();
         tokio::spawn(async move { c.serve(ep).await });
-        terminated().await;
-        tracing::info!("arrêt du noyau");
+        let restart = tokio::select! {
+            _ = terminated() => false,
+            _ = core.restart.notified() => true,
+        };
+        tracing::info!(redemarrage = restart, "arrêt du noyau");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await; // la réponse part
         core.stop_all().await;
+        if restart {
+            reexec();
+        }
         exit_now(0);
     });
 }
@@ -226,6 +233,18 @@ fn update_cmd(action: &str, arg: Option<&str>) -> i32 {
         _ => {
             eprintln!("akastand update keygen|sign|check");
             2
+        }
+    }
+}
+
+/// Redémarrage sur place (même processus, mêmes arguments) : les services relus, les appareils reconnectés.
+fn reexec() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let err = std::process::Command::new(exe).args(std::env::args().skip(1)).exec();
+            tracing::error!(erreur = %err, "redémarrage impossible");
         }
     }
 }

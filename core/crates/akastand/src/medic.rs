@@ -223,6 +223,79 @@ pub async fn try_need(hub: &Arc<Hub>, need: &str) -> Result<Response, String> {
             let ok = e.ollama.ensure().await;
             tried(ok, t0.elapsed().as_millis(), if ok { "Ollama répond".into() } else { "Ollama introuvable (installez-le sur le noyau)".into() })
         }
+        "gmail" => {
+            let s = e.settings.read().await.clone();
+            let pw = e.vault.get(names::GMAIL_APP_PASSWORD).ok_or("mot de passe d'application manquant")?;
+            if s.mail.gmail_address.is_empty() {
+                return Err("adresse Gmail manquante".into());
+            }
+            let t0 = Instant::now();
+            let g = akastan_connectors::gmail::Gmail::new(&s.mail.gmail_address, pw, s.mail.standard_senders.clone());
+            match tokio::time::timeout(Duration::from_secs(20), g.search("in:inbox", 1)).await {
+                Ok(Ok(_)) => tried(true, t0.elapsed().as_millis(), "connexion IMAP réussie".into()),
+                Ok(Err(x)) => tried(false, 0, x.to_string()),
+                Err(_) => tried(false, 0, "pas de réponse de Gmail en 20 s".into()),
+            }
+        }
+        "internet" => {
+            let w = akastan_connectors::web::Web::new(akastan_connectors::http_client(), e.vault.clone());
+            let t0 = Instant::now();
+            if w.can_search() {
+                match w.search("météo Lyon").await {
+                    Ok(v) => tried(true, t0.elapsed().as_millis(), format!("{} résultat(s)", v.as_array().map_or(0, Vec::len))),
+                    Err(x) => tried(false, 0, x.to_string()),
+                }
+            } else {
+                match w.read("https://fr.wikipedia.org/wiki/Lyon").await {
+                    Ok(_) => tried(true, t0.elapsed().as_millis(), "lecture de pages : ok ; recherche : aucune clé".into()),
+                    Err(x) => tried(false, 0, x.to_string()),
+                }
+            }
+        }
+        "marches" => {
+            let s = e.settings.read().await.clone();
+            let sym = s.markets.watchlist.first().cloned().unwrap_or_else(|| "^FCHI".into());
+            let m = akastan_connectors::markets::Markets::new(akastan_connectors::http_client(), vec![sym.clone()], 5.0);
+            let t0 = Instant::now();
+            match m.quote(&sym).await {
+                Ok(q) => tried(true, t0.elapsed().as_millis(), format!("{} {:.2} {} ({:+.1} %)", q.name, q.price, q.currency, q.change_pct())),
+                Err(x) => tried(false, 0, x.to_string()),
+            }
+        }
+        other if other.starts_with("mcp:") => {
+            let name = &other[4..];
+            let server = e.settings.read().await.mcp.iter().find(|m| m.name == name).cloned().ok_or("serveur inconnu (enregistrez d'abord)")?;
+            let t0 = Instant::now();
+            let r = tokio::time::timeout(Duration::from_secs(30), async {
+                let c = akastan_brain::mcp::McpClient::connect(&server, &e.vault).await?;
+                c.list_tools().await
+            })
+            .await;
+            match r {
+                Ok(Ok(tools)) => tried(true, t0.elapsed().as_millis(), format!("{} outil(s) : {}", tools.len(), tools.iter().take(4).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "))),
+                Ok(Err(x)) => tried(false, 0, x.to_string()),
+                Err(_) => tried(false, 0, "pas de réponse en 30 s".into()),
+            }
+        }
+        other if other.starts_with("fournisseur:") => {
+            let id = &other[12..];
+            let provider = e.settings.read().await.providers.iter().find(|p| p.id == id).cloned().ok_or("fournisseur inconnu (enregistrez d'abord)")?;
+            let t0 = Instant::now();
+            let mut session = akastan_brain::open(&provider, &e.vault, akastan_brain::persona::PERSONA.into(), akastan_brain::tools::ToolBox::new(Vec::new())).await.map_err(|x| x.to_string())?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let r = session.say("Essai de liaison : réponds seulement « Je suis prêt. »", tx, Default::default()).await;
+            let mut text = String::new();
+            let mut first = None;
+            while let Some(t) = rx.recv().await {
+                first.get_or_insert_with(|| t0.elapsed().as_millis());
+                text.push_str(&t);
+            }
+            session.close().await;
+            match r {
+                Ok(()) => tried(!text.trim().is_empty(), first.unwrap_or(0), format!("« {} »", text.trim())),
+                Err(x) => tried(false, 0, x.to_string()),
+            }
+        }
         other => Err(format!("essai inconnu : {other}")),
     }
 }

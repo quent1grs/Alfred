@@ -78,6 +78,8 @@ pub enum Request {
     Try { need: String },
     /// Fin de l'assistant de démarrage.
     Onboarded,
+    /// Redémarrer le noyau (services modifiés) ; les appareils se reconnectent seuls.
+    RestartCore,
 }
 
 /// Noyau → client.
