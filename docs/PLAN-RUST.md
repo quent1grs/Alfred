@@ -194,3 +194,14 @@ téléphone. Préréglages : « Tout local », « Équilibré » (actuel), « Qu
 | 14 | Présence automatique, HUD qui suit l'appareil actif | le HUD s'affiche sur l'appareil utilisé, l'appel part quand tous sont inactifs |
 | 15 | Assistant de démarrage, carte des connexions, Alfred Medic | installation neuve opérationnelle sans terminal |
 | 16 | Noyau Linux sans écran (coffre `systemd-creds`, service systemd), paquets des clients (`.dmg`, `.msi`, AppImage/`.deb`) | noyau sur VPS Linux + clients sur les trois systèmes |
+
+### Optimisations retenues (27/11)
+
+| Optimisation | Gain | Coût |
+|---|---|---|
+| Détecteur dédié du mot « Alfred » (modèle de 1–2 Mo, `tract`) à la place de Whisper base sur chaque phrase | ~1 ms au lieu de ~100 ms par phrase entendue ; batterie des portables, PC sans carte graphique | entraînement unique hors projet (outil Python), seul le modèle est livré |
+| Voix ElevenLabs en flux continu (texte envoyé au fil de l'eau) | première syllabe ~0,2–0,4 s plus tôt | aucun |
+| Session du cerveau prête d'avance (option) | ~1–3 s de moins sur la première réponse | ~150 Mo de mémoire en permanence sur le noyau |
+| Libérer le gros Whisper au repos (option, 10 min) | ~1 Go de mémoire rendu au client | ~1 s de plus sur la première demande suivante |
+| Consignes du cerveau du plus stable au plus changeant (date et situation du moment en dernier) | cache du fournisseur mieux utilisé : plus rapide, moins cher avec une clé d'API | aucun — **fait le 27/11** |
+| Mises à jour signées (clé Ed25519 de Monsieur) pour le noyau et les clients | aucune mise à jour piégée ne s'installe | aucun |

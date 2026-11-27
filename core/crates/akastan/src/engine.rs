@@ -546,6 +546,7 @@ impl Engine {
     pub async fn knowledge(&self) -> (String, bool) {
         let (moment, external) = self.moment().await;
         let tz = self.settings.read().await.tz();
+        let moment = format!("Nous sommes le {}.\n{moment}", persona::now_fr(Utc::now(), tz));
         let history = self.journal.prompt(3, tz).await;
         (persona::knowledge(&self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
     }
@@ -596,7 +597,7 @@ impl Engine {
                     if external {
                         tools.taint();
                     }
-                    persona::home(Utc::now(), s.tz(), &s.general.home_city) + &known
+                    persona::home(&s.general.home_city) + &known
                 };
                 let inner = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
                 let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" } });
