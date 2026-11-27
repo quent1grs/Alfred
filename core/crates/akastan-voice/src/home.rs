@@ -30,6 +30,10 @@ const PRE_ROLL: f32 = 0.35;
 const START_PROB: f32 = 0.6;
 const STOP_PROB: f32 = 0.35;
 const END_SILENCE: Duration = Duration::from_millis(700);
+/// Avec Smart Turn : silence à partir duquel on demande au modèle si la phrase est finie.
+const SEMANTIC_PAUSE: Duration = Duration::from_millis(200);
+/// Avec Smart Turn, en conversation : attente maximale quand Monsieur hésite (phrase jugée inachevée).
+pub const PATIENCE: Duration = Duration::from_millis(1800);
 const MAX_SEGMENT: f32 = 15.0;
 const MAX_WAKE_SEGMENT: f32 = 4.0;
 /// En dessous de ce niveau (≈ -50 dBFS), la pièce est silencieuse.
@@ -69,6 +73,10 @@ pub struct Models {
 }
 
 /// Découpe le flux du micro en prises de parole.
+fn samples(d: Duration) -> usize {
+    (d.as_secs_f32() * RATE as f32) as usize
+}
+
 pub struct Segmenter {
     vad: Vad,
     ring: Vec<f32>,
@@ -76,6 +84,10 @@ pub struct Segmenter {
     /// Échantillons de silence depuis la dernière voix (temps audio, pas l'horloge : insensible aux retards de calcul).
     silent: usize,
     since_check: usize,
+    /// Fin de parole sémantique (facultative).
+    turn: Option<Arc<crate::turn::SmartTurn>>,
+    /// Silence maximal (échantillons) avant de clore une phrase jugée inachevée.
+    patience: usize,
 }
 
 pub enum Seg {
@@ -87,7 +99,19 @@ pub enum Seg {
 
 impl Segmenter {
     pub fn new(vad: Vad) -> Self {
-        Self { vad, ring: Vec::new(), current: None, silent: 0, since_check: 0 }
+        Self { vad, ring: Vec::new(), current: None, silent: 0, since_check: 0, turn: None, patience: samples(END_SILENCE) }
+    }
+
+    /// Active Smart Turn : une phrase finie est close dès ~250 ms de silence, une hésitation attend `patience`.
+    pub fn with_turn(mut self, turn: Option<Arc<crate::turn::SmartTurn>>) -> Self {
+        self.turn = turn;
+        self
+    }
+
+    /// Attente maximale quand la phrase semble inachevée. Jamais moins que le silence classique : avec
+    /// `END_SILENCE` (mot d'appel, phrase secrète), Smart Turn ne peut qu'accélérer.
+    pub fn set_patience(&mut self, d: Duration) {
+        self.patience = samples(d).max(samples(END_SILENCE));
     }
 
     pub fn push(&mut self, block: &[f32]) -> Seg {
@@ -127,11 +151,15 @@ impl Segmenter {
                     self.silent += step;
                 }
                 let too_long = c.len() as f32 / RATE as f32 > MAX_SEGMENT;
-                if self.silent as f32 >= END_SILENCE.as_secs_f32() * RATE as f32 || too_long {
-                    Seg::Done(self.current.take().unwrap_or_default())
-                } else {
-                    Seg::None
-                }
+                let done = too_long
+                    || match &self.turn {
+                        None => self.silent >= samples(END_SILENCE),
+                        Some(t) => {
+                            self.silent >= self.patience
+                                || (self.silent >= samples(SEMANTIC_PAUSE) && t.complete(c).map(|p| p >= 0.5).unwrap_or(self.silent >= samples(END_SILENCE)))
+                        }
+                    };
+                if done { Seg::Done(self.current.take().unwrap_or_default()) } else { Seg::None }
             }
         }
     }
@@ -180,7 +208,7 @@ impl Home {
     pub async fn run(self, mut commands: mpsc::UnboundedReceiver<HomeCommand>) -> Result<()> {
         let (_mic, mut audio) = Mic::open()?;
         let speaker = Speaker::open(self.gain)?;
-        let mut seg = Segmenter::new(Vad::load(&self.models.vad)?);
+        let mut seg = Segmenter::new(Vad::load(&self.models.vad)?).with_turn(crate::models::turn().await);
         let mut conv: Option<Conversation> = None;
         let mut hide_at: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
@@ -188,6 +216,8 @@ impl Home {
         loop {
             tokio::select! {
                 Some(block) = audio.recv() => {
+                    // en conversation, Alfred laisse Monsieur hésiter ; pour le mot d'appel, jamais plus lent qu'avant
+                    seg.set_patience(if conv.is_some() { PATIENCE } else { END_SILENCE });
                     match seg.push(&block) {
                         Seg::Done(rec) => {
                             if conv.is_none() {

@@ -100,7 +100,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
         }
     };
     let mut session = session;
-    let mut seg = Segmenter::new(Vad::load(&vad_path)?);
+    let mut seg = Segmenter::new(Vad::load(&vad_path)?).with_turn(akastan_voice::models::turn().await);
     let mut remote = call.remote_hangup.clone();
     let started = Instant::now();
     let max = Duration::from_secs(s.phone.max_minutes as u64 * 60);
@@ -174,6 +174,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
     turn(&tts, &out, None, true, session.as_mut(), &format!("[Consigne d'Akastan] {details}"), &mut seg, &mut audio).await;
     let _ = mem.ack(&alert.topic).await; // Monsieur est au courant : pas de relance, sauf aggravation
     let mut scribe = scribe_open.await.ok().flatten();
+    seg.set_patience(akastan_voice::home::PATIENCE); // Monsieur identifié : on le laisse hésiter
     let mut last_voice = Instant::now();
     loop {
         if tools.ended() || started.elapsed() > max || last_voice.elapsed() > Duration::from_secs(45) || *remote.borrow() {

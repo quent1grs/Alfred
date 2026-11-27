@@ -21,6 +21,7 @@ pub mod home;
 pub mod models;
 pub mod stt;
 pub mod tts;
+pub mod turn;
 pub mod media;
 pub mod scribe;
 pub mod sip;

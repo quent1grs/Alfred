@@ -18,6 +18,7 @@ opus = "0.4"
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "http2", "stream"] }
 rsipstack = { version = "0.8.8", features = ["srv_lookup"] }
+rustfft = "6.4.1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
 serde_json = "1.0.154"
@@ -28,6 +29,7 @@ tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "fs", 
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
 tokio-util = "0.7.20"
 tracing = "0.1.44"
+tract-onnx = "0.23.10"
 unicode-normalization = "0.1.26"
 webrtc-srtp = "0.17.3"
 

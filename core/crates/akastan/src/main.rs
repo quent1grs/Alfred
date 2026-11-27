@@ -252,7 +252,9 @@ fn selftest_voice(path: String) -> i32 {
         let Some(pos) = raw.windows(4).position(|w| w == b"data") else { return 1 };
         let pcm: Vec<f32> = raw[pos + 8..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
         let Ok((vad, wake, stt)) = akastan_voice::models::loaded().await else { return 1 };
-        let mut seg = akastan_voice::home::Segmenter::new(akastan_voice::stt::Vad::load(&vad).expect("VAD"));
+        let turn = akastan_voice::models::turn().await;
+        let mut seg = akastan_voice::home::Segmenter::new(akastan_voice::stt::Vad::load(&vad).expect("VAD")).with_turn(turn.clone());
+        seg.set_patience(akastan_voice::home::PATIENCE);
         let mut audio = pcm.clone();
         audio.extend(std::iter::repeat_n(0.0, 32_000)); // deux secondes de silence pour clore la prise de parole
         if std::env::var_os("AKASTAN_VAD_DEBUG").is_some() {
@@ -278,6 +280,17 @@ fn selftest_voice(path: String) -> i32 {
             return 1;
         };
         println!("prise de parole : {:.1} s, détectée en {:.0} ms de calcul", rec.len() as f32 / 16_000.0, t0.elapsed().as_millis());
+        if let Some(t) = &turn {
+            // phrase entière, puis coupée aux deux tiers : la première doit sembler finie, pas la seconde
+            let speech = &pcm[..pcm.len().min(rec.len())];
+            let cut = &speech[..speech.len() * 2 / 3];
+            let mut cut = cut.to_vec();
+            cut.extend(std::iter::repeat_n(0.0, 4000));
+            let t3 = std::time::Instant::now();
+            let full = t.complete(&rec).unwrap_or(-1.0);
+            let dt = t3.elapsed().as_millis();
+            println!("Smart Turn ({dt} ms) : phrase entière {full:.2} ; coupée aux 2/3 {:.2} (finie si ≥ 0,5)", t.complete(&cut).unwrap_or(-1.0));
+        }
         let (w, s) = (wake.clone(), stt.clone());
         let r2 = rec.clone();
         let t1 = std::time::Instant::now();
