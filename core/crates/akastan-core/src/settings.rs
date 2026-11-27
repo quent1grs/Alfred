@@ -31,6 +31,22 @@ pub struct Settings {
     pub finance: Finance,
     pub antispam: AntiSpam,
     pub hud: Hud,
+    pub markets: Markets,
+}
+
+/// Marchés suivis (symboles Yahoo Finance : « AIR.PA », « ^FCHI », « EURUSD=X », « BTC-EUR »).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Markets {
+    pub watchlist: Vec<String>,
+    /// Variation du jour (%) qui fait remonter une valeur au Vigile.
+    pub alert_pct: f64,
+}
+
+impl Default for Markets {
+    fn default() -> Self {
+        Self { watchlist: Vec::new(), alert_pct: 5.0 }
+    }
 }
 
 impl Default for Settings {
@@ -49,6 +65,7 @@ impl Default for Settings {
             finance: Finance::default(),
             antispam: AntiSpam::default(),
             hud: Hud::default(),
+            markets: Markets::default(),
         }
     }
 }

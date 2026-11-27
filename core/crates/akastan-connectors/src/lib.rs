@@ -10,7 +10,9 @@ pub mod gmail;
 pub mod gocardless;
 pub mod ics;
 pub mod imap;
+pub mod markets;
 pub mod weather;
+pub mod web;
 
 pub use reqwest;
 

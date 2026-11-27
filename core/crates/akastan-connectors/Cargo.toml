@@ -10,6 +10,7 @@ akastan-core = { version = "0.2.0", path = "../akastan-core" }
 async-trait = "0.1.92"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
+futures-util = "0.3.34"
 hex = "0.4.3"
 hmac = "0.13.0"
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
@@ -27,6 +28,7 @@ tracing = "0.1.44"
 webpki-roots = "1.0.12"
 
 [dev-dependencies]
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

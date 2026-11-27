@@ -228,3 +228,14 @@ téléphone. Préréglages : « Tout local », « Équilibré » (actuel), « Qu
 | Optimisations | voix en flux continu (WebSocket), cerveau prêt d'avance (option), libération de la transcription au repos (option), mises à jour signées Ed25519 ; détecteur « Alfred » dédié : plus tard |
 
 Reste : essais avec Monsieur (interface, conversation complète, présence, mémoire), intégration continue Windows/Linux.
+
+### Internet et marchés (27/11)
+
+- **Internet** (natif, Rust) : `web.chercher` (Brave Search, clé gratuite) et `web.lire` (texte d'une page). Contenu
+  externe : la conversation devient « contaminée » (écritures soumises à l'accord de Monsieur) ; adresses de la
+  maison refusées (réseau local, boucle locale, résolution vérifiée puis épinglée, redirections revérifiées).
+- **Marchés** (natif, Rust) : cours et variation du jour de la liste de Monsieur, historique pour les courbes du HUD,
+  alerte au Vigile au-delà d'un seuil, ligne dans la situation du moment (briefing). Source : Yahoo Finance (API
+  publique sans clé, non officielle).
+- Pas d'onglet « API » : tout autre service passe par un connecteur MCP (distant de préférence).
+- Correctif : après « terminer », plus aucun texte du cerveau n'est dit (Alfred répétait son adieu).

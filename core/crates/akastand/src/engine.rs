@@ -302,6 +302,11 @@ impl Engine {
         if let Some(b) = &bank {
             connectors.push(b.clone());
         }
+        // Internet : lecture de pages toujours ; recherche si une clé Brave est donnée
+        connectors.push(akastan_connectors::web::Web::new(http.clone(), vault.get(names::BRAVE_API_KEY)));
+        if !settings.markets.watchlist.is_empty() {
+            connectors.push(akastan_connectors::markets::Markets::new(http.clone(), settings.markets.watchlist.clone(), settings.markets.alert_pct));
+        }
 
         // actions
         let reminders = Reminders::new(db.clone());
@@ -586,6 +591,13 @@ impl Engine {
                     if !soon.is_empty() {
                         external = true;
                         lines.push(format!("Prochains rendez-vous :\n{}", soon.join("\n")));
+                    }
+                }
+                "markets" => {
+                    let snap = c.snapshot().await;
+                    let q: Vec<String> = snap["cours"].as_array().into_iter().flatten().map(|q| format!("{} {} {} ({:+.1} %)", q["nom"].as_str().unwrap_or_default(), q["cours"], q["devise"].as_str().unwrap_or_default(), q["variation_pct"].as_f64().unwrap_or(0.0))).collect();
+                    if !q.is_empty() {
+                        lines.push(format!("Bourse (liste de Monsieur) : {}", q.join(" ; ")));
                     }
                 }
                 "gmail" => {

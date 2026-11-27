@@ -26,6 +26,8 @@ pub struct ClaudeSession {
     _dir: tempfile::TempDir,
     next_request: u64,
     notes: Vec<String>,
+    /// Pour savoir quand « terminer » a été appelé : plus rien n'est dit ensuite.
+    tools: ToolBox,
 }
 
 /// Trouve `claude` : PATH, puis les emplacements d'installation habituels.
@@ -68,7 +70,7 @@ impl ClaudeSession {
     /// `token` : jeton d'abonnement (`claude setup-token`) quand le noyau n'a pas de session `claude` ouverte.
     pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>) -> Result<Self> {
         let claude = find_claude().ok_or_else(|| Error::Provider("programme « claude » introuvable".into()))?;
-        let bridge = BridgeServer::start(tools)?;
+        let bridge = BridgeServer::start(tools.clone())?;
         let mcp = json!({"mcpServers": {"akastan": {
             "type": "stdio",
             "command": current_exe()?,
@@ -105,7 +107,7 @@ impl ClaudeSession {
             .map_err(|e| Error::Provider(format!("lancement de claude : {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Provider("stdin".into()))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| Error::Provider("stdout".into()))?).lines();
-        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new() })
+        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools })
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -144,6 +146,12 @@ impl Session for ClaudeSession {
             };
             let Some(line) = line else { return Err(Error::Provider("claude s'est arrêté".into())) };
             let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            // « terminer » appelé : la phrase d'adieu est déjà dite ; tout ce que le modèle ajouterait après
+            // l'outil serait une redite (il répète souvent son adieu) : on coupe
+            if self.tools.ended() && !interrupted {
+                interrupted = true;
+                self.interrupt().await;
+            }
             match v["type"].as_str() {
                 Some("stream_event") => {
                     let ev = &v["event"];

@@ -58,6 +58,8 @@ pub mod names {
     pub const GOCARDLESS_SECRET_ID: &str = "gocardless_secret_id";
     pub const GOCARDLESS_SECRET_KEY: &str = "gocardless_secret_key";
     pub const GOCARDLESS_TOKENS: &str = "gocardless_tokens";
+    /// Recherche sur Internet (Brave Search API).
+    pub const BRAVE_API_KEY: &str = "brave_api_key";
     /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
     pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
 

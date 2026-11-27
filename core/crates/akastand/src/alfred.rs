@@ -16,7 +16,7 @@ pub type McpCatalog = Arc<tokio::sync::RwLock<Vec<(String, String, String, Value
 
 /// Les actions qui ramènent du contenu externe dans la conversation.
 fn taints(action: &str) -> bool {
-    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action == "mcp.call"
+    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action == "mcp.call"
 }
 
 fn card_from(v: &Value) -> Card {
