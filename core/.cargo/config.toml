@@ -1,0 +1,6 @@
+# macOS : signature stable des exécutables de développement (voir packaging/sign-and-run.sh)
+[target.aarch64-apple-darwin]
+runner = "packaging/sign-and-run.sh"
+
+[target.x86_64-apple-darwin]
+runner = "packaging/sign-and-run.sh"
