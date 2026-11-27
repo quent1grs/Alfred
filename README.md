@@ -1,10 +1,11 @@
 # Akastan
 
-Alfred, majordome numérique : une application de bureau native en Rust (GPUI), sans serveur ni page web.
+Alfred, majordome numérique, en Rust natif (GPUI), sans page web : un **noyau** toujours allumé (`akastand`, macOS ou
+Linux) et un **client** sur chaque appareil (`akastan`, macOS, Windows, Linux), reliés par une liaison chiffrée.
 
-- **À la maison** : on dit « Alfred » ; un HUD transparent apparaît, Alfred répond à la voix (ElevenLabs) et montre
-  ce dont il parle. Aucun texte échangé : la voix seulement.
-- **Absent** : une alerte grave déclenche un appel sur Linphone (chiffré), puis sur le portable par la ligne OVH
+- **Devant un appareil** : on dit « Alfred » ; un HUD transparent apparaît sur cet appareil, Alfred répond à la voix
+  (ElevenLabs) et montre ce dont il parle. Aucun texte échangé : la voix seulement, transcrite sur l'appareil.
+- **Absent** (aucun appareil utilisé depuis un moment) : une alerte grave déclenche un appel sur Linphone (chiffré), puis sur le portable par la ligne OVH
   sans réponse. Rien de personnel n'est dit avant la phrase secrète, vérifiée en local.
 - **En fond** : le Vigile trie mails, agenda, banque et GitHub en local (Ollama, lancé à la demande).
 - **Cerveau** : `claude` (abonnement) par défaut, ou tout fournisseur compatible OpenAI ; serveurs MCP au choix.

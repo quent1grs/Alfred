@@ -213,3 +213,18 @@ téléphone. Préréglages : « Tout local », « Équilibré » (actuel), « Qu
 - **Scribe pour la transcription de l'appareil** : proposé en option (Modèles par besoin). La voix ne part qu'une fois
   « Alfred » reconnu sur l'appareil (ou pendant une conversation), passe par le noyau qui détient la clé, et n'est pas
   conservée par ElevenLabs.
+
+### État au 27/11/2026 (soir)
+
+| Étape | État |
+|---|---|
+| 10. Noyau / client | fait — `akastand` et `akastan`, protocole `akastan-link` versionné ; vérifié de bout en bout sans interface (appairage, refus d'un code faux et d'un faux noyau, Alfred Medic à travers la liaison) |
+| 11. Liaison et appairage | fait — QUIC (quinn + rustls), empreintes épinglées, code à usage unique contenant le début de l'empreinte du noyau, révocation |
+| 12. Profils | fait — un moteur, un coffre et une base par personne ; profil principal aux emplacements d'origine |
+| 13. Son côté client | écrit — écoute, Smart Turn et transcription sur l'appareil, voix Opus du noyau vers l'appareil, interruption ; option Scribe (via le noyau) |
+| 14. Présence automatique | écrite — inactivité de chaque appareil (macOS, Windows, X11 ; Wayland : présent tant que connecté), HUD et voix vers l'appareil actif |
+| 15. Assistant, Connexions, Alfred Medic | écrits — avec essais du cerveau, de la voix, de Linphone, d'Ollama |
+| 16. Noyau Linux, services, paquets | écrit — coffre fichier `systemd-creds`, `akastand service install`, unité serveur durcie, `Akastan.app` avec le noyau, ouverture avec la session |
+| Optimisations | voix en flux continu (WebSocket), cerveau prêt d'avance (option), libération de la transcription au repos (option), mises à jour signées Ed25519 ; détecteur « Alfred » dédié : plus tard |
+
+Reste : essais avec Monsieur (interface, conversation complète, présence, mémoire), intégration continue Windows/Linux.
