@@ -1,0 +1,309 @@
+//! Texte et parole : normalisation, phrase secrète, mot « Alfred », français parlé, découpage en phrases.
+
+use std::sync::LazyLock;
+
+use regex::Regex;
+use unicode_normalization::UnicodeNormalization;
+
+/// Minuscules, sans accents ni ponctuation.
+pub fn normalize(text: &str) -> String {
+    let t: String = text.to_lowercase().nfkd().filter(|c| !unicode_normalization::char::is_combining_mark(*c)).collect();
+    t.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// La phrase dite correspond-elle au secret ? Tolère accents, ponctuation, un mot mal entendu ; pas une autre phrase.
+pub fn passphrase_matches(said: &str, secret: &str) -> bool {
+    let (s, r) = (normalize(said), normalize(secret));
+    if r.is_empty() {
+        return false;
+    }
+    if ct_eq(&s, &r) || format!(" {s} ").contains(&format!(" {r} ")) {
+        return true;
+    }
+    let words: Vec<&str> = s.split(' ').collect();
+    let n = r.split(' ').count();
+    for size in [n.saturating_sub(1).max(1), n, n + 1] {
+        for i in 0..words.len().saturating_sub(size) + 1 {
+            let window = words[i..(i + size).min(words.len())].join(" ");
+            if strsim::normalized_levenshtein(&window, &r) >= 0.85 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Réponses réflexes au décroché : ni une tentative, ni une erreur.
+const FILLERS: [&str; 12] = ["allo", "oui", "bonjour", "bonsoir", "hello", "ouais", "salut", "pardon", "quoi", "comment", "euh", "ok"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unlock {
+    Ok,
+    Bad,
+    Locked,
+    Ignore,
+}
+
+#[derive(Debug, Default)]
+pub struct PassphraseCheck {
+    pub tries: u8,
+    pub unlocked: bool,
+}
+
+impl PassphraseCheck {
+    pub const MAX_TRIES: u8 = 3;
+
+    pub fn hear(&mut self, said: &str, secret: &str) -> Unlock {
+        if passphrase_matches(said, secret) {
+            self.unlocked = true;
+            return Unlock::Ok;
+        }
+        let n = normalize(said);
+        let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+        if words.is_empty() || (words.len() <= 2 && words.iter().all(|w| FILLERS.contains(w))) {
+            return Unlock::Ignore;
+        }
+        self.tries += 1;
+        if self.tries >= Self::MAX_TRIES { Unlock::Locked } else { Unlock::Bad }
+    }
+}
+
+/// `None` si « Alfred » n'a pas été dit ; sinon la suite de la phrase (éventuellement vide).
+pub fn wake_request(transcript: &str) -> Option<String> {
+    static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(al ?fr[eé]d\w*|alfrede?)\b[\s,.!?…:-]*").unwrap());
+    let n = normalize(transcript);
+    let words: Vec<&str> = n.split(' ').collect();
+    let hit = words.iter().enumerate().any(|(i, w)| {
+        *w == "alfred" || strsim::normalized_levenshtein(w, "alfred") >= 0.8 || (*w == "al" && words.get(i + 1).is_some_and(|x| x.starts_with("fred")))
+    });
+    if !hit {
+        return None;
+    }
+    Some(match SPLIT.splitn(transcript, 2).nth(1) {
+        Some(rest) => rest.trim().to_string(),
+        None => String::new(),
+    })
+}
+
+/// « Je confirme » / « annulez » dits par Monsieur (phrase courte, sans autre demande).
+pub fn decision(said: &str) -> Option<bool> {
+    let n = normalize(said);
+    let words = n.split(' ').count();
+    if words > 6 {
+        return None;
+    }
+    const YES: [&str; 5] = ["je confirme", "confirme", "c est confirme", "je valide", "oui je confirme"];
+    const NO: [&str; 5] = ["annulez", "annule", "annuler", "j annule", "non annulez"];
+    if YES.iter().any(|y| n == *y || n.starts_with(&format!("{y} ")) || n.ends_with(&format!(" {y}"))) {
+        return Some(true);
+    }
+    if NO.iter().any(|y| n == *y || n.starts_with(&format!("{y} ")) || n.ends_with(&format!(" {y}"))) {
+        return Some(false);
+    }
+    None
+}
+
+// ------------------------------------------------------------------ nombres en lettres
+
+const UNITS: [&str; 17] = ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze", "treize", "quatorze", "quinze", "seize"];
+const TENS: [&str; 7] = ["", "dix", "vingt", "trente", "quarante", "cinquante", "soixante"];
+
+fn below_100(n: u64) -> String {
+    match n {
+        0..=16 => UNITS[n as usize].into(),
+        17..=19 => format!("dix-{}", UNITS[(n - 10) as usize]),
+        20..=69 => {
+            let (t, u) = (n / 10, n % 10);
+            match u {
+                0 => TENS[t as usize].into(),
+                1 => format!("{} et un", TENS[t as usize]),
+                _ => format!("{}-{}", TENS[t as usize], UNITS[u as usize]),
+            }
+        }
+        70..=79 => {
+            if n == 71 { "soixante et onze".into() } else { format!("soixante-{}", below_100(n - 60)) }
+        }
+        80 => "quatre-vingts".into(),
+        _ => format!("quatre-vingt-{}", below_100(n - 80)),
+    }
+}
+
+fn below_1000(n: u64) -> String {
+    let (h, r) = (n / 100, n % 100);
+    let head = match h {
+        0 => String::new(),
+        1 => "cent".into(),
+        _ => format!("{} cent{}", UNITS[h as usize], if r == 0 { "s" } else { "" }),
+    };
+    match (head.is_empty(), r) {
+        (true, _) => below_100(r),
+        (false, 0) => head,
+        (false, _) => format!("{head} {}", below_100(r)),
+    }
+}
+
+/// Nombre entier en lettres (orthographe traditionnelle).
+pub fn number_fr(n: u64) -> String {
+    if n < 1000 {
+        return below_1000(n);
+    }
+    let mut parts = Vec::new();
+    for (scale, one, many) in [(1_000_000_000, "un milliard", "milliards"), (1_000_000, "un million", "millions")] {
+        if !(n / scale).is_multiple_of(1000) || n >= scale {
+            let k = n / scale % 1000;
+            if k == 1 {
+                parts.push(one.to_string());
+            } else if k > 1 {
+                parts.push(format!("{} {many}", below_1000(k)));
+            }
+        }
+    }
+    let thousands = n / 1000 % 1000;
+    if thousands == 1 {
+        parts.push("mille".into());
+    } else if thousands > 1 {
+        parts.push(format!("{} mille", below_1000(thousands).trim_end_matches('s')));
+    }
+    let rest = n % 1000;
+    if rest > 0 {
+        parts.push(below_1000(rest));
+    }
+    parts.join(" ")
+}
+
+const MONTHS: [&str; 12] = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+
+/// Texte → français parlé, juste avant la synthèse : le signe moins ne disparaît jamais (« -142 € » ne doit pas
+/// devenir « cent quarante-deux euros »), dates et indications scéniques retirées.
+pub fn to_spoken(text: &str) -> String {
+    static STAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\*[^*\n]{1,40}\*|\[[^\]\n]{1,40}\]").unwrap());
+    static AMOUNT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?P<neg>[-−–]\s?)?(?P<int>\d{1,3}(?:[  .]\d{3})+|\d+)(?:,(?P<dec>\d{1,2}))?\s?(?:€|EUR\b|euros?\b)").unwrap());
+    static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?P<d>[0-3]?\d)/(?P<m>[01]?\d)(?:/(?P<y>\d{2,4}))?\b").unwrap());
+    static NEG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w\d])[-−–](\d)").unwrap());
+    let t = STAGE.replace_all(text, "");
+    let t = AMOUNT.replace_all(&t, |c: &regex::Captures| {
+        let n: u64 = c["int"].chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
+        let mut s = format!("{}{} {}", if c.name("neg").is_some() { "moins " } else { "" }, number_fr(n), if n <= 1 { "euro" } else { "euros" });
+        if let Some(d) = c.name("dec") {
+            let cents: u64 = format!("{:0<2}", d.as_str()).parse().unwrap_or(0);
+            if cents > 0 {
+                s.push(' ');
+                s.push_str(&number_fr(cents));
+            }
+        }
+        s
+    });
+    let t = DATE.replace_all(&t, |c: &regex::Captures| {
+        let (d, m): (u32, usize) = (c["d"].parse().unwrap_or(0), c["m"].parse().unwrap_or(0));
+        if !(1..=31).contains(&d) || !(1..=12).contains(&m) {
+            return c[0].to_string();
+        }
+        let day = if d == 1 { "premier".to_string() } else { d.to_string() };
+        match c.name("y") {
+            Some(y) => format!("{day} {} {}", MONTHS[m - 1], y.as_str()),
+            None => format!("{day} {}", MONTHS[m - 1]),
+        }
+    });
+    let t = NEG.replace_all(&t, "${1}moins ${2}");
+    t.replace("Akastan", "Akastane").replace("dashboard", "tableau de bord")
+}
+
+/// Découpe un flux de texte en phrases à dire dès qu'elles sont complètes.
+#[derive(Default)]
+pub struct Sentences {
+    buf: String,
+}
+
+impl Sentences {
+    /// Ajoute du texte ; renvoie les phrases terminées.
+    pub fn push(&mut self, chunk: &str) -> Vec<String> {
+        self.buf.push_str(chunk);
+        let mut out = Vec::new();
+        loop {
+            let cut = self.buf.char_indices().find(|(i, c)| {
+                matches!(c, '.' | '!' | '?' | '…' | ';' | ':')
+                    && self.buf[i + c.len_utf8()..].starts_with(|n: char| n.is_whitespace())
+                    // pas de coupure dans « 3.5 » ni après une abréviation courte
+                    && !self.buf[..*i].ends_with(|p: char| p.is_ascii_digit())
+            });
+            match cut {
+                Some((i, c)) if i + c.len_utf8() >= 12 => {
+                    let s = self.buf[..i + c.len_utf8()].trim().to_string();
+                    self.buf.drain(..i + c.len_utf8());
+                    out.push(s);
+                }
+                _ => return out,
+            }
+        }
+    }
+
+    pub fn finish(&mut self) -> Option<String> {
+        let s = std::mem::take(&mut self.buf).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passphrase() {
+        assert!(passphrase_matches("Les sanglots longs des violons", "les sanglots longs des violons"));
+        assert!(passphrase_matches("euh, les sanglot longs des violons !", "Les sanglots longs des violons"));
+        assert!(!passphrase_matches("bonjour Alfred", "Les sanglots longs des violons"));
+        let mut c = PassphraseCheck::default();
+        assert_eq!(c.hear("Allô ?", "secret phrase ici"), Unlock::Ignore);
+        assert_eq!(c.hear("autre chose", "secret phrase ici"), Unlock::Bad);
+    }
+
+    #[test]
+    fn wake() {
+        assert_eq!(wake_request("Alfred, quel temps demain ?").as_deref(), Some("quel temps demain ?"));
+        assert_eq!(wake_request("Alfréd").as_deref(), Some(""));
+        assert_eq!(wake_request("Al fred, la météo").as_deref(), Some("la météo"));
+        assert_eq!(wake_request("bonjour à tous"), None);
+    }
+
+    #[test]
+    fn decisions() {
+        assert_eq!(decision("Je confirme."), Some(true));
+        assert_eq!(decision("Oui, je confirme"), Some(true));
+        assert_eq!(decision("Annulez !"), Some(false));
+        // transcriptions réelles de Whisper
+        assert_eq!(decision("Alfred, annulé."), Some(false));
+        assert_eq!(decision("Alfred, je confirme."), Some(true));
+        assert_eq!(decision("je confirme que demain il pleut et que j'ai rendez-vous chez le dentiste"), None);
+        assert_eq!(decision("quel temps fait-il"), None);
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(number_fr(71), "soixante et onze");
+        assert_eq!(number_fr(80), "quatre-vingts");
+        assert_eq!(number_fr(97), "quatre-vingt-dix-sept");
+        assert_eq!(number_fr(200), "deux cents");
+        assert_eq!(number_fr(1240), "mille deux cent quarante");
+        assert_eq!(number_fr(2_000_000), "deux millions");
+    }
+
+    #[test]
+    fn spoken() {
+        assert_eq!(to_spoken("Solde : -142 € *pause*"), "Solde : moins cent quarante-deux euros ");
+        assert_eq!(to_spoken("Le 1/12, 1 240,50 €."), "Le premier décembre, mille deux cent quarante euros cinquante.");
+        assert_eq!(to_spoken("Il fera -3 degrés"), "Il fera moins 3 degrés");
+    }
+
+    #[test]
+    fn sentences() {
+        let mut s = Sentences::default();
+        assert!(s.push("Bonjour Monsieur").is_empty());
+        assert_eq!(s.push(". Il fait 3.5 degrés. Et").as_slice(), ["Bonjour Monsieur.", "Il fait 3.5 degrés."]);
+        assert_eq!(s.finish().as_deref(), Some("Et"));
+    }
+}

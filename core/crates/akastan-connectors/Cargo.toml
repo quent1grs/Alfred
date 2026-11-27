@@ -1,0 +1,36 @@
+[package]
+name = "akastan-connectors"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+akastan-core = { version = "0.2.0", path = "../akastan-core" }
+async-trait = "0.1.92"
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+hex = "0.4.3"
+hmac = "0.13.0"
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
+mail-parser = "1.0.2"
+regex = "1.13.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls-no-provider", "http2", "query"] }
+rrule = "0.14.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+sha2 = "0.11.2"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
+tracing = "0.1.44"
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6"
+objc2-event-kit = { version = "0.3.2", features = ["EKEventStore", "EKEvent", "EKCalendar", "EKCalendarItem", "EKTypes", "EKParticipant", "block2"] }
+objc2-foundation = { version = "0.3.2", features = ["NSDate", "NSArray", "NSString", "NSPredicate", "NSError"] }

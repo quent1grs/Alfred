@@ -1,0 +1,254 @@
+//! Le HUD : fenêtre plein écran transparente, traversée par les clics, qui n'affiche que la pastille d'Alfred,
+//! les coins de cadrage et les cartes d'information. Jamais de texte de conversation.
+
+use std::time::Duration;
+
+use akastan_core::hud::{Body, Card, CardKind, HudState, Presence, Row};
+use gpui_kit::{
+    Animation, AnimationExt as _, AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    Styled, Window, div, ease_in_out, prelude::*, px,
+};
+
+use crate::{chart, theme};
+
+pub struct HudView {
+    pub state: HudState,
+}
+
+impl HudView {
+    pub fn new() -> Self {
+        Self { state: HudState::default() }
+    }
+}
+
+fn presence_label(p: Presence) -> &'static str {
+    match p {
+        Presence::Idle => "",
+        Presence::Listening => "à l'écoute",
+        Presence::Thinking => "réfléchit",
+        Presence::Speaking => "parle",
+    }
+}
+
+fn kind_glyph(k: CardKind) -> &'static str {
+    match k {
+        CardKind::Info => "◦",
+        CardKind::Weather => "☀︎",
+        CardKind::Agenda => "◷",
+        CardKind::Mail => "✉︎",
+        CardKind::Finance => "€",
+        CardKind::Task => "✓",
+        CardKind::Alert => "!",
+        CardKind::Github => "⌥",
+    }
+}
+
+fn corner(top: bool, left: bool, visible: bool) -> impl IntoElement {
+    let mut c = div().absolute().size(px(26.0)).border_color(theme::corner());
+    c = if top { c.top(px(22.0)).border_t(px(1.0)) } else { c.bottom(px(22.0)).border_b(px(1.0)) };
+    c = if left { c.left(px(22.0)).border_l(px(1.0)) } else { c.right(px(22.0)).border_r(px(1.0)) };
+    c = match (top, left) {
+        (true, true) => c.rounded_tl(px(theme::RADIUS)),
+        (true, false) => c.rounded_tr(px(theme::RADIUS)),
+        (false, true) => c.rounded_bl(px(theme::RADIUS)),
+        (false, false) => c.rounded_br(px(theme::RADIUS)),
+    };
+    let id = SharedString::from(format!("corner-{top}-{left}-{visible}"));
+    c.with_animation(id, Animation::new(Duration::from_millis(500)).with_easing(ease_in_out), move |el, t| {
+        el.opacity(if visible { t } else { 1.0 - t })
+    })
+}
+
+fn glass() -> gpui_kit::Div {
+    div()
+        .bg(theme::glass())
+        .border(px(0.5))
+        .border_color(theme::border())
+        .rounded(px(theme::RADIUS))
+        .shadow(vec![gpui_kit::BoxShadow {
+            color: theme::shadow(),
+            offset: gpui_kit::point(px(0.0), px(18.0)),
+            blur_radius: px(50.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+}
+
+/// Pastille d'état en haut au centre : point bleu pulsant, « Alfred », onde animée quand il parle.
+fn status_pill(state: &HudState) -> AnyElement {
+    let speaking = state.presence == Presence::Speaking;
+    let level = state.level;
+    let bars = [5.0_f32, 11.0, 16.0, 8.0, 13.0, 6.0];
+    let wave = div().flex().items_center().gap(px(3.0)).h(px(16.0)).children(bars.iter().enumerate().map(|(i, &h)| {
+        let bar = div().w(px(2.0)).rounded(px(1.0)).bg(theme::text());
+        if speaking {
+            let base = h * (0.45 + 0.55 * level.max(0.25));
+            bar.h(px(base))
+                .with_animation(
+                    SharedString::from(format!("wave-{i}")),
+                    Animation::new(Duration::from_millis(800 + 130 * i as u64)).repeat().with_easing(ease_in_out),
+                    move |el, t| {
+                        let k = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
+                        el.h(px(base * (0.35 + 0.65 * k)))
+                    },
+                )
+                .into_any_element()
+        } else {
+            bar.h(px(3.0)).opacity(0.5).into_any_element()
+        }
+    }));
+    let dot = div().size(px(7.0)).rounded_full().bg(theme::accent()).with_animation(
+        "dot",
+        Animation::new(Duration::from_millis(1800)).repeat().with_easing(ease_in_out),
+        |el, t| el.opacity(0.55 + 0.45 * (1.0 - (2.0 * t - 1.0).abs())),
+    );
+    div()
+        .absolute()
+        .top(px(30.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            glass()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .h(px(34.0))
+                .px(px(16.0))
+                .text_size(px(12.0))
+                .child(dot)
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Alfred"))
+                .child(wave)
+                .child(div().text_color(theme::muted()).child(presence_label(state.presence)))
+                .with_animation(
+                    "pill-in",
+                    Animation::new(Duration::from_millis(450)).with_easing(gpui_kit::ease_out_quint()),
+                    |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
+                ),
+        )
+        .into_any_element()
+}
+
+fn rows(rows: &[Row]) -> impl IntoElement {
+    div().flex().flex_col().gap(px(7.0)).children(rows.iter().enumerate().map(|(i, r)| {
+        let mut line = div().flex().gap(px(10.0)).text_size(px(14.0)).line_height(px(19.0));
+        if !r.label.is_empty() {
+            line = line.child(
+                div().min_w(px(44.0)).text_size(px(12.0)).text_color(if r.emphasis { theme::accent() } else { theme::faint() }).child(r.label.clone()),
+            );
+        }
+        line.child(div().flex_1().text_color(theme::text()).child(r.text.clone())).with_animation(
+            SharedString::from(format!("row-{i}-{}", r.text)),
+            Animation::new(Duration::from_millis(350 + 45 * i as u64)).with_easing(gpui_kit::ease_out_quint()),
+            |el, t| el.opacity(t).ml(px(6.0 * (1.0 - t))),
+        )
+    }))
+}
+
+fn body(b: &Body) -> AnyElement {
+    match b {
+        Body::Rows { rows: r } => rows(r).into_any_element(),
+        Body::Metric { value, unit, caption } => div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(34.0)).font_weight(FontWeight::LIGHT).child(value.clone()))
+                    .child(div().text_size(px(15.0)).text_color(theme::muted()).child(unit.clone())),
+            )
+            .when(!caption.is_empty(), |d| d.child(div().text_size(px(13.0)).text_color(theme::muted()).child(caption.clone())))
+            .into_any_element(),
+        Body::Chart { points, labels, threshold } => div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(chart::sparkline(points.clone(), *threshold, 46.0))
+            .when(!labels.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_size(px(10.0))
+                        .text_color(theme::faint())
+                        .children(labels.iter().map(|l| div().child(l.clone()))),
+                )
+            })
+            .into_any_element(),
+        Body::Progress { value, caption } => div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .h(px(3.0))
+                    .w_full()
+                    .rounded(px(2.0))
+                    .bg(theme::hairline())
+                    .child(div().h_full().rounded(px(2.0)).bg(theme::accent()).w(gpui_kit::relative(*value))),
+            )
+            .when(!caption.is_empty(), |d| d.child(div().text_size(px(12.0)).text_color(theme::muted()).child(caption.clone())))
+            .into_any_element(),
+    }
+}
+
+fn card(c: &Card) -> AnyElement {
+    glass()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .pt(px(14.0))
+        .px(px(16.0))
+        .pb(px(16.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .text_size(px(11.0))
+                .child(div().text_color(theme::faint()).child(kind_glyph(c.kind)))
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(c.title.clone()))
+                .child(div().ml_auto().text_color(theme::faint()).child(c.meta.clone())),
+        )
+        .children(c.body.iter().map(body))
+        .with_animation(
+            SharedString::from(format!("card-{}", c.id)),
+            Animation::new(Duration::from_millis(420)).with_easing(gpui_kit::ease_out_quint()),
+            |el, t| el.opacity(t).mt(px(-8.0 * (1.0 - t))),
+        )
+        .into_any_element()
+}
+
+impl Render for HudView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let s = &self.state;
+        let active = s.presence != Presence::Idle;
+        div()
+            .size_full()
+            .relative()
+            .font_family(theme::FONT)
+            .text_color(theme::text())
+            .when(active, |d| {
+                d.child(corner(true, true, true))
+                    .child(corner(true, false, true))
+                    .child(corner(false, true, true))
+                    .child(corner(false, false, true))
+                    .child(status_pill(s))
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(96.0))
+                    .right(px(44.0))
+                    .w(px(340.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .children(s.cards.iter().map(card)),
+            )
+    }
+}

@@ -1,0 +1,641 @@
+//! Moteur d'Akastan : connecteurs → pipeline → escalade (maison : voix + HUD ; absent : téléphone),
+//! actions et validations, rappels, briefing, présence. Tout tourne dans ce processus.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use akastan_brain::mcp::McpHub;
+use akastan_brain::persona;
+use akastan_connectors::calendar::Calendar;
+use akastan_connectors::github::Github;
+use akastan_connectors::gmail::Gmail;
+use akastan_connectors::gocardless::Bank;
+use akastan_connectors::ics::IcsSource;
+use akastan_connectors::weather::Weather;
+use akastan_connectors::{Connector, http_client};
+use akastan_core::actions::{ActionService, ActionSpec, ApprovalNotifier, Policy, Registry, Status};
+use akastan_core::domain::{Alert, Event, Level};
+use akastan_core::hud::{Card, CardKind, Confirm, HudCommand, HudEvent, Row};
+use akastan_core::llm::{Ollama, Router};
+use akastan_core::memory::{Cooldowns, Memory};
+use akastan_core::notes::Notes;
+use akastan_core::pipeline::{Escalation, Pipeline, Presence};
+use akastan_core::scheduler::{Reminders, next_daily};
+use akastan_core::secrets::{Vault, names};
+use akastan_core::settings::{CalendarSource, Settings};
+use akastan_core::store::{Db, new_id, now_ms};
+use akastan_core::vigile::Vigile;
+use akastan_voice::home::{Decider, Home, HomeCommand, HomeConfig, Models, Opener};
+use async_trait::async_trait;
+use chrono::Utc;
+use rusqlite::params;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, mpsc};
+
+use crate::alfred::{self, McpCatalog};
+
+/// Validation demandée : carte de confirmation dans le HUD.
+struct HudApprovals(mpsc::UnboundedSender<HudCommand>);
+
+impl ApprovalNotifier for HudApprovals {
+    fn ask(&self, id: &str, summary: &str) {
+        let _ = self.0.send(HudCommand::Confirm(Confirm { action_id: id.into(), text: summary.into() }));
+    }
+    fn done(&self, id: &str) {
+        let _ = self.0.send(HudCommand::ConfirmDone(id.into()));
+    }
+}
+
+/// Escalade selon la présence.
+struct Escalate {
+    hud: mpsc::UnboundedSender<HudCommand>,
+    home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
+    phone: Arc<crate::phone::Phone>,
+}
+
+#[async_trait]
+impl Escalation for Escalate {
+    async fn at_home(&self, a: &Alert) {
+        let kind = match a.source.as_str() {
+            "gmail" => CardKind::Mail,
+            "calendar" => CardKind::Agenda,
+            "bank" => CardKind::Finance,
+            "github" => CardKind::Github,
+            _ => CardKind::Alert,
+        };
+        let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(if a.level == Level::Call { "urgent" } else { "à voir" }).rows(vec![Row::text(a.reason.clone())])));
+        if let Some(h) = self.home.lock().await.as_ref() {
+            let text = if a.level == Level::Call { "Pardonnez-moi d'interrompre, Monsieur : une affaire urgente requiert votre attention." } else { "Un point mérite votre attention." };
+            let context = format!("Alerte ({:?}) : {}. Pourquoi : {}. Contenu : {}. Monsieur vient d'en être averti ; réponds à ses questions, propose d'agir.", a.level, a.title, a.reason, a.body.chars().take(1500).collect::<String>());
+            let _ = h.send(HomeCommand::Announce { text: text.into(), context });
+        }
+    }
+    async fn call(&self, a: &Alert) {
+        self.phone.alert(a.clone()).await;
+    }
+}
+
+pub struct Engine {
+    pub settings: Arc<RwLock<Settings>>,
+    pub vault: Vault,
+    pub db: Db,
+    pub actions: ActionService,
+    pub pipeline: Arc<Pipeline>,
+    pub memory: Memory,
+    pub presence: Presence,
+    pub hud: mpsc::UnboundedSender<HudCommand>,
+    pub home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
+    pub connectors: Vec<Arc<dyn Connector>>,
+    pub gmail: Option<Arc<Gmail>>,
+    pub bank: Option<Arc<Bank>>,
+    pub weather: Option<Arc<Weather>>,
+    pub reminders: Reminders,
+    pub mcp: Arc<McpHub>,
+    pub mcp_catalog: McpCatalog,
+    pub phone: Arc<crate::phone::Phone>,
+    pub ollama: crate::ollama::OnDemand,
+    pub notes: Notes,
+}
+
+fn tasks_actions(db: &Db, reminders: &Reminders) -> Vec<ActionSpec> {
+    let (d1, d2, d3, r) = (db.clone(), db.clone(), db.clone(), reminders.clone());
+    vec![
+        ActionSpec::new("tasks.add", "Ajouter une tâche à la liste de Monsieur.", json!({"type": "object", "required": ["titre"], "properties": {"titre": {"type": "string"}, "echeance": {"type": "string", "description": "ISO 8601, facultatif"}}}), move |p: Value| {
+            let db = d1.clone();
+            async move {
+                let title: String = p["titre"].as_str().unwrap_or_default().chars().take(200).collect();
+                let due = p["echeance"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.timestamp_millis());
+                let id = new_id();
+                let i = id.clone();
+                db.call(move |c| Ok(c.execute("INSERT INTO tasks (id, title, due, done, created_at) VALUES (?1,?2,?3,0,?4)", params![i, title, due, now_ms()])?)).await?;
+                Ok(json!({"ok": true, "id": id}))
+            }
+        })
+        .autonomous()
+        .taint_safe(),
+        ActionSpec::new("tasks.list", "Tâches en cours de Monsieur.", json!({"type": "object", "properties": {}}), move |_| {
+            let db = d2.clone();
+            async move {
+                let rows = db.call(|c| {
+                    let mut st = c.prepare("SELECT id, title, due FROM tasks WHERE done = 0 ORDER BY COALESCE(due, created_at) LIMIT 30")?;
+                    let r = st.query_map([], |r| Ok(json!({"id": r.get::<_, String>(0)?, "titre": r.get::<_, String>(1)?, "echeance": r.get::<_, Option<i64>>(2)?.map(|ms| akastan_core::store::from_ms(ms).to_rfc3339())})))?.collect::<std::result::Result<Vec<_>, _>>()?;
+                    Ok(r)
+                }).await?;
+                Ok(json!(rows))
+            }
+        })
+        .read_only(),
+        ActionSpec::new("tasks.done", "Marquer une tâche comme faite.", json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}), move |p: Value| {
+            let db = d3.clone();
+            async move {
+                let id = p["id"].as_str().unwrap_or_default().to_string();
+                let n = db.call(move |c| Ok(c.execute("UPDATE tasks SET done = 1 WHERE id = ?1", params![id])?)).await?;
+                Ok(json!({"ok": n == 1}))
+            }
+        })
+        .autonomous()
+        .taint_safe(),
+        ActionSpec::new("rappel.ajouter", "Rappeler quelque chose à Monsieur plus tard (5 min à 7 jours).", json!({"type": "object", "required": ["minutes", "texte"], "properties": {"minutes": {"type": "integer"}, "texte": {"type": "string"}}}), move |p: Value| {
+            let r = r.clone();
+            async move {
+                let minutes = p["minutes"].as_i64().unwrap_or(15).clamp(5, 7 * 24 * 60);
+                let text: String = p["texte"].as_str().unwrap_or_default().chars().take(300).collect();
+                r.add("rappel", "rappel", Utc::now() + chrono::Duration::minutes(minutes), json!({"texte": text})).await?;
+                Ok(json!({"ok": true, "dans_minutes": minutes}))
+            }
+        })
+        .autonomous()
+        .taint_safe(),
+    ]
+}
+
+fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, autonomous: Vec<(String, Vec<String>)>) -> ActionSpec {
+    let policy_settings = settings.clone();
+    ActionSpec::new("mcp.call", "Appeler un outil d'un serveur MCP.", json!({"type": "object"}), move |p: Value| {
+        let (settings, vault, hub) = (settings.clone(), vault.clone(), hub.clone());
+        async move {
+            let server = p["server"].as_str().unwrap_or_default().to_string();
+            let Some(cfg) = settings.read().await.mcp.iter().find(|m| m.name == server && m.enabled).cloned() else {
+                return Err(akastan_core::error::Error::InvalidParams(format!("serveur MCP inconnu : {server}")));
+            };
+            let client = hub.client(&cfg, &vault).await.map_err(|e| akastan_core::error::Error::Other(e.to_string()))?;
+            let text = client.call(p["tool"].as_str().unwrap_or_default(), p["args"].clone()).await.map_err(|e| akastan_core::error::Error::Other(e.to_string()))?;
+            Ok(json!({"resultat": text}))
+        }
+    })
+    .policy(move |p| {
+        let (s, t) = (p["server"].as_str().unwrap_or_default(), p["tool"].as_str().unwrap_or_default());
+        // réglages du moment (un serveur ajouté depuis le lancement compte aussi) ; en cas de doute, validation
+        let live = policy_settings.try_read().ok().map(|st| st.mcp.iter().any(|m| m.name == s && m.autonomous_tools.iter().any(|x| x == t)));
+        let ok = live.unwrap_or_else(|| autonomous.iter().any(|(name, tools)| name == s && tools.iter().any(|x| x == t)));
+        if ok { Policy::Autonomous } else { Policy::Approval }
+    })
+    .summary(|p| format!("Outil {} du serveur {} : {}", p["tool"].as_str().unwrap_or(""), p["server"].as_str().unwrap_or(""), p["args"].to_string().chars().take(300).collect::<String>()))
+    .hidden()
+}
+
+impl Engine {
+    pub async fn start(settings: Settings, vault: Vault, hud: mpsc::UnboundedSender<HudCommand>, home_now: bool) -> anyhow::Result<Arc<Self>> {
+        let data = Settings::data_dir()?;
+        std::fs::create_dir_all(&data)?;
+        let key = vault.db_key()?;
+        let db = Db::open(&data.join("akastan.db"), &key)?;
+        let tz = settings.tz();
+        let http = http_client();
+
+        // connecteurs configurés
+        let mut connectors: Vec<Arc<dyn Connector>> = Vec::new();
+        let weather = (!settings.general.home_city.is_empty()).then(|| Weather::new(http.clone(), &settings.general.home_city, tz));
+        let gmail = match (settings.mail.gmail_address.is_empty(), vault.get(names::GMAIL_APP_PASSWORD)) {
+            (false, Some(pw)) => Some(Gmail::new(&settings.mail.gmail_address, pw, settings.mail.standard_senders.clone())),
+            _ => None,
+        };
+        // agenda : celui du Mac s'il est choisi (ou en automatique s'il est déjà autorisé), sinon l'adresse iCal
+        use akastan_connectors::calendar::Source;
+        let ics = vault.get(names::CALENDAR_ICS_URL).and_then(|u| IcsSource::new(http.clone(), u.expose(), &settings.mail.gmail_address, tz).ok());
+        let mac = || Source::Mac(akastan_connectors::calendar_mac::MacSource { exclude: settings.calendar.mac_exclude.clone() });
+        let calendar = match settings.calendar.source {
+            CalendarSource::Mac => {
+                if !akastan_connectors::calendar_mac::request().await {
+                    tracing::warn!("accès à l'agenda du Mac refusé");
+                }
+                Some(Calendar::new(mac(), tz))
+            }
+            CalendarSource::Auto if akastan_connectors::calendar_mac::authorized() => Some(Calendar::new(mac(), tz)),
+            CalendarSource::Auto | CalendarSource::Ics => ics.map(|s| Calendar::new(Source::Ics(s), tz)),
+        };
+        let github = vault.get(names::GITHUB_TOKEN).map(|t| Github::new(http.clone(), t, &settings.github.login));
+        let bank = match (vault.get(names::GOCARDLESS_SECRET_ID), vault.get(names::GOCARDLESS_SECRET_KEY), settings.bank.account_ids.is_empty()) {
+            (Some(i), Some(k), false) => Some(Bank::new(http.clone(), vault.clone(), i, k, settings.bank.account_ids.clone(), tz, settings.finance.horizon_days as i64, settings.finance.treasury_threshold)),
+            _ => None,
+        };
+        if let Some(g) = &gmail {
+            connectors.push(g.clone());
+        }
+        if let Some(c) = &calendar {
+            connectors.push(c.clone());
+        }
+        if let Some(g) = &github {
+            connectors.push(g.clone());
+        }
+        if let Some(b) = &bank {
+            connectors.push(b.clone());
+        }
+
+        // actions
+        let reminders = Reminders::new(db.clone());
+        let settings = Arc::new(RwLock::new(settings));
+        let mcp = Arc::new(McpHub::default());
+        let mut registry = Registry::default();
+        for c in &connectors {
+            for a in c.clone().actions() {
+                registry.register(a)?;
+            }
+        }
+        for a in tasks_actions(&db, &reminders) {
+            registry.register(a)?;
+        }
+        let notes = Notes::new(db.clone());
+        for a in notes.actions() {
+            registry.register(a)?;
+        }
+        let autonomous = settings.read().await.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect();
+        registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone(), autonomous))?;
+        let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
+
+        // Vigile local + pipeline
+        let s = settings.read().await.clone();
+        let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
+        let ollama = Ollama::new(&local.base_url, &s.brain.vigile_model, false, Duration::from_secs(s.brain.timeout_secs))?;
+        let router = Arc::new(Router::new(Arc::new(ollama), None, s.brain.sensitive_policy));
+        let memory = Memory::new(db.clone(), Cooldowns { notify: chrono::Duration::minutes(s.antispam.notify_cooldown_min as i64), call: chrono::Duration::minutes(s.antispam.call_cooldown_min as i64) });
+        let presence = Presence::new(home_now);
+        let home = Arc::new(Mutex::new(None));
+        let phone = Arc::new(crate::phone::Phone::new(settings.clone(), vault.clone(), db.clone()));
+        let escalation = Arc::new(Escalate { hud: hud.clone(), home: home.clone(), phone: phone.clone() });
+        let pipeline = Arc::new(Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end)));
+
+        let engine = Arc::new(Self {
+            settings,
+            vault,
+            db,
+            actions,
+            pipeline,
+            memory,
+            presence,
+            hud,
+            home,
+            connectors,
+            gmail,
+            bank,
+            weather,
+            reminders,
+            mcp,
+            mcp_catalog: Arc::new(RwLock::new(Vec::new())),
+            phone,
+            ollama: crate::ollama::OnDemand::new(&local.base_url),
+            notes,
+        });
+        engine.phone.set_engine(&engine);
+        engine.clone().spawn_background();
+        Ok(engine)
+    }
+
+    fn spawn_background(self: Arc<Self>) {
+        // relevés périodiques, décalés au démarrage
+        for (i, c) in self.connectors.iter().enumerate() {
+            let Some(every) = c.poll_every() else { continue };
+            let (me, c) = (self.clone(), c.clone());
+            tokio::spawn(async move {
+                let mut first = Duration::from_secs(10 + 15 * i as u64);
+                if c.name() == "bank" {
+                    // quota DSP2 : reprendre le rythme du dernier relevé plutôt que relire au démarrage
+                    if let Ok(Some(v)) = me.db.kv_get("bank:polled_at").await {
+                        let elapsed = (now_ms() - v.as_i64().unwrap_or(0)).max(0) as u64 / 1000;
+                        first = first.max(every.saturating_sub(Duration::from_secs(elapsed)));
+                    }
+                }
+                tokio::time::sleep(first).await;
+                loop {
+                    me.poll_one(&c).await;
+                    tokio::time::sleep(every).await;
+                }
+            });
+        }
+        // Gmail en temps réel
+        if let Some(g) = self.gmail.clone() {
+            let (tx, mut rx) = mpsc::channel::<Vec<Event>>(8);
+            tokio::spawn(g.watch(tx));
+            let me = self.clone();
+            tokio::spawn(async move {
+                while let Some(events) = rx.recv().await {
+                    me.ingest(events).await;
+                }
+            });
+        }
+        // catalogue des outils MCP
+        let me = self.clone();
+        tokio::spawn(async move { me.refresh_mcp().await });
+        // validations expirées
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = me.actions.expire_stale().await;
+                tokio::time::sleep(Duration::from_secs(600)).await;
+            }
+        });
+        // rappels (en base : survivent à un redémarrage)
+        let me = self.clone();
+        tokio::spawn(async move { me.reminder_loop().await });
+        // briefing du matin
+        let me = self.clone();
+        tokio::spawn(async move { me.briefing_loop().await });
+        // débrief téléphonique
+        let me = self.clone();
+        tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
+    }
+
+    /// Passe des événements au pipeline, en réveillant Ollama si le Vigile doit trier.
+    async fn ingest(&self, events: Vec<Event>) {
+        if events.iter().any(|e| e.forced.is_none()) {
+            self.ollama.ensure().await;
+        }
+        if let Err(e) = self.pipeline.ingest(events).await {
+            tracing::warn!(erreur = %e, "pipeline");
+        }
+    }
+
+    async fn poll_one(&self, c: &Arc<dyn Connector>) {
+        match c.poll().await {
+            Ok(events) => {
+                self.ingest(events).await;
+                if c.name() == "bank" {
+                    let _ = self.db.kv_set("bank:polled_at", &json!(now_ms())).await;
+                    self.treasury().await;
+                }
+            }
+            Err(e) => tracing::warn!(connecteur = c.name(), erreur = %e, "relevé"),
+        }
+    }
+
+    async fn treasury(&self) {
+        let Some(b) = &self.bank else { return };
+        let today = Utc::now().with_timezone(&self.settings.read().await.tz()).date_naive();
+        for p in b.projections.lock().await.iter() {
+            match akastan_core::finance::treasury_alert(p, today, "EUR", 3) {
+                Some(a) => {
+                    let _ = self.pipeline.emit(a, None).await;
+                }
+                None => {
+                    let _ = self.memory.resolve(&format!("bank:treasury:{}", p.account_id)).await;
+                }
+            }
+        }
+    }
+
+    async fn refresh_mcp(&self) {
+        let servers: Vec<_> = self.settings.read().await.mcp.iter().filter(|m| m.enabled).cloned().collect();
+        let mut out = Vec::new();
+        for s in servers {
+            match self.mcp.client(&s, &self.vault).await {
+                Ok(c) => match c.list_tools().await {
+                    Ok(tools) => out.extend(tools.into_iter().map(|t| (s.name.clone(), t.name, t.description, t.schema))),
+                    Err(e) => tracing::warn!(serveur = %s.name, erreur = %e, "MCP"),
+                },
+                Err(e) => tracing::warn!(serveur = %s.name, erreur = %e, "MCP"),
+            }
+        }
+        *self.mcp_catalog.write().await = out;
+        self.mcp.close().await; // les serveurs ne tournent pas pour rien (relancés à l'appel)
+    }
+
+    async fn reminder_loop(&self) {
+        loop {
+            let next = self.reminders.next_due().await.ok().flatten();
+            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(300)).min(Duration::from_secs(300));
+            tokio::time::sleep(wait).await;
+            for r in self.reminders.take_due(Utc::now()).await.unwrap_or_default() {
+                let text = r.payload["texte"].as_str().unwrap_or("un rappel").to_string();
+                if self.presence.is_home() {
+                    if let Some(h) = self.home.lock().await.as_ref() {
+                        let _ = h.send(HomeCommand::Ask(format!("Rappelle maintenant à Monsieur, en une phrase : {text}")));
+                    }
+                    let _ = self.hud.send(HudCommand::Show(Card::new(format!("rappel-{}", r.id), CardKind::Task, "Rappel").rows(vec![Row::text(text)])));
+                } else {
+                    // absent : gardé pour le débrief du soir
+                    let _ = self.pipeline.emit(Alert::new(format!("rappel:{}", r.id), Level::Dashboard, "rappel", format!("Rappel : {text}"), ""), None).await;
+                }
+            }
+        }
+    }
+
+    async fn briefing_loop(&self) {
+        loop {
+            let (time, tz) = {
+                let s = self.settings.read().await;
+                (s.general.briefing_time.clone(), s.tz())
+            };
+            if time.is_empty() {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                continue;
+            }
+            let Ok(at) = next_daily(&time, tz, Utc::now()) else { return };
+            tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
+            if !self.presence.is_home() {
+                continue;
+            }
+            let ctx = self.snapshot().await;
+            if let Some(h) = self.home.lock().await.as_ref() {
+                let _ = h.send(HomeCommand::Ask(format!(
+                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda, finances, le reste. Montre l'agenda et la météo sur le HUD. Données : {ctx}"
+                )));
+            }
+        }
+    }
+
+    /// État résumé de tous les connecteurs (briefing, débrief).
+    pub async fn snapshot(&self) -> Value {
+        let mut v = json!({});
+        for c in &self.connectors {
+            v[c.name()] = c.snapshot().await;
+        }
+        if let Some(w) = &self.weather {
+            v["meteo"] = w.forecast(0).await.unwrap_or(Value::Null);
+        }
+        v["taches"] = self.actions.request("tasks.list", json!({}), "moteur", false).await.ok().and_then(|o| o.data).unwrap_or(Value::Null);
+        v["alertes"] = json!(self.memory.context(10).await.unwrap_or_default());
+        v
+    }
+
+    /// Situation du moment, pour le cerveau à l'ouverture d'une conversation : météo, agenda proche, tâches,
+    /// alertes en cours, mails non lus (nombre seulement). Rend aussi `true` si elle contient du texte venu de
+    /// l'extérieur (titres de rendez-vous ou d'alertes) : la conversation part alors « contaminée ».
+    /// Données en cache seulement, sauf la météo (bornée à 1,5 s).
+    pub async fn moment(&self) -> (String, bool) {
+        let mut lines = Vec::new();
+        let mut external = false;
+        if let Some(w) = &self.weather
+            && let Ok(Ok(v)) = tokio::time::timeout(Duration::from_millis(1500), w.forecast(0)).await {
+                lines.push(format!("Météo du jour : {v}"));
+            }
+        for c in &self.connectors {
+            match c.name() {
+                "calendar" => {
+                    let snap = c.snapshot().await;
+                    let soon: Vec<String> = snap["upcoming"].as_array().into_iter().flatten().take(8).map(|e| {
+                        let t: String = e["titre"].as_str().unwrap_or_default().chars().take(80).collect();
+                        format!("{} → {} : {t}", e["debut"].as_str().unwrap_or_default(), e["fin"].as_str().unwrap_or_default())
+                    }).collect();
+                    if !soon.is_empty() {
+                        external = true;
+                        lines.push(format!("Prochains rendez-vous :\n{}", soon.join("\n")));
+                    }
+                }
+                "gmail" => {
+                    let n = c.snapshot().await["unread"].as_array().map_or(0, Vec::len);
+                    if n > 0 {
+                        lines.push(format!("Mails non lus dans la boîte de réception : {n}{} (détail avec gmail__search).", if n >= 15 { " ou plus" } else { "" }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Ok(o) = self.actions.request("tasks.list", json!({}), "moteur", false).await
+            && let Some(list) = o.data.as_ref().and_then(Value::as_array)
+            && !list.is_empty() {
+                let t: Vec<String> = list.iter().take(10).map(|t| format!("- {}{}", t["titre"].as_str().unwrap_or_default(), t["echeance"].as_str().map(|d| format!(" (échéance {d})")).unwrap_or_default())).collect();
+                lines.push(format!("Tâches en cours :\n{}", t.join("\n")));
+            }
+        let alerts: Vec<String> = self.memory.context(8).await.unwrap_or_default().into_iter().filter(|a| !a.acknowledged).map(|a| format!("- {} ({})", a.title.chars().take(100).collect::<String>(), a.level)).collect();
+        if !alerts.is_empty() {
+            external = true;
+            lines.push(format!("Alertes pas encore vues par Monsieur :\n{}", alerts.join("\n")));
+        }
+        (lines.join("\n"), external)
+    }
+
+    /// Notes d'Alfred et situation du moment, prêtes pour le cerveau (voir [`persona::knowledge`]).
+    pub async fn knowledge(&self) -> (String, bool) {
+        let (moment, external) = self.moment().await;
+        (persona::knowledge(&self.notes.prompt().await, &moment), external)
+    }
+
+    /// Ouvre une conversation avec le cerveau choisi.
+    pub fn opener(self: &Arc<Self>, phone: bool, greeting: String) -> Opener {
+        let me = self.clone();
+        Arc::new(move || {
+            let me = me.clone();
+            let greeting = greeting.clone();
+            Box::pin(async move {
+                let s = me.settings.read().await.clone();
+                let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
+                let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_catalog.read().await.clone(), (!phone).then(|| me.settings.clone()));
+                // à la maison, Alfred sait tout de suite ; au téléphone, rien avant la phrase secrète (voir call.rs)
+                let system = if phone {
+                    persona::phone(&greeting, Utc::now(), s.tz())
+                } else {
+                    let (known, external) = me.knowledge().await;
+                    if external {
+                        tools.taint();
+                    }
+                    persona::home(Utc::now(), s.tz(), &s.general.home_city) + &known
+                };
+                let session = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
+                Ok((session, tools))
+            })
+        })
+    }
+
+    /// « Je confirme » / « annulez » : la dernière action en attente.
+    pub fn decider(self: &Arc<Self>) -> Decider {
+        let me = self.clone();
+        Arc::new(move |approve| {
+            let me = me.clone();
+            Box::pin(async move {
+                let (id, summary) = me.actions.pending().await.ok()?.into_iter().next()?;
+                let o = if approve { me.actions.approve(&id, "voix").await.ok()? } else { me.actions.reject(&id, "voix").await.ok()? };
+                Some(match o.status {
+                    Status::Executed => format!("C'est fait : {summary}."),
+                    Status::Rejected => "Entendu, j'annule.".into(),
+                    Status::Failed => format!("L'action a échoué : {}.", o.error.unwrap_or_default()),
+                    _ => "Cette action n'est plus en attente.".into(),
+                })
+            })
+        })
+    }
+
+    /// Démarre l'écoute à la maison (micro, mot « Alfred »), si la voix est configurée.
+    pub async fn start_home(self: &Arc<Self>) {
+        if self.home.lock().await.is_some() {
+            return;
+        }
+        let s = self.settings.read().await.clone();
+        let Some(key) = self.vault.get(names::ELEVENLABS_API_KEY) else {
+            let _ = self.hud.send(HudCommand::Show(Card::new("config-voix", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text("Clé ElevenLabs manquante : Réglages > Voix")])));
+            return;
+        };
+        let tts = match akastan_voice::tts::ElevenLabs::new(key, &s.voice.elevenlabs_voice_id, &s.voice.elevenlabs_model) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = self.hud.send(HudCommand::Show(Card::new("config-voix", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text(e.to_string())])));
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        *self.home.lock().await = Some(tx);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let models = async {
+                let (vad, wake, stt) = akastan_voice::models::loaded().await?;
+                Ok::<_, akastan_voice::Error>(Models { vad, wake, stt })
+            };
+            let _ = me.hud.send(HudCommand::Show(Card::new("modeles", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text("Préparation des modèles vocaux…")])));
+            let models = match models.await {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = me.hud.send(HudCommand::Show(Card::new("modeles", CardKind::Alert, "Voix d'Alfred").rows(vec![Row::text(e.to_string())])));
+                    *me.home.lock().await = None;
+                    return;
+                }
+            };
+            let _ = me.hud.send(HudCommand::Remove("modeles".into()));
+            let cfg = HomeConfig { wake_word: s.voice.wake_word, barge_in: s.voice.local_barge_in, idle: Duration::from_secs(s.voice.local_idle_secs as u64), hide_after: Duration::from_secs(s.hud.hide_after_secs as u64) };
+            let home = Home::new(cfg, models, tts, me.hud.clone(), me.opener(false, String::new()), me.decider(), s.voice.gain);
+            if let Err(e) = home.run(rx).await {
+                tracing::warn!(erreur = %e, "voix à la maison");
+                let _ = me.hud.send(HudCommand::Show(Card::new("micro", CardKind::Alert, "Micro").rows(vec![Row::text(e.to_string())])));
+            }
+            *me.home.lock().await = None;
+        });
+    }
+
+    pub async fn stop_home(&self) {
+        if let Some(h) = self.home.lock().await.take() {
+            let _ = h.send(HomeCommand::Stop);
+        }
+    }
+
+    /// Événements de l'interface (barre de menu, HUD).
+    pub async fn handle(self: &Arc<Self>, ev: HudEvent) {
+        match ev {
+            HudEvent::Decide { action_id, approve } => {
+                let r = if approve { self.actions.approve(&action_id, "hud").await } else { self.actions.reject(&action_id, "hud").await };
+                if let Err(e) = r {
+                    tracing::warn!(erreur = %e, "validation");
+                }
+            }
+            HudEvent::Summon => {
+                self.start_home().await;
+                if let Some(h) = self.home.lock().await.as_ref() {
+                    let _ = h.send(HomeCommand::Summon);
+                }
+            }
+            HudEvent::Hush => {
+                if let Some(h) = self.home.lock().await.as_ref() {
+                    let _ = h.send(HomeCommand::Hush);
+                }
+            }
+            HudEvent::SetHome(home) => {
+                self.presence.set(home);
+                let _ = self.db.kv_set("presence", &json!({"home": home, "at": now_ms()})).await;
+                if home {
+                    if self.settings.read().await.voice.wake_word {
+                        self.start_home().await;
+                    }
+                } else {
+                    self.stop_home().await;
+                }
+            }
+            HudEvent::SettingsSaved => {
+                if let Ok(s) = Settings::load(&Settings::default_path().unwrap_or_default()) {
+                    let changed = self.settings.read().await.mcp != s.mcp;
+                    *self.settings.write().await = s;
+                    if changed {
+                        self.refresh_mcp().await; // nouveaux outils dès la conversation suivante
+                    }
+                }
+            }
+            HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
+        }
+    }
+}

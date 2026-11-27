@@ -1,0 +1,106 @@
+# Plan de réécriture d'Akastan en Rust natif (26/11/2026)
+
+Objectif : une **application de bureau native**, un seul exécutable Rust, sans web app, sans webview, sans API HTTP
+locale. On parle à Alfred **uniquement à la voix** : jamais de texte, ni zone de saisie, ni sous-titres. Interface en **GPUI** :
+un HUD (panneaux flottants par-dessus l'écran) qui apparaît quand Alfred parle ou quand on dit « Alfred », et montre
+en temps réel ce qu'on lui demande de montrer ou ce qui illustre ce qu'il dit ; une fenêtre de réglages ouverte
+rarement ; une icône dans la barre de menu. Mac d'abord ; Windows et Linux doivent compiler et fonctionner avec le même code.
+
+Constat de départ et corrections de sécurité : voir [AUDIT.md](AUDIT.md).
+
+## 1. Décisions
+
+| Sujet | Décision |
+|---|---|
+| Langage | Rust partout. Bibliothèques C/C++ compilées **dans** l'exécutable seulement quand elles sont le meilleur choix (baresip, Opus, SQLCipher, whisper.cpp). Aucun autre runtime (pas de Python, Node, navigateur). |
+| Interface | GPUI (`gpui-pre` 0.3.12) + `gpui-component` 0.10 pour les champs, listes, interrupteurs. Icône de barre de menu : `tray-icon` + `muda`. Raccourci global ⌥ Espace : `global-hotkey`. |
+| Cerveau d'Alfred | `claude` (abonnement) par défaut, lancé en `stream-json` sans outils intégrés. Dans les réglages : ajout de **n'importe quel fournisseur compatible OpenAI** (URL, modèle, clé) et d'Ollama en local. |
+| Outils externes | Client **MCP** (crate officiel `rmcp`) : serveurs en `stdio` et en HTTP *streamable*, ajoutés depuis les réglages. Les outils d'Akastan sont exposés à `claude` par un pont MCP interne. |
+| Voix | ElevenLabs uniquement (voix « Paul K »). Pas de voix locale de secours. |
+| Appels | Linphone d'abord ; sans réponse, ligne OVH de secours vers le portable. |
+| Abandonné | Discord, WhatsApp, API HTTP locale, Next.js, Tauri, Kokoro, Google OAuth, toute conversation écrite. |
+| Secrets | Trousseau du système (`keyring` : Trousseau macOS, Gestionnaire d'identifiants Windows, Secret Service Linux). Aucun secret dans un fichier. |
+| Données | SQLite chiffrée SQLCipher (AES-256), clé dans le trousseau. Réglages non secrets : `settings.toml` dans le dossier de configuration de l'OS. |
+| Asynchrone | `tokio` pour le moteur ; l'interface reçoit les mises à jour par canal et ne bloque jamais. |
+
+## 2. Architecture
+
+Espace de travail Cargo `core/` :
+
+| Crate | Rôle | Remplace (Python) |
+|---|---|---|
+| `akastan-core` | domaine, réglages, trousseau, base chiffrée, mémoire anti-spam, Vigile, routeur local/cloud, pseudonymisation, actions + validation, finance, briefing, planificateur, présence, état du HUD | `domain`, `config`, `settings_store`, `db`, `watcher/`, `router/`, `actions/`, `briefing`, `scheduler`, `presence`, `outputs/hud` |
+| `akastan-brain` | fournisseurs LLM (claude CLI, compatible OpenAI, Ollama), client MCP, pont MCP interne, boucle d'outils d'Alfred | `assistant`, `claude_brain`, `connectors/mcp_bridge` |
+| `akastan-connectors` | Gmail (IMAP IDLE + SMTP), agenda (iCal, EventKit sur Mac), banque GoCardless, GitHub (+ webhooks signés), météo | `connectors/` |
+| `akastan-voice` | SIP (baresip en FFI), audio (`cpal`), Opus, détection de voix, mot « Alfred », Whisper, ElevenLabs (voix + Scribe), phrase secrète, français parlé, débrief | `voice/` |
+| `akastan-ui` | HUD, fenêtre de réglages, barre de menu, raccourci, notifications système | `frontend/`, `outputs/desktop_ui`, `outputs/tts` |
+| `akastan` | l'exécutable : assemble le moteur et l'interface dans un seul processus | `main.py`, `container.py`, script `akastan` |
+
+Flux : connecteurs → Vigile (local) → mémoire anti-spam → escalade selon la présence
+(à la maison : HUD + voix sur le Mac ; absent : appel téléphonique) → actions soumises à validation dans le HUD.
+
+## 3. Étapes
+
+Ordre retenu : **ce qui se voit d'abord**, la voix et l'appel en dernier. L'ancienne version Python reste en place
+jusqu'à l'étape 7.
+
+| # | Étape | Contenu | Terminé quand |
+|---|---|---|---|
+| 0 | Socle (fait en partie) | `domain`, `store` SQLCipher, `memory`, `finance`, `llm`, `anonymizer` portés ; 25 tests passent | — |
+| 1 | Réglages et secrets | `settings.toml` (écriture atomique, droits 0600), trousseau multi-OS, migration depuis `backend/.env` (une seule fois, puis suppression du fichier sur accord) | les réglages et secrets actuels sont relus en Rust ; `.env` n'est plus nécessaire |
+| 2 | Interface GPUI | application de barre de menu (sans Dock), HUD en panneaux natifs (verre, 5 px, bleu unique, animations, aucun texte de conversation) : apparaît, se met à jour en temps réel, disparaît après la conversation ; cartes : météo, agenda, mails, finance, tâches, actions à valider, indicateur d'écoute/parole. Fenêtre de réglages : Général, Cerveau (fournisseurs), MCP, Connecteurs, Voix, Confidentialité | une démo fait apparaître et évoluer le HUD ; les réglages s'enregistrent |
+| 3 | Moteur de fond | Vigile, routeur, actions + validation depuis le HUD, planificateur, rappels en base (B3), briefing, présence | une alerte de test traverse toute la chaîne jusqu'au HUD et se valide d'un clic |
+| 4 | Alfred à la maison | voix sur le Mac : mot « Alfred » (P1), micro/haut-parleur (`cpal`), Whisper `whisper.cpp` turbo (P2) puis ElevenLabs Scribe, voix ElevenLabs, coupure d'interruption < 150 ms (B1) ; cerveau : fournisseurs (claude CLI, OpenAI-compatible, Ollama), streaming, outils, client MCP, contexte « contaminé » (S5) ; outils `hud_*` pour qu'Alfred montre ce qu'il dit | tu dis « Alfred », le HUD apparaît, il répond à la voix et montre les cartes liées |
+| 5 | Connecteurs | Gmail IMAP IDLE (P3), iCal conditionnel (P4) + EventKit, GoCardless, GitHub + webhooks HMAC, météo avec nouvel essai (B2) | les données réelles arrivent ; consommation au repos mesurée |
+| 6 | Appels (absent) | baresip compilé avec TLS (S1), Opus 48 kHz, appel Linphone puis, sans réponse, ligne OVH de secours vers le portable ; phrase secrète ; débrief quotidien ; validation des actions à la voix | appel Linphone à signalisation chiffrée, bascule OVH testée, qualité au moins égale à la version Python |
+| 7 | Bascule | paquets `.app`/`.dmg` (puis `.msi`, AppImage/`.deb`), démarrage < 1 s, retrait de `backend/` et `frontend/` | tu utilises la version Rust seule pendant quelques jours sans retour en arrière |
+| 8 | Alfred qui connaît Monsieur | **mémoire durable** : Alfred note lui-même préférences, personnes, projets, décisions (outils `memoire.noter` / `memoire.oublier`, « retiens que… », « oublie ça »), stockée dans la base chiffrée, rechargée à chaque conversation, consultable et effaçable dans les réglages (page Mémoire) ; **contexte du moment** injecté à l'ouverture de chaque conversation (rendez-vous du jour, alertes récentes, tâches, météo) ; **connecteur à la voix** : « ajoute le connecteur X » ouvre les réglages sur la bonne page, nom prérempli ; adresse et clé saisies dans la fenêtre seulement (jamais dictées ni vues par le cerveau), clé directement au trousseau | Alfred se souvient d'une conversation à l'autre, connaît la journée sans chercher, et un serveur MCP ajouté à la voix est utilisable dans la conversation suivante |
+
+Chaque étape : tests portés depuis Python, `cargo clippy` sans avertissement, compilation vérifiée pour
+`aarch64-apple-darwin`, `x86_64-pc-windows-msvc` et `x86_64-unknown-linux-gnu` (CI GitHub Actions dès l'étape 2).
+
+## 4. Bibliothèques prévues
+
+| Besoin | Crate / bibliothèque | Mac | Windows | Linux |
+|---|---|---|---|---|
+| Interface | `gpui-pre`, `gpui-component` | Metal | DirectX | Vulkan (Wayland/X11) |
+| Barre de menu, raccourci | `tray-icon`, `muda`, `global-hotkey` | ✓ | ✓ | ✓ (AppIndicator) |
+| Notifications | `notify-rust` | ✓ | ✓ | ✓ |
+| Secrets | `keyring` 4 | Trousseau | Gestionnaire d'identifiants | Secret Service |
+| Base | `rusqlite` + SQLCipher intégré | ✓ | ✓ | ✓ |
+| HTTP, WebSocket | `reqwest` (rustls), `tokio-tungstenite` | ✓ | ✓ | ✓ |
+| Mail | `async-imap` (IDLE), `lettre` (SMTP) | ✓ | ✓ | ✓ |
+| Agenda | `icalendar` + `rrule` ; `objc2-event-kit` | ✓ + EventKit | ✓ | ✓ |
+| MCP | `rmcp` | ✓ | ✓ | ✓ |
+| Audio | `cpal`, `opus` | CoreAudio | WASAPI | ALSA/PipeWire |
+| Détection de voix, mot-clé | Silero VAD (`ort`), `rustpotter` | ✓ | ✓ | ✓ |
+| Reconnaissance | `whisper-rs` (whisper.cpp) | Metal | CUDA/Vulkan | CUDA/Vulkan |
+| SIP | baresip + re + OpenSSL, en FFI | ✓ | ✓ | ✓ |
+| Paquets | `cargo-packager` | `.app`/`.dmg` | `.msi` | AppImage/`.deb` |
+
+Seul élément propre au Mac : EventKit, isolé derrière `cfg(target_os = "macos")` ; iCal sert ailleurs.
+
+## 5. Points tranchés (26/11)
+
+- Voix : ElevenLabs seulement. Google OAuth : non porté.
+- Interaction : voix seulement ; le HUD n'affiche jamais de texte de conversation.
+- Validation des actions quand Monsieur est absent : à la voix pendant l'appel, sinon en attente du retour au HUD.
+
+## 6. État au 27/11/2026
+
+| Étape | État |
+|---|---|
+| 1. Réglages et secrets | fait — `settings.toml`, coffre unique dans le trousseau, `akastan migrate` (lancé : 21 réglages, 7 secrets) |
+| 2. Interface GPUI | fait — HUD plein écran traversé par les clics (macOS, Windows), confirmation cliquable, barre de menu, ⌥ Espace, réglages façon Réglages Système |
+| 3. Moteur | fait — Vigile local, pipeline et escalade selon la présence, actions avec validation atomique et contexte contaminé, rappels en base, briefing |
+| 4. Alfred à la maison | fait (3 conversations réelles le 27/11) ; chaîne d'écoute validée hors ligne : découpage 15 ms, « Alfred » 150 ms, transcription exacte en ~1,1 s (version optimisée) — Silero (whisper.cpp) + Whisper base pour « Alfred », Whisper large-v3-turbo pour les demandes, ElevenLabs en flux, interruption par vidage du tampon, outils `hud_*` ; cerveau claude vérifié (pont MCP, appel d'outil) |
+| 5. Connecteurs | écrits — Gmail IMAP IDLE + SMTP, iCal conditionnel avec récurrences, GoCardless, GitHub (+ signature HMAC), météo avec cache et nouvel essai |
+| 6. Appels | fait (essais réels le 27/11 : Linphone décroché, OVH seule, bascule Linphone sans réponse 45 s puis OVH ; phrase secrète et conversation OK) — SIP rsipstack : Linphone en TLS (5061) + Opus + SRTP SDES, puis OVH (REGISTER via le proxy OVH, le domaine `sip-domain.io` n'ayant pas d'adresse ; G.711) ; STUN, RTP symétrique ; phrase secrète locale ; « je confirme » reconnu sans le modèle |
+| 7. Bascule | en cours — `Akastan.app` (barre de menu seulement, autorisation micro, icône), signature locale stable (`packaging/make-signing-cert.sh`) ; reste : retrait de `backend/` et `frontend/`, premier commit, intégration continue |
+| 8. Alfred qui connaît Monsieur | écrit le 27/11 — mémoire durable (`memoire.noter` / `memoire.oublier`, base chiffrée, page Mémoire des réglages ; après du contenu externe, une note demande l'accord), contexte du moment à l'ouverture (météo, rendez-vous, tâches, alertes non vues, nombre de mails non lus ; au téléphone seulement après la phrase secrète), outils `connecteur_ajouter` et `reglages_ouvrir` (serveur MCP préparé désactivé, adresse ou commande et clé saisies dans la fenêtre), outils MCP rechargés à l'enregistrement des réglages ; reste l'essai à la voix |
+
+Reste connu :
+- Linux : clics traversants sous X11 (SHAPE) et Wayland (région d'entrée vide), non essayés sur une vraie machine. Code Linux et Windows vérifié seulement par l'intégration continue.
+- Agenda du Mac (EventKit) écrit mais pas encore autorisé ni essayé.
+- ElevenLabs Scribe : option des réglages (Voix > Reconnaissance au téléphone), désactivée par défaut ; après la phrase secrète seulement, parole envoyée au fil de l'eau, repli sur Whisper local en cas de souci. Pas encore essayé en appel réel.
+- Écouteur de webhooks GitHub volontairement non lancé : il faudrait une adresse publique (tunnel), contraire au principe « pas de serveur ». Les notifications sont relevées toutes les 10 min.

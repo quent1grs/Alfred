@@ -1,17 +1,12 @@
+# Rust
+core/target/
+
+# secrets et données locales (les vraies sont dans le trousseau et ~/Library/Application Support)
 .env
-backend/.env
-backend/.venv/
-backend/data/
-backend/mcp_servers.json
-__pycache__/
-.pytest_cache/
-frontend/node_modules/
-frontend/.next/
-frontend/out/
-frontend/src-tauri/target/
-frontend/.env.local
 .env.*
-!.env.example
-*.tsbuildinfo
-frontend/src-tauri/gen/
+*.p12
+*.pem
+.claude/settings.local.json
+
+# système
 .DS_Store

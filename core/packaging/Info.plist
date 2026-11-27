@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- barre de menu seulement : pas d'icône dans le Dock -->
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Alfred écoute le mot « Alfred » et vos demandes. L'écoute reste locale ; rien n'est enregistré.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Alfred lit votre agenda pour vous prévenir de vos rendez-vous.</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+</dict>
+</plist>

@@ -1,0 +1,254 @@
+//! Micro et haut-parleur (cpal : CoreAudio, WASAPI, ALSA/PipeWire).
+//!
+//! - Le micro livre des blocs mono 16 kHz `f32` (format de Whisper et du détecteur de voix).
+//! - Le haut-parleur lit un tampon partagé que [`Speaker::flush`] vide instantanément : une interruption coupe
+//!   Alfred sans attendre la fin de ce qui a déjà été produit par ElevenLabs (audit B1).
+//!
+//! Les flux cpal ne sont pas `Send` sur macOS : ils vivent sur un fil dédié, arrêté quand le handle est détruit.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, StreamConfig};
+use tokio::sync::mpsc;
+
+use crate::{Error, Result};
+
+pub const RATE: u32 = 16_000;
+
+/// Rééchantillonnage linéaire avec moyenne sur la fenêtre (anti-repliement suffisant pour la parole).
+pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = from as f64 / to as f64;
+    let n = (input.len() as f64 / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos = i as f64 * ratio;
+        if ratio > 1.0 {
+            // réduction : moyenne des échantillons couverts
+            let a = pos.floor() as usize;
+            let b = ((pos + ratio).floor() as usize).min(input.len());
+            let slice = &input[a..b.max(a + 1).min(input.len())];
+            out.push(slice.iter().sum::<f32>() / slice.len() as f32);
+        } else {
+            let a = pos.floor() as usize;
+            let t = (pos - a as f64) as f32;
+            let x0 = input[a];
+            let x1 = *input.get(a + 1).unwrap_or(&x0);
+            out.push(x0 + (x1 - x0) * t);
+        }
+    }
+    out
+}
+
+fn mono<T: Copy>(data: &[T], channels: usize, conv: impl Fn(T) -> f32) -> Vec<f32> {
+    data.chunks(channels.max(1)).map(|f| f.iter().map(|&s| conv(s)).sum::<f32>() / f.len() as f32).collect()
+}
+
+/// Niveau RMS d'un bloc (0.0 – 1.0, échelle douce pour l'onde du HUD).
+pub fn level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let rms = (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt();
+    (rms * 6.0).min(1.0)
+}
+
+/// Sortie audio : haut-parleur du Mac ou ligne téléphonique.
+pub trait AudioOut: Send + Sync {
+    /// Ajoute de l'audio mono à `rate` Hz.
+    fn push(&self, samples: &[f32], rate: u32);
+    /// Coupe immédiatement tout ce qui reste à dire.
+    fn flush(&self);
+    /// Secondes d'audio encore en attente.
+    fn pending_secs(&self) -> f32;
+    /// Niveau courant (0.0 – 1.0).
+    fn level(&self) -> f32;
+}
+
+pub struct Mic {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Mic {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Mic {
+    /// Ouvre le micro par défaut ; les blocs (≈ 20 ms) arrivent dans le canal renvoyé.
+    pub fn open() -> Result<(Self, mpsc::UnboundedReceiver<Vec<f32>>)> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+        let s = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("akastan-micro".into())
+            .spawn(move || {
+                let run = || -> Result<cpal::Stream> {
+                    let host = cpal::default_host();
+                    let dev = host.default_input_device().ok_or_else(|| Error::Audio("aucun micro".into()))?;
+                    let cfg = dev.default_input_config().map_err(|e| Error::Audio(e.to_string()))?;
+                    let format = cfg.sample_format();
+                    let config: StreamConfig = cfg.into();
+                    let (rate, ch) = (config.sample_rate, config.channels as usize);
+                    let err = |e| tracing::warn!(erreur = %e, "micro");
+                    let stream = match format {
+                        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(config, move |d, _| { let _ = tx.send(resample(&mono(d, ch, |x| x), rate, RATE)); }, err, None),
+                        SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(config, move |d, _| { let _ = tx.send(resample(&mono(d, ch, |x| x as f32 / 32768.0), rate, RATE)); }, err, None),
+                        f => return Err(Error::Audio(format!("format de micro non pris en charge : {f:?}"))),
+                    }
+                    .map_err(|e| Error::Audio(e.to_string()))?;
+                    stream.play().map_err(|e| Error::Audio(e.to_string()))?;
+                    Ok(stream)
+                };
+                match run() {
+                    Ok(stream) => {
+                        let _ = ready_tx.send(Ok(()));
+                        while !s.load(Ordering::Relaxed) {
+                            std::thread::park_timeout(std::time::Duration::from_millis(200));
+                        }
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| Error::Audio(e.to_string()))?;
+        ready_rx.recv().map_err(|_| Error::Audio("micro".into()))??;
+        Ok((Self { stop, thread: Some(thread) }, rx))
+    }
+}
+
+/// Tampon de lecture partagé avec le fil audio.
+#[derive(Clone, Default)]
+struct Buffer {
+    samples: Arc<Mutex<VecDeque<f32>>>,
+    /// Niveau courant × 1000 (pour l'onde du HUD).
+    level: Arc<AtomicU32>,
+}
+
+pub struct Speaker {
+    buf: Buffer,
+    rate: u32,
+    gain: f32,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Speaker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Speaker {
+    pub fn open(gain: f32) -> Result<Self> {
+        let buf = Buffer::default();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32>>();
+        let (b, s) = (buf.clone(), stop.clone());
+        let thread = std::thread::Builder::new()
+            .name("akastan-haut-parleur".into())
+            .spawn(move || {
+                let run = || -> Result<(cpal::Stream, u32)> {
+                    let host = cpal::default_host();
+                    let dev = host.default_output_device().ok_or_else(|| Error::Audio("aucune sortie audio".into()))?;
+                    let cfg = dev.default_output_config().map_err(|e| Error::Audio(e.to_string()))?;
+                    let format = cfg.sample_format();
+                    let config: StreamConfig = cfg.into();
+                    let (rate, ch) = (config.sample_rate, config.channels as usize);
+                    let err = |e| tracing::warn!(erreur = %e, "haut-parleur");
+                    let fill = move |out: &mut dyn FnMut(usize, f32), frames: usize| {
+                        let mut q = b.samples.lock().unwrap();
+                        let mut peak = 0.0f32;
+                        for i in 0..frames {
+                            let v = q.pop_front().unwrap_or(0.0);
+                            peak = peak.max(v.abs());
+                            out(i, v);
+                        }
+                        b.level.store((peak * 1000.0) as u32, Ordering::Relaxed);
+                    };
+                    let stream = match format {
+                        SampleFormat::F32 => dev.build_output_stream::<f32, _, _>(config, move |d, _| {
+                            let frames = d.len() / ch;
+                            fill(&mut |i, v| d[i * ch..(i + 1) * ch].fill(v), frames);
+                        }, err, None),
+                        SampleFormat::I16 => dev.build_output_stream::<i16, _, _>(config, move |d, _| {
+                            let frames = d.len() / ch;
+                            fill(&mut |i, v| d[i * ch..(i + 1) * ch].fill((v.clamp(-1.0, 1.0) * 32767.0) as i16), frames);
+                        }, err, None),
+                        f => return Err(Error::Audio(format!("format de sortie non pris en charge : {f:?}"))),
+                    }
+                    .map_err(|e| Error::Audio(e.to_string()))?;
+                    stream.play().map_err(|e| Error::Audio(e.to_string()))?;
+                    Ok((stream, rate))
+                };
+                match run() {
+                    Ok((stream, rate)) => {
+                        let _ = ready_tx.send(Ok(rate));
+                        while !s.load(Ordering::Relaxed) {
+                            std::thread::park_timeout(std::time::Duration::from_millis(200));
+                        }
+                        drop(stream);
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            })
+            .map_err(|e| Error::Audio(e.to_string()))?;
+        let rate = ready_rx.recv().map_err(|_| Error::Audio("haut-parleur".into()))??;
+        Ok(Self { buf, rate, gain: gain.clamp(0.0, 1.0), stop, thread: Some(thread) })
+    }
+
+}
+
+impl AudioOut for Speaker {
+    /// Ajoute de l'audio mono à `rate` Hz.
+    fn push(&self, samples: &[f32], rate: u32) {
+        let s = resample(samples, rate, self.rate);
+        self.buf.samples.lock().unwrap().extend(s.into_iter().map(|x| x * self.gain));
+    }
+
+    /// Coupe immédiatement tout ce qui reste à dire.
+    fn flush(&self) {
+        self.buf.samples.lock().unwrap().clear();
+    }
+
+    /// Secondes d'audio encore en attente.
+    fn pending_secs(&self) -> f32 {
+        self.buf.samples.lock().unwrap().len() as f32 / self.rate as f32
+    }
+
+    fn level(&self) -> f32 {
+        (self.buf.level.load(Ordering::Relaxed) as f32 / 1000.0 * 2.5).min(1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampling_lengths() {
+        let x: Vec<f32> = (0..48_000).map(|i| (i as f32 / 10.0).sin()).collect();
+        assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
+        assert_eq!(resample(&x[..24_000], 24_000, 48_000).len(), 48_000);
+        assert_eq!(mono(&[1.0f32, 0.0, 1.0, 0.0], 2, |v| v), vec![0.5, 0.5]);
+    }
+}

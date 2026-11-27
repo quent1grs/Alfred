@@ -1,0 +1,19 @@
+//! Cœur d'Akastan : domaine, stockage chiffré, mémoire anti-spam, finance,
+//! routeur LLM et pseudonymisation.
+
+pub mod actions;
+pub mod anonymizer;
+pub mod domain;
+pub mod error;
+pub mod finance;
+pub mod hud;
+pub mod llm;
+pub mod memory;
+pub mod migrate;
+pub mod notes;
+pub mod pipeline;
+pub mod scheduler;
+pub mod secrets;
+pub mod settings;
+pub mod store;
+pub mod vigile;

@@ -1,0 +1,211 @@
+//! Client IMAP minimal (TLS uniquement) : ce dont Akastan a besoin chez Gmail, rien de plus.
+//! Commandes : LOGIN, LIST, SELECT/EXAMINE, UID SEARCH/FETCH/STORE, APPEND, IDLE.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+use crate::{Error, Result};
+
+/// Une réponse non étiquetée (`* …`) ; les littéraux `{n}` sont extraits à part.
+#[derive(Debug, Clone, Default)]
+pub struct Untagged {
+    pub line: String,
+    pub literals: Vec<Vec<u8>>,
+}
+
+pub struct Imap {
+    r: BufReader<ReadHalf<TlsStream<TcpStream>>>,
+    w: WriteHalf<TlsStream<TcpStream>>,
+    tag: u32,
+}
+
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Chaîne IMAP entre guillemets.
+pub fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn io<E: std::fmt::Display>(e: E) -> Error {
+    Error::Imap(e.to_string())
+}
+
+impl Imap {
+    pub async fn connect(host: &str, port: u16) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder().with_root_certificates(roots).with_no_client_auth();
+        let tcp = tokio::time::timeout(IO_TIMEOUT, TcpStream::connect((host, port))).await.map_err(io)?.map_err(io)?;
+        let name = ServerName::try_from(host.to_string()).map_err(io)?;
+        let tls = TlsConnector::from(Arc::new(cfg)).connect(name, tcp).await.map_err(io)?;
+        let (r, w) = tokio::io::split(tls);
+        let mut s = Self { r: BufReader::new(r), w, tag: 0 };
+        let greeting = s.read_line().await?;
+        if !greeting.starts_with("* OK") {
+            return Err(Error::Imap("accueil inattendu".into()));
+        }
+        Ok(s)
+    }
+
+    async fn read_line(&mut self) -> Result<String> {
+        let mut buf = Vec::new();
+        let n = tokio::time::timeout(IO_TIMEOUT, self.r.read_until(b'\n', &mut buf)).await.map_err(io)?.map_err(io)?;
+        if n == 0 {
+            return Err(Error::Imap("connexion fermée".into()));
+        }
+        Ok(String::from_utf8_lossy(&buf).trim_end_matches(['\r', '\n']).to_string())
+    }
+
+    /// Lit une réponse complète, littéraux compris.
+    async fn read_response(&mut self) -> Result<Untagged> {
+        let mut u = Untagged::default();
+        loop {
+            let line = self.read_line().await?;
+            let lit = line.strip_suffix('}').and_then(|l| l.rsplit_once('{')).and_then(|(_, n)| n.parse::<usize>().ok());
+            u.line.push_str(&line);
+            match lit {
+                Some(n) if n <= 16 * 1024 * 1024 => {
+                    let mut data = vec![0u8; n];
+                    tokio::time::timeout(IO_TIMEOUT, self.r.read_exact(&mut data)).await.map_err(io)?.map_err(io)?;
+                    u.literals.push(data);
+                }
+                Some(_) => return Err(Error::Imap("littéral trop grand".into())),
+                None => return Ok(u),
+            }
+        }
+    }
+
+    fn next_tag(&mut self) -> String {
+        self.tag += 1;
+        format!("A{:04}", self.tag)
+    }
+
+    async fn send(&mut self, data: &[u8]) -> Result<()> {
+        self.w.write_all(data).await.map_err(io)?;
+        self.w.flush().await.map_err(io)
+    }
+
+    /// Envoie une commande et rend les réponses non étiquetées ; erreur si le serveur répond NO/BAD.
+    pub async fn command(&mut self, cmd: &str) -> Result<Vec<Untagged>> {
+        let tag = self.next_tag();
+        self.send(format!("{tag} {cmd}\r\n").as_bytes()).await?;
+        self.collect(&tag).await
+    }
+
+    async fn collect(&mut self, tag: &str) -> Result<Vec<Untagged>> {
+        let mut out = Vec::new();
+        loop {
+            let r = self.read_response().await?;
+            if let Some(rest) = r.line.strip_prefix(tag) {
+                let rest = rest.trim_start();
+                if rest.starts_with("OK") {
+                    return Ok(out);
+                }
+                // le texte d'erreur ne contient jamais d'identifiant : la commande LOGIN n'est pas répétée
+                return Err(Error::Imap(rest.chars().take(200).collect()));
+            }
+            out.push(r);
+        }
+    }
+
+    pub async fn login(&mut self, user: &str, password: &str) -> Result<()> {
+        let tag = self.next_tag();
+        let cmd = format!("{tag} LOGIN {} {}\r\n", quote(user), quote(password));
+        self.send(cmd.as_bytes()).await?;
+        self.collect(&tag).await.map(|_| ()).map_err(|_| Error::Denied("identifiants Gmail refusés".into()))
+    }
+
+    /// Dossiers spéciaux (`\All`, `\Drafts`…) → nom, indépendamment de la langue du compte.
+    pub async fn special_folders(&mut self) -> Result<Vec<(String, String)>> {
+        let mut out = Vec::new();
+        for u in self.command("LIST \"\" \"*\"").await? {
+            let Some(rest) = u.line.strip_prefix("* LIST (") else { continue };
+            let Some((flags, tail)) = rest.split_once(')') else { continue };
+            // tail : ` "/" "[Gmail]/All Mail"` ou ` "/" INBOX`
+            let tail = tail.trim();
+            let name = match tail.split_once(' ') {
+                Some((_, n)) => n.trim().to_string(),
+                None => continue,
+            };
+            let name = if name.starts_with('"') { name } else { quote(&name) };
+            for f in flags.split_whitespace() {
+                if matches!(f, "\\All" | "\\Drafts" | "\\Sent" | "\\Trash") {
+                    out.push((f.to_string(), name.clone()));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn uid_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
+        let mut uids = Vec::new();
+        for u in self.command(&format!("UID SEARCH {criteria}")).await? {
+            if let Some(rest) = u.line.strip_prefix("* SEARCH") {
+                uids.extend(rest.split_whitespace().filter_map(|x| x.parse::<u32>().ok()));
+            }
+        }
+        Ok(uids)
+    }
+
+    pub async fn append(&mut self, folder: &str, flags: &str, message: &[u8]) -> Result<()> {
+        let tag = self.next_tag();
+        self.send(format!("{tag} APPEND {folder} ({flags}) {{{}}}\r\n", message.len()).as_bytes()).await?;
+        let cont = self.read_line().await?;
+        if !cont.starts_with('+') {
+            return Err(Error::Imap("APPEND refusé".into()));
+        }
+        self.send(message).await?;
+        self.send(b"\r\n").await?;
+        self.collect(&tag).await.map(|_| ())
+    }
+
+    /// Attend une nouveauté (`EXISTS`) dans le dossier sélectionné, au plus `max` (Gmail coupe après ~29 min).
+    pub async fn idle(&mut self, max: Duration) -> Result<bool> {
+        let tag = self.next_tag();
+        self.send(format!("{tag} IDLE\r\n").as_bytes()).await?;
+        let cont = self.read_line().await?;
+        if !cont.starts_with('+') {
+            return Err(Error::Imap("IDLE refusé".into()));
+        }
+        let deadline = tokio::time::Instant::now() + max;
+        let mut changed = false;
+        loop {
+            let mut buf = Vec::new();
+            match tokio::time::timeout_at(deadline, self.r.read_until(b'\n', &mut buf)).await {
+                Err(_) => break,
+                Ok(Err(e)) => return Err(io(e)),
+                Ok(Ok(0)) => return Err(Error::Imap("connexion fermée".into())),
+                Ok(Ok(_)) => {
+                    let l = String::from_utf8_lossy(&buf);
+                    if l.contains("EXISTS") {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        self.send(b"DONE\r\n").await?;
+        self.collect(&tag).await?;
+        Ok(changed)
+    }
+
+    pub async fn logout(mut self) {
+        let _ = self.command("LOGOUT").await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn quoting() {
+        assert_eq!(quote(r#"a"b\c"#), r#""a\"b\\c""#);
+    }
+}

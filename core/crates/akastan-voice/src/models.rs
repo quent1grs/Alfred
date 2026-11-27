@@ -1,0 +1,118 @@
+//! Modèles locaux (whisper.cpp) : téléchargés une fois depuis le dépôt officiel, en HTTPS, dans le dossier de
+//! données d'Akastan. L'empreinte SHA-256 est enregistrée au premier téléchargement puis vérifiée à chaque
+//! chargement : un fichier modifié ensuite est refusé.
+
+use std::path::{Path, PathBuf};
+
+use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, Copy)]
+pub struct Model {
+    pub file: &'static str,
+    pub url: &'static str,
+    /// Taille minimale attendue (garde-fou contre une page d'erreur enregistrée comme modèle).
+    pub min_bytes: u64,
+}
+
+/// Détecteur de voix Silero v5 (≈ 0,9 Mo).
+pub const VAD: Model = Model { file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", min_bytes: 500_000 };
+/// Petit modèle pour le mot « Alfred » (≈ 60 Mo), réveillé seulement quand quelqu'un parle.
+pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin", min_bytes: 40_000_000 };
+/// Reconnaissance des demandes et de la phrase secrète (≈ 550 Mo, quantifié : ~4× moins de mémoire que large-v3).
+pub const STT: Model = Model { file: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", min_bytes: 400_000_000 };
+
+pub fn dir() -> Result<PathBuf> {
+    let d = akastan_core::settings::Settings::data_dir().map_err(|e| Error::Model(e.to_string()))?.join("models");
+    std::fs::create_dir_all(&d).map_err(|e| Error::Model(e.to_string()))?;
+    Ok(d)
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| Error::Model(e.to_string()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| Error::Model(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Chemin du modèle, téléchargé si besoin, empreinte vérifiée.
+pub async fn ensure(m: Model) -> Result<PathBuf> {
+    let d = dir()?;
+    let path = d.join(m.file);
+    let sum = d.join(format!("{}.sha256", m.file));
+    if path.exists() {
+        let expected = std::fs::read_to_string(&sum).unwrap_or_default();
+        let p = path.clone();
+        let actual = tokio::task::spawn_blocking(move || sha256_file(&p)).await.map_err(|e| Error::Model(e.to_string()))??;
+        if expected.trim().is_empty() {
+            std::fs::write(&sum, &actual).map_err(|e| Error::Model(e.to_string()))?;
+            return Ok(path);
+        }
+        if expected.trim() == actual {
+            return Ok(path);
+        }
+        return Err(Error::Model(format!("{} a été modifié depuis son téléchargement : supprimez-le pour le retélécharger", m.file)));
+    }
+    tracing::info!(modele = m.file, "téléchargement du modèle");
+    let http = reqwest::Client::builder().build().map_err(|e| Error::Model(e.to_string()))?;
+    let resp = http.get(m.url).send().await.map_err(|e| Error::Model(e.without_url().to_string()))?.error_for_status().map_err(|e| Error::Model(e.without_url().to_string()))?;
+    let tmp = d.join(format!("{}.part", m.file));
+    let mut f = tokio::fs::File::create(&tmp).await.map_err(|e| Error::Model(e.to_string()))?;
+    let mut h = Sha256::new();
+    let mut size = 0u64;
+    let mut body = resp.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| Error::Model(e.to_string()))?;
+        h.update(&chunk);
+        size += chunk.len() as u64;
+        f.write_all(&chunk).await.map_err(|e| Error::Model(e.to_string()))?;
+    }
+    f.flush().await.map_err(|e| Error::Model(e.to_string()))?;
+    drop(f);
+    if size < m.min_bytes {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Model(format!("{} : fichier incomplet ({size} octets)", m.file)));
+    }
+    std::fs::write(&sum, hex::encode(h.finalize())).map_err(|e| Error::Model(e.to_string()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| Error::Model(e.to_string()))?;
+    Ok(path)
+}
+
+type Loaded = (PathBuf, std::sync::Arc<crate::stt::Whisper>, std::sync::Arc<crate::stt::Whisper>);
+static LOADED: tokio::sync::Mutex<Option<Loaded>> = tokio::sync::Mutex::const_new(None);
+
+/// Modèles vocaux chargés une seule fois pour tout le processus (maison et téléphone) :
+/// (chemin du détecteur de voix, Whisper « Alfred », Whisper complet).
+pub async fn loaded() -> Result<Loaded> {
+    let mut g = LOADED.lock().await;
+    if let Some(l) = g.as_ref() {
+        return Ok(l.clone());
+    }
+    let vad = ensure(VAD).await?;
+    let (wake, stt) = (ensure(WAKE).await?, ensure(STT).await?);
+    let load = |p: PathBuf| tokio::task::spawn_blocking(move || crate::stt::Whisper::load(&p));
+    let w = load(wake).await.map_err(|e| Error::Model(e.to_string()))??;
+    let s = load(stt).await.map_err(|e| Error::Model(e.to_string()))??;
+    let l = (vad, w.shared(), s.shared());
+    *g = Some(l.clone());
+    Ok(l)
+}
+
+/// Libère les modèles (GPU compris) avant la fin du processus : ggml/Metal refuse d'être détruit au moment
+/// de `exit` avec des ressources encore allouées.
+pub fn unload() {
+    if let Ok(mut g) = LOADED.try_lock() {
+        g.take();
+    }
+}

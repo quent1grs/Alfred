@@ -1,0 +1,202 @@
+//! Outils d'Alfred pendant une conversation : HUD, météo, tâches, rappels, actions des connecteurs, MCP.
+//! Toute action passe par `ActionService` (validation, contexte contaminé).
+
+use std::sync::Arc;
+
+use akastan_brain::tools::{Tool, ToolBox};
+use akastan_core::actions::ActionService;
+use akastan_core::hud::{Body, Card, CardKind, HudCommand, Row};
+use akastan_core::settings::{McpServer, McpTransport, Settings};
+use akastan_connectors::weather::Weather;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+
+/// Outils MCP connus (liste mise en cache au démarrage) : (serveur, outil, description, schéma).
+pub type McpCatalog = Arc<tokio::sync::RwLock<Vec<(String, String, String, Value)>>>;
+
+/// Les actions qui ramènent du contenu externe dans la conversation.
+fn taints(action: &str) -> bool {
+    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action == "mcp.call"
+}
+
+fn card_from(v: &Value) -> Card {
+    let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+    let mut c = Card::new(if s("id").is_empty() { s("titre").to_lowercase() } else { s("id") }, CardKind::parse(&s("type")), s("titre")).meta(s("meta"));
+    if let Some(n) = v["chiffre"].as_object() {
+        c.body.push(Body::Metric {
+            value: n.get("valeur").map(|x| x.as_str().map(String::from).unwrap_or_else(|| x.to_string())).unwrap_or_default(),
+            unit: n.get("unite").and_then(Value::as_str).unwrap_or_default().into(),
+            caption: n.get("legende").and_then(Value::as_str).unwrap_or_default().into(),
+        });
+    }
+    if let Some(rows) = v["lignes"].as_array() {
+        c.body.push(Body::Rows {
+            rows: rows
+                .iter()
+                .map(|r| match r {
+                    Value::String(t) => Row::text(t.clone()),
+                    _ => Row { label: r["libelle"].as_str().unwrap_or_default().into(), text: r["texte"].as_str().unwrap_or_default().into(), emphasis: r["important"].as_bool().unwrap_or(false) },
+                })
+                .collect(),
+        });
+    }
+    if let Some(ch) = v["courbe"].as_object() {
+        c.body.push(Body::Chart {
+            points: ch.get("points").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_f64).collect()).unwrap_or_default(),
+            labels: ch.get("libelles").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            threshold: ch.get("seuil").and_then(Value::as_f64),
+        });
+    }
+    if let Some(p) = v["progression"].as_object() {
+        c.body.push(Body::Progress { value: p.get("valeur").and_then(Value::as_f64).unwrap_or(0.0) as f32, caption: p.get("legende").and_then(Value::as_str).unwrap_or_default().into() });
+    }
+    c
+}
+
+/// Prépare un serveur MCP (désactivé) et ouvre les réglages dessus. Ni commande ni clé ne viennent du cerveau :
+/// Monsieur les saisit dans la fenêtre (une commande dictée par un modèle serait un programme lancé sur le Mac).
+async fn prepare_connector(settings: &tokio::sync::RwLock<Settings>, v: &Value) -> Result<String, String> {
+    let name: String = v["nom"].as_str().unwrap_or_default().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(32).collect();
+    let name = if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) { name } else { format!("mcp-{name}").chars().take(32).collect() };
+    let path = Settings::default_path().map_err(|e| e.to_string())?;
+    let mut next = Settings::load(&path).map_err(|e| e.to_string())?;
+    if !next.mcp.iter().any(|m| m.name == name) {
+        let url = v["adresse"].as_str().filter(|u| u.starts_with("https://")).unwrap_or("https://").to_string();
+        let transport = if v["genre"].as_str() == Some("local") { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } } else { McpTransport::Http { url, headers: vec![] } };
+        next.mcp.push(McpServer { name: name.clone(), transport, sensitive: true, autonomous_tools: vec![], enabled: false });
+        next.save(&path).map_err(|e| e.to_string())?;
+        *settings.write().await = next;
+    }
+    Ok(name)
+}
+
+pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: Vec<(String, String, String, Value)>, settings: Option<Arc<tokio::sync::RwLock<Settings>>>) -> ToolBox {
+    let mut tools = Vec::new();
+    // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur
+    if let Some(st) = settings {
+        let h = hud.clone();
+        tools.push(Tool::new(
+            "connecteur_ajouter",
+            "Ajoute un connecteur (serveur MCP) que Monsieur demande : prépare l'entrée et ouvre les réglages dessus. Monsieur y saisit lui-même l'adresse ou la commande et la clé, puis l'active. Ne lui demande jamais une clé à voix haute.",
+            json!({"type": "object", "required": ["nom"], "properties": {
+                "nom": {"type": "string", "description": "nom court, ex. notion"},
+                "genre": {"type": "string", "enum": ["distant", "local"], "description": "distant : adresse HTTPS ; local : programme lancé sur le Mac"},
+                "adresse": {"type": "string", "description": "adresse HTTPS officielle du serveur MCP si tu la connais avec certitude"}
+            }}),
+            move |v, _| {
+                let (st, h) = (st.clone(), h.clone());
+                async move {
+                    match prepare_connector(&st, &v).await {
+                        Ok(name) => {
+                            let _ = h.send(HudCommand::OpenSettingsAt { page: "mcp".into(), focus: name.clone() });
+                            json!({"ok": true, "serveur": name, "a_dire": "La fenêtre des réglages est ouverte sur ce connecteur. Monsieur doit y vérifier l'adresse ou la commande, renseigner la clé, puis l'activer ; ses outils seront là à la conversation suivante."})
+                        }
+                        Err(e) => json!({"erreur": e}),
+                    }
+                }
+            },
+        ));
+        let h = hud.clone();
+        tools.push(Tool::new(
+            "reglages_ouvrir",
+            "Ouvre la fenêtre des réglages sur une page, quand Monsieur veut y saisir ou vérifier quelque chose (clé, compte, mémoire…).",
+            json!({"type": "object", "required": ["page"], "properties": {"page": {"type": "string", "enum": ["general", "cerveau", "mcp", "connecteurs", "voix", "telephone", "confidentialite", "memoire"]}}}),
+            move |v, _| {
+                let h = h.clone();
+                async move {
+                    let _ = h.send(HudCommand::OpenSettingsAt { page: v["page"].as_str().unwrap_or("general").into(), focus: String::new() });
+                    json!({"ok": true})
+                }
+            },
+        ));
+    }
+    let h = hud.clone();
+    tools.push(Tool::new(
+        "hud_afficher",
+        "Affiche (ou met à jour, même id) une carte sur l'écran de Monsieur pendant que tu parles : informations courtes, jamais tes phrases.",
+        json!({"type": "object", "required": ["id", "titre"], "properties": {
+            "id": {"type": "string", "description": "identifiant stable (meteo, agenda, solde…)"},
+            "type": {"type": "string", "enum": ["info", "weather", "agenda", "mail", "finance", "task", "alert", "github"]},
+            "titre": {"type": "string"}, "meta": {"type": "string", "description": "précision discrète à droite du titre"},
+            "lignes": {"type": "array", "items": {"type": "object", "properties": {"libelle": {"type": "string", "description": "heure, montant…"}, "texte": {"type": "string"}, "important": {"type": "boolean"}}}},
+            "chiffre": {"type": "object", "properties": {"valeur": {"type": "string"}, "unite": {"type": "string"}, "legende": {"type": "string"}}},
+            "courbe": {"type": "object", "properties": {"points": {"type": "array", "items": {"type": "number"}}, "libelles": {"type": "array", "items": {"type": "string"}}, "seuil": {"type": "number"}}},
+            "progression": {"type": "object", "properties": {"valeur": {"type": "number", "description": "0 à 1"}, "legende": {"type": "string"}}}
+        }}),
+        move |v, _| {
+            let h = h.clone();
+            async move {
+                let _ = h.send(HudCommand::Show(card_from(&v)));
+                json!({"ok": true})
+            }
+        },
+    ));
+    let h = hud.clone();
+    tools.push(Tool::new("hud_retirer", "Retire une carte de l'écran (son id), ou toutes avec « tout ».", json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}), move |v, _| {
+        let h = h.clone();
+        async move {
+            let id = v["id"].as_str().unwrap_or_default().to_string();
+            let _ = h.send(if id == "tout" { HudCommand::Clear } else { HudCommand::Remove(id) });
+            json!({"ok": true})
+        }
+    }));
+    tools.push(Tool::new("terminer", "Termine la conversation, après ta phrase de congé.", json!({"type": "object", "properties": {}}), |_, _| async { json!({"ok": true}) }).ending());
+    if let Some(w) = weather {
+        tools.push(Tool::new("meteo", "Prévision météo de la ville de Monsieur.", json!({"type": "object", "properties": {"jour": {"type": "integer", "description": "0 = aujourd'hui, 1 = demain, jusqu'à 6"}}}), move |v, _| {
+            let w = w.clone();
+            async move { w.forecast(v["jour"].as_i64().unwrap_or(0)).await.unwrap_or_else(|e| json!({"erreur": e.to_string()})) }
+        }));
+    }
+    // actions enregistrées (connecteurs, tâches, rappels)
+    for spec in actions.registry().tools() {
+        let name = akastan_core::actions::Registry::decode_tool_name(&spec.name);
+        if name == "mcp.call" {
+            continue;
+        }
+        let a = actions.clone();
+        let n = name.clone();
+        let t = Tool::new(&spec.name, &spec.description, spec.parameters.clone(), move |v, ctx| {
+            let (a, n) = (a.clone(), n.clone());
+            async move {
+                match a.request(&n, v, "alfred", ctx.tainted).await {
+                    Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
+                    Err(e) => json!({"erreur": e.to_string()}),
+                }
+            }
+        });
+        tools.push(if taints(&name) { t.tainting() } else { t });
+    }
+    // outils MCP : appelés au travers de l'action générique « mcp.call »
+    for (server, tool, description, schema) in mcp {
+        let a = actions.clone();
+        let (s2, t2) = (server.clone(), tool.clone());
+        let name: String = format!("{server}__{tool}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
+        tools.push(
+            Tool::new(&name, &format!("[{server}] {description}"), schema, move |v, ctx| {
+                let (a, s2, t2) = (a.clone(), s2.clone(), t2.clone());
+                async move {
+                    match a.request("mcp.call", json!({"server": s2, "tool": t2, "args": v}), "alfred", ctx.tainted).await {
+                        Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
+                        Err(e) => json!({"erreur": e.to_string()}),
+                    }
+                }
+            })
+            .tainting(),
+        );
+    }
+    ToolBox::new(tools)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_parsing() {
+        let c = card_from(&json!({"id": "meteo", "type": "weather", "titre": "Lyon", "chiffre": {"valeur": 14, "unite": "°C"}, "lignes": ["Pluie vers 18 h", {"libelle": "Vent", "texte": "20 km/h"}]}));
+        assert_eq!(c.kind, CardKind::Weather);
+        assert_eq!(c.body[0], Body::Metric { value: "14".into(), unit: "°C".into(), caption: String::new() });
+        let Body::Rows { rows } = &c.body[1] else { panic!() };
+        assert_eq!(rows[1].label, "Vent");
+    }
+}
