@@ -2,7 +2,7 @@
 //! adresse secrète ni réseau. Autorisation demandée une fois par macOS (« Akastan souhaite accéder à votre
 //! calendrier »). Lecture seule.
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::{DateTime, Utc};
 
 use crate::calendar::CalEvent;
 use crate::{Error, Result};
@@ -11,6 +11,7 @@ use crate::{Error, Result};
 mod imp {
     use super::*;
     use block2::RcBlock;
+    use chrono::TimeZone;
     use objc2::runtime::Bool;
     use objc2_event_kit::{EKAuthorizationStatus, EKEntityType, EKEventAvailability, EKEventStore};
     use objc2_foundation::{NSDate, NSError};
