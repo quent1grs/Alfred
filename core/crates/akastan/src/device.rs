@@ -382,7 +382,7 @@ impl Device {
             barge_in: self.barge_in.clone(),
             wake_word: self.wake_word.clone(),
         };
-        local_check(&self.local, "Micro", Health::Ok, None, "à l'écoute de « Alfred »");
+        local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_cancelled() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
         if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
             local_check(&self.local, "Micro", Health::Down, None, e.to_string());
         }

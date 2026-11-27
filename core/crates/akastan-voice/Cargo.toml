@@ -35,6 +35,9 @@ webrtc-srtp = "0.17.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 whisper-rs = { version = "0.16.0", features = ["metal"] }
+# annulation d'écho du système (déjà présents par cpal)
+coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox", "core_audio"] }
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioUnitProperties"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.16.0"

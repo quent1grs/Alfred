@@ -19,6 +19,23 @@ use crate::{Error, Result};
 
 pub const RATE: u32 = 16_000;
 
+#[cfg(target_os = "macos")]
+mod vpio;
+
+/// Annulation d'écho du système en service : Alfred ne s'entend pas, Monsieur peut lui couper la parole.
+pub fn echo_cancelled() -> bool {
+    #[cfg(target_os = "macos")]
+    return vpio::active();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Annulation d'écho voulue (`AKASTAN_AEC=0` la désactive, pour comparer).
+#[cfg(target_os = "macos")]
+fn want_echo_cancel() -> bool {
+    std::env::var("AKASTAN_AEC").as_deref() != Ok("0")
+}
+
 /// Rééchantillonnage linéaire avec moyenne sur la fenêtre (anti-repliement suffisant pour la parole).
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() {
@@ -74,10 +91,16 @@ pub trait AudioOut: Send + Sync {
 pub struct Mic {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// Branché sur l'unité d'annulation d'écho du haut-parleur.
+    echo: bool,
 }
 
 impl Drop for Mic {
     fn drop(&mut self) {
+        #[cfg(target_os = "macos")]
+        if self.echo {
+            vpio::attach_mic(None);
+        }
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -90,6 +113,12 @@ impl Mic {
     pub fn open() -> Result<(Self, mpsc::UnboundedReceiver<Vec<f32>>)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        if vpio::active() {
+            vpio::attach_mic(Some(tx));
+            tracing::info!("micro : annulation d'écho du Mac");
+            return Ok((Self { stop, thread: None, echo: true }, rx));
+        }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let s = stop.clone();
         let thread = std::thread::Builder::new()
@@ -127,7 +156,7 @@ impl Mic {
             })
             .map_err(|e| Error::Audio(e.to_string()))?;
         ready_rx.recv().map_err(|_| Error::Audio("micro".into()))??;
-        Ok((Self { stop, thread: Some(thread) }, rx))
+        Ok((Self { stop, thread: Some(thread), echo: false }, rx))
     }
 }
 
@@ -160,6 +189,13 @@ impl Speaker {
     pub fn open(gain: f32) -> Result<Self> {
         let buf = Buffer::default();
         let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "macos")]
+        if want_echo_cancel() {
+            match vpio::spawn(buf.clone(), stop.clone()) {
+                Ok((thread, rate)) => return Ok(Self { buf, rate, gain: gain.clamp(0.0, 1.0), stop, thread: Some(thread) }),
+                Err(e) => tracing::warn!(erreur = %e, "annulation d'écho indisponible : interruption au casque seulement"),
+            }
+        }
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<u32>>();
         let (b, s) = (buf.clone(), stop.clone());
         let thread = std::thread::Builder::new()
@@ -250,5 +286,29 @@ mod tests {
         assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
         assert_eq!(resample(&x[..24_000], 24_000, 48_000).len(), 48_000);
         assert_eq!(mono(&[1.0f32, 0.0, 1.0, 0.0], 2, |v| v), vec![0.5, 0.5]);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod echo_tests {
+    use super::*;
+
+    /// Unité d'annulation d'écho : démarre, joue et reçoit le micro.
+    #[tokio::test]
+    #[ignore]
+    async fn voice_processing_io() {
+        let sp = Speaker::open(0.5).unwrap();
+        assert!(echo_cancelled(), "annulation d'écho active");
+        let tone: Vec<f32> = (0..24_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 24_000.0).sin() * 0.3).collect();
+        sp.push(&tone, 24_000);
+        let (_mic, mut rx) = Mic::open().unwrap();
+        let mut n = 0;
+        let mut loud = 0.0f32;
+        while n < 16_000 {
+            let b = tokio::time::timeout(std::time::Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+            loud = loud.max(level(&b));
+            n += b.len();
+        }
+        eprintln!("micro reçu : {n} échantillons, niveau max {loud:.3} pendant le son");
     }
 }

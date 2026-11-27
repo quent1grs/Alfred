@@ -298,7 +298,7 @@ pub struct Voice {
     pub gain: f32,
     /// « Alfred » réveille l'assistant (écoute locale, à la maison seulement).
     pub wake_word: bool,
-    /// Interruption pendant qu'Alfred parle sur le Mac (à activer avec un casque).
+    /// Interruption forcée sans annulation d'écho (avec un casque) ; avec elle, toujours possible.
     pub local_barge_in: bool,
     /// Silence après lequel la conversation sur le Mac se termine.
     pub local_idle_secs: u32,
