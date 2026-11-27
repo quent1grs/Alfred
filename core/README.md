@@ -1,48 +1,77 @@
 # Akastan — version Rust
 
-Un seul exécutable : moteur, HUD et réglages dans le même processus. Pas de serveur, pas de webview.
+Deux exécutables, un seul code :
+
+- **`akastand`, le noyau** : tourne en continu sur une machine toujours allumée (macOS, ou Linux/VPS ; jamais
+  Windows). Connecteurs, Vigile (Ollama), cerveau et MCP, mémoire et journal, profils, appels Linphone/OVH,
+  voix ElevenLabs, secrets.
+- **`akastan`, le client** : sur chaque appareil (macOS, Windows, Linux). HUD, réglages, assistant de démarrage,
+  écoute (« Alfred », fin de parole Smart Turn, transcription Whisper : la voix ne quitte pas l'appareil), voix
+  d'Alfred reçue du noyau.
+
+Liaison QUIC chiffrée et authentifiée dans les deux sens (empreintes épinglées), appairage par code à usage unique.
+Pas de serveur web, pas de webview.
 
 ## Commandes
 
+### Noyau
+
 | Commande | Effet |
 |---|---|
-| `cargo run -p akastan` | Akastan dans la barre de menu ; écoute « Alfred » si Monsieur est à la maison |
-| `cargo run -p akastan -- --demo` | démonstration du HUD |
-| `cargo run -p akastan -- --settings` | ouvre les réglages au lancement |
-| `cargo run -p akastan -- migrate ../backend` | reprise unique des réglages de la version Python (`.env`, `mcp_servers.json`) |
-| `cargo run -p akastan -- selftest` | vérifie le cerveau `claude` et le pont MCP interne (un appel d'outil) |
-| `cargo run -p akastan -- selftest voice fichier.wav` | chaîne d'écoute sur un enregistrement 16 kHz (détecteur de voix, « Alfred », transcription), sans micro ; `AKASTAN_VAD_DEBUG=1` affiche les probabilités |
-| `cargo run -p akastan -- --test-call` | appel de test réel (Linphone, puis OVH sans réponse) ; `--test-call=linphone` ou `=ovh` pour une seule ligne |
-| `cargo run -p akastan -- selftest net` | vérifie le réseau sans secret ni appel : météo, STUN, SIP TLS vers Linphone |
-| `cargo test --workspace` | tests |
-| `sh packaging/make-signing-cert.sh` | une seule fois : certificat local « Akastan » (signature stable, le trousseau ne redemande plus l'accès) |
-| `cargo packager --release -p akastan` | `.app` / `.dmg` signés (après `cargo install cargo-packager --locked`) |
+| `cargo run -p akastand` | démarre tous les profils et attend les appareils (`--listen 0.0.0.0:47470` par défaut) |
+| `akastand pair` | code d'appairage pour un nouvel appareil (10 min, usage unique) |
+| `akastand devices` | appareils appairés |
+| `akastand service install` / `uninstall` | démarrage automatique (LaunchAgent macOS, systemd utilisateur Linux) ; serveur : `packaging/akastand.service` |
+| `akastand --test-call[=linphone\|ovh]` | appel de test réel (Linphone, puis OVH sans réponse) |
+| `akastand selftest` / `selftest net` | cerveau `claude` + pont MCP ; réseau (météo, STUN, SIP TLS vers Linphone) |
+| `akastand update keygen` / `sign <manifeste>` / `check <url>` | mises à jour signées (Ed25519) |
+| `akastand migrate ../backend` | reprise unique des réglages de la version Python |
 
-Prérequis de compilation : Rust stable, `cmake` (whisper.cpp, Opus). Linux : voir les paquets dans
-`.github/workflows/rust.yml`.
+### Client
+
+| Commande | Effet |
+|---|---|
+| `cargo run -p akastan` | barre de menu et HUD ; assistant de démarrage au premier lancement (appairage automatique avec un noyau sur le même Mac) |
+| `akastan pair <code> [--core hôte:port] [--new surnom]` | appairage en ligne de commande |
+| `akastan medic` | Alfred Medic dans le terminal (état et latences de chaque service) |
+| `akastan selftest voice fichier.wav` | chaîne d'écoute sur un enregistrement 16 kHz, sans micro |
+| `akastan --demo` / `--settings` | démonstration du HUD ; réglages ouverts au lancement |
+
+### Construction
+
+| Commande | Effet |
+|---|---|
+| `cargo test --workspace` | tests |
+| `sh packaging/make-signing-cert.sh` | une seule fois : certificat local « Akastan » (signature de l'app) |
+| `cargo packager --release -p akastan` | `Akastan.app` / `.dmg` signés, noyau inclus (après `cargo install cargo-packager --locked`) |
+
+Prérequis : Rust stable, `cmake` (whisper.cpp, Opus). Linux : paquets listés dans `.github/workflows/rust.yml`.
+Variables utiles : `AKASTAN_DATA` (dossier du noyau), `AKASTAN_VAULT=file` (coffre fichier chiffré, Linux sans
+bureau), `AKASTAN_LISTEN`, `AKASTAN_CLIENT_DIR` (dossier d'une instance du client), `AKASTAN_LOG`.
 
 ## Crates
 
 | Crate | Rôle |
 |---|---|
-| `akastan-core` | domaine, réglages (`settings.toml`), coffre (trousseau), base SQLCipher, mémoire anti-spam, Vigile, pipeline et escalade, actions et validation, rappels, finance, modèle du HUD |
-| `akastan-brain` | fournisseurs (`claude`, compatible OpenAI, Ollama), boîte à outils et contamination, client MCP, pont MCP interne, personnalité |
+| `akastan-core` | domaine, réglages (un modèle par besoin, préréglages), profils, coffre (trousseau ou fichier chiffré), base SQLCipher, mémoire (notes datées, journal des conversations), Vigile, pipeline, actions et validation, rappels, finance, HUD |
+| `akastan-brain` | fournisseurs (`claude`, compatible OpenAI, Ollama), outils et contamination, client MCP, pont MCP interne, personnalité |
 | `akastan-connectors` | Gmail (IMAP IDLE + SMTP), agenda (EventKit, iCal), GoCardless, GitHub, météo |
-| `akastan-voice` | micro / haut-parleur, Silero + Whisper (whisper.cpp), ElevenLabs, phrase secrète, conversation, SIP (rsipstack), RTP/SRTP/Opus |
-| `akastan-ui` | GPUI : HUD, confirmation, réglages, barre de menu, ⌥ Espace |
-| `akastan` | l'exécutable : moteur, outils d'Alfred, appels |
+| `akastan-voice` | micro et haut-parleur, Silero + Whisper (whisper.cpp), Smart Turn (`tract`), ElevenLabs (flux WebSocket) et Scribe, écoute de l'appareil, SIP (rsipstack), RTP/SRTP/Opus |
+| `akastan-link` | protocole noyau ↔ clients, QUIC, identités et appairage, mises à jour signées |
+| `akastan-ui` | GPUI : HUD, confirmation, assistant, réglages (Modèles, Connexions, Appareils, Alfred Medic, Mémoire), barre de menu, ⌥ Espace, présence |
+| `akastand` | le noyau : moteur par profil, conversation à distance, téléphonie, Alfred Medic, services |
+| `akastan` | le client : liaison, écoute, voix, présence |
 
 ## Où sont les données
 
-- Réglages : `~/Library/Application Support/fr.Akastan.Akastan/settings.toml` (macOS).
-- Secrets : une entrée du trousseau, service `fr.akastan.alfred`, compte `vault`.
-- Base chiffrée et modèles vocaux : `~/Library/Application Support/fr.Akastan.Akastan/` (`akastan.db`, `models/`).
+- Noyau (macOS) : `~/Library/Application Support/fr.Akastan.Akastan/` — `settings.toml` du profil principal,
+  `akastan.db` (chiffrée), `profiles/<id>/` pour les autres profils, `core/` (identité, appareils, code
+  d'appairage), `models/`.
+- Secrets : trousseau, service `fr.akastan.alfred`, compte `vault` (profil principal) ou `vault:<profil>` ; sur un
+  serveur Linux, `vault.bin` chiffré (clé `systemd-creds`).
+- Client : `client.toml` (adresse et empreinte du noyau), `device/` (identité de l'appareil).
+- Mémoire d'Alfred : notes datées, transcriptions (24 h au plus), résumés (30 jours) ; visibles et effaçables dans
+  Réglages > Mémoire d'Alfred.
 
-- Mémoire d'Alfred : tables `notes` (faits datés), `transcripts` (24 h au plus) et `episodes` (résumés, 30 jours) de la base chiffrée ; visibles et effaçables dans Réglages > Mémoire d'Alfred. Consolidation chaque nuit à partir de 3 h, par le modèle local.
-- Modèle Smart Turn : `models/smart-turn-v3.2.onnx` (révision et empreinte figées).
-
-Trousseau : macOS ne retient « Toujours autoriser » d'une compilation à l'autre que pour une signature Apple (avec
-identifiant d'équipe). Avec le certificat local, chaque nouvel exécutable redemande le mot de passe une fois :
-au quotidien, lancer `Akastan.app` (une demande par nouvelle version) plutôt que `cargo run`. Pour ne plus rien
-demander du tout : certificat gratuit « Apple Development » (Xcode, identifiant Apple), puis
-`signing-identity` dans `crates/akastan/Cargo.toml`.
+Trousseau : avec le certificat local, macOS redemande l'accès une fois par nouvelle version de l'app ; pour ne plus
+rien demander, il faut un certificat « Apple Development » (Xcode, identifiant Apple gratuit).
