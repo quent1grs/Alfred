@@ -16,6 +16,7 @@ async-trait = "0.1.92"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 getrandom = "0.3"
+libc = "0.2.191"
 rusqlite = "0.43.0"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 serde_json = "1.0.154"

@@ -118,6 +118,14 @@ fn main() {
             on_signal.stop_home().await;
             on_signal.ollama.stop().await;
             akastan_voice::models::unload();
+            // sortie immédiate, sans les destructeurs C++ : un appel ou une écoute peut encore tenir un modèle
+            // whisper.cpp, et ggml/Metal refuse alors d'être détruit (GGML_ASSERT). Rien à écrire : la base est
+            // transactionnelle, Ollama est arrêté.
+            #[cfg(unix)]
+            unsafe {
+                libc::_exit(0)
+            }
+            #[cfg(not(unix))]
             std::process::exit(0);
         });
         while let Some(ev) = ev_rx.recv().await {
