@@ -132,13 +132,14 @@ fn status_pill(state: &HudState) -> AnyElement {
 
 fn rows(rows: &[Row]) -> impl IntoElement {
     div().flex().flex_col().gap(px(7.0)).children(rows.iter().enumerate().map(|(i, r)| {
-        let mut line = div().flex().gap(px(10.0)).text_size(px(14.0)).line_height(px(19.0));
+        let mut line = div().w_full().flex().gap(px(10.0)).text_size(px(14.0)).line_height(px(19.0));
         if !r.label.is_empty() {
             line = line.child(
-                div().min_w(px(44.0)).text_size(px(12.0)).text_color(if r.emphasis { theme::accent() } else { theme::faint() }).child(r.label.clone()),
+                div().flex_none().min_w(px(44.0)).max_w(px(110.0)).truncate().text_size(px(12.0)).text_color(if r.emphasis { theme::accent() } else { theme::faint() }).child(r.label.clone()),
             );
         }
-        line.child(div().flex_1().text_color(theme::text()).child(r.text.clone())).with_animation(
+        // le texte se replie dans la carte (min_w_0 : sinon un long mot ou une adresse déborde)
+        line.child(div().flex_1().min_w_0().overflow_hidden().text_color(theme::text()).child(r.text.clone())).with_animation(
             SharedString::from(format!("row-{i}-{}", r.text)),
             Animation::new(Duration::from_millis(350 + 45 * i as u64)).with_easing(gpui_kit::ease_out_quint()),
             |el, t| el.opacity(t).ml(px(6.0 * (1.0 - t))),
@@ -158,8 +159,8 @@ fn body(b: &Body) -> AnyElement {
                     .flex()
                     .items_baseline()
                     .gap(px(4.0))
-                    .child(div().text_size(px(34.0)).font_weight(FontWeight::LIGHT).child(value.clone()))
-                    .child(div().text_size(px(15.0)).text_color(theme::muted()).child(unit.clone())),
+                    .child(div().min_w_0().truncate().text_size(px(34.0)).font_weight(FontWeight::LIGHT).child(value.clone()))
+                    .child(div().flex_none().text_size(px(15.0)).text_color(theme::muted()).child(unit.clone())),
             )
             .when(!caption.is_empty(), |d| d.child(div().text_size(px(13.0)).text_color(theme::muted()).child(caption.clone())))
             .into_any_element(),
@@ -175,7 +176,8 @@ fn body(b: &Body) -> AnyElement {
                         .justify_between()
                         .text_size(px(10.0))
                         .text_color(theme::faint())
-                        .children(labels.iter().map(|l| div().child(l.clone()))),
+                        // au plus 5 libellés, répartis (sinon ils débordent de la carte)
+                        .children(spread(labels, 5).into_iter().map(|l| div().child(l))),
                 )
             })
             .into_any_element(),
@@ -196,8 +198,18 @@ fn body(b: &Body) -> AnyElement {
     }
 }
 
+/// `n` éléments répartis régulièrement (premier et dernier compris).
+fn spread(labels: &[String], n: usize) -> Vec<String> {
+    if labels.len() <= n {
+        return labels.to_vec();
+    }
+    (0..n).map(|i| labels[i * (labels.len() - 1) / (n - 1)].clone()).collect()
+}
+
 fn card(c: &Card) -> AnyElement {
     glass()
+        .w_full()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.0))
@@ -210,9 +222,9 @@ fn card(c: &Card) -> AnyElement {
                 .items_center()
                 .gap(px(8.0))
                 .text_size(px(11.0))
-                .child(div().text_color(theme::faint()).child(kind_glyph(c.kind)))
-                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(c.title.clone()))
-                .child(div().ml_auto().text_color(theme::faint()).child(c.meta.clone())),
+                .child(div().flex_none().text_color(theme::faint()).child(kind_glyph(c.kind)))
+                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(c.title.clone()))
+                .child(div().flex_none().max_w(px(120.0)).truncate().text_color(theme::faint()).child(c.meta.clone())),
         )
         .children(c.body.iter().map(body))
         .with_animation(
@@ -244,11 +256,12 @@ impl Render for HudView {
                     .absolute()
                     .top(px(96.0))
                     .right(px(44.0))
-                    .w(px(340.0))
+                    .w(px(360.0))
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .children(s.cards.iter().map(card)),
+                    // les 5 cartes les plus récentes : la colonne ne sort jamais de l'écran
+                    .children(s.cards.iter().rev().take(5).rev().map(card)),
             )
     }
 }

@@ -253,7 +253,14 @@ impl RemoteHome {
         self.hud(HudCommand::Presence(Presence::Listening));
         self.conversation(true);
         match (self.open)().await {
-            Ok((session, tools)) => Some(Conversation { session, tools, last_activity: Instant::now() }),
+            Ok((session, tools)) => {
+                // rappels et alarmes à venir, visibles dès qu'Alfred apparaît
+                let tz = self.engine.settings.read().await.tz();
+                if let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
+                    self.hud(HudCommand::Show(c));
+                }
+                Some(Conversation { session, tools, last_activity: Instant::now() })
+            }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
                 self.hud(HudCommand::Presence(Presence::Idle));

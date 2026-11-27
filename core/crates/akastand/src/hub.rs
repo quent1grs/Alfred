@@ -108,14 +108,24 @@ impl Hub {
 
     pub fn attach(&self, device: Device, tx: mpsc::UnboundedSender<Out>, conn: quinn::Connection) {
         tracing::info!(appareil = %device.name, profil = %device.profile, "appareil connecté");
-        self.clients.lock().unwrap().insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() });
+        let n = {
+            let mut c = self.clients.lock().unwrap();
+            c.insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() });
+            c.len()
+        };
+        self.engine.devices_online.store(n, std::sync::atomic::Ordering::Relaxed);
         self.aim_voice();
     }
 
     pub fn detach(&self, id: &str) {
-        if let Some(c) = self.clients.lock().unwrap().remove(id) {
-            tracing::info!(appareil = %c.device.name, "appareil déconnecté");
-        }
+        let n = {
+            let mut clients = self.clients.lock().unwrap();
+            if let Some(c) = clients.remove(id) {
+                tracing::info!(appareil = %c.device.name, "appareil déconnecté");
+            }
+            clients.len()
+        };
+        self.engine.devices_online.store(n, std::sync::atomic::Ordering::Relaxed);
         self.aim_voice();
     }
 

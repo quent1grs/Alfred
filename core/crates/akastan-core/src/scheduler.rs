@@ -90,6 +90,37 @@ impl Reminders {
             .await
     }
 
+    /// Rappels et alarmes à venir (les `kind` donnés), du plus proche au plus lointain.
+    pub async fn upcoming(&self, kinds: &[&str]) -> Result<Vec<Reminder>> {
+        let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        self.db
+            .call(move |c| {
+                let mut st = c.prepare("SELECT id, kind, topic, due_at, payload FROM reminders ORDER BY due_at")?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok(Reminder {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            topic: r.get(2)?,
+                            due_at: from_ms(r.get(3)?),
+                            payload: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows.into_iter().filter(|r| kinds.contains(&r.kind)).collect())
+            })
+            .await
+    }
+
+    /// Retire un rappel par son identifiant (ou le début de celui-ci, au moins 6 caractères).
+    pub async fn cancel(&self, id: &str) -> Result<bool> {
+        let id = id.trim().to_string();
+        if id.len() < 6 {
+            return Ok(false);
+        }
+        self.db.call(move |c| Ok(c.execute("DELETE FROM reminders WHERE id LIKE ?1 || '%'", params![id])? >= 1)).await
+    }
+
     pub async fn cancel_topic(&self, topic: &str) -> Result<usize> {
         let t = topic.to_string();
         self.db.call(move |c| Ok(c.execute("DELETE FROM reminders WHERE topic = ?1", params![t])?)).await
