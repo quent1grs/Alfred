@@ -1,0 +1,393 @@
+//! L'appareil : appairage, liaison avec le noyau (reconnexion automatique), écoute, voix d'Alfred, présence,
+//! lignes locales d'Alfred Medic.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use akastan_core::hud::{HudCommand, HudEvent};
+use akastan_core::settings::Settings;
+use akastan_link::client::{local_core_dir, local_pairing_code};
+use akastan_link::proto::{Check, Health, ProfileChoice, Request, Response, ToClient, ToCore, VERSION};
+use akastan_link::transport::{self, Expect, Identity};
+use akastan_link::{ClientConfig, Remote};
+use akastan_ui::{LinkState, LocalChecks, PairRequest};
+use akastan_voice::audio::{AudioOut, Speaker};
+use akastan_voice::home::{Ears, Heard};
+use akastan_voice::mouth::Mouth;
+use tokio::sync::{Notify, mpsc, watch};
+
+pub struct Device {
+    pub identity: Identity,
+    pub config_path: PathBuf,
+    pub state: watch::Sender<LinkState>,
+    pub remote: Remote,
+    pub hud: mpsc::UnboundedSender<HudCommand>,
+    pub mouth: Option<Arc<Mouth>>,
+    pub conversation: watch::Sender<bool>,
+    pub local: LocalChecks,
+    /// Réglages d'écoute reçus du noyau.
+    pub barge_in: Arc<AtomicBool>,
+    pub wake_word: Arc<AtomicBool>,
+    pub smart_turn: Arc<AtomicBool>,
+    pub unload_idle: Arc<AtomicBool>,
+    pub stt_choice: watch::Sender<Option<String>>,
+    pub paired: Notify,
+}
+
+fn name() -> String {
+    std::env::var("AKASTAN_DEVICE_NAME").ok().filter(|n| !n.is_empty()).unwrap_or_else(|| {
+        let host = std::process::Command::new("hostname").output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+        if host.is_empty() { "Appareil".into() } else { host.trim_end_matches(".local").to_string() }
+    })
+}
+
+fn platform() -> &'static str {
+    std::env::consts::OS
+}
+
+fn local_check(local: &LocalChecks, name: &str, health: Health, latency_ms: Option<u32>, detail: impl Into<String>) {
+    let mut l = local.lock().unwrap();
+    l.retain(|c| c.name != name);
+    l.push(Check { name: name.into(), place: "cet appareil".into(), cloud: false, health, latency_ms, detail: detail.into(), group: "appareil".into() });
+}
+
+impl Device {
+    fn set_state(&self, f: impl FnOnce(&mut LinkState)) {
+        self.state.send_modify(f);
+    }
+
+    /// Appairage : connexion au noyau dont l'empreinte commence comme le code l'indique, puis code à usage unique.
+    pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice) -> Result<String, String> {
+        let addr: SocketAddr = tokio::net::lookup_host(core).await.map_err(|e| format!("adresse du noyau : {e}"))?.next().ok_or("adresse du noyau introuvable")?;
+        let (_, prefix) = transport::parse_pairing_code(code).ok_or("code invalide (6 chiffres, un tiret, 8 caractères)")?;
+        let conn = transport::connect(&self.identity, addr, Expect::Prefix(prefix)).await.map_err(|e| match e {
+            akastan_link::LinkError::WrongCore => "Ce n'est pas le noyau du code : vérifiez l'adresse (ou une interception sur le réseau).".to_string(),
+            other => format!("noyau injoignable : {other}"),
+        })?;
+        let core_fp = transport::peer_fingerprint(&conn).ok_or("empreinte du noyau illisible")?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        transport::send(&mut send, &ToCore::Pair { code: code.into(), device: name(), platform: platform().into(), profile }).await.map_err(|e| e.to_string())?;
+        let answer: Option<ToClient> = transport::recv(&mut recv).await.map_err(|e| e.to_string())?;
+        conn.close(0u32.into(), b"appaire");
+        match answer {
+            Some(ToClient::Paired { profile, nickname }) => {
+                let cfg = ClientConfig { core: core.into(), core_fingerprint: core_fp, profile, device_name: name() };
+                cfg.save(&self.config_path).map_err(|e| e.to_string())?;
+                self.set_state(|s| {
+                    s.paired = true;
+                    s.problem.clear();
+                });
+                self.paired.notify_waiters();
+                Ok(nickname)
+            }
+            Some(ToClient::Refused { reason }) => Err(reason),
+            _ => Err("réponse inattendue du noyau".into()),
+        }
+    }
+
+    /// Noyau sur ce même Mac (même compte) : appairage sans saisie au profil principal.
+    async fn auto_pair(&self) -> bool {
+        let Some(dir) = local_core_dir() else { return false };
+        let Some(code) = local_pairing_code(&dir) else { return false };
+        let core = format!("127.0.0.1:{}", akastan_link::proto::PORT);
+        match self.pair(&core, &code, ProfileChoice::Existing { id: akastan_core::profiles::MAIN.into() }).await {
+            Ok(_) => {
+                tracing::info!("appairé au noyau local");
+                true
+            }
+            Err(e) => {
+                tracing::warn!(erreur = %e, "appairage local");
+                false
+            }
+        }
+    }
+
+    /// Liaison seule (sans écoute ni voix) : `akastan medic`.
+    pub async fn run_link_only(self: Arc<Self>, events: mpsc::UnboundedReceiver<HudEvent>, pairs: mpsc::UnboundedReceiver<PairRequest>) {
+        self.run_with(events, pairs, false).await
+    }
+
+    pub async fn run(self: Arc<Self>, events: mpsc::UnboundedReceiver<HudEvent>, pairs: mpsc::UnboundedReceiver<PairRequest>) {
+        self.run_with(events, pairs, true).await
+    }
+
+    async fn run_with(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<HudEvent>, mut pairs: mpsc::UnboundedReceiver<PairRequest>, listen: bool) {
+        // demandes d'appairage de l'assistant
+        let me = self.clone();
+        tokio::spawn(async move {
+            while let Some(p) = pairs.recv().await {
+                let r = me.pair(&p.core, &p.code, p.profile).await;
+                let _ = p.reply.send(r);
+            }
+        });
+        // clics, menu, raccourci → noyau
+        let (remote, mouth) = (self.remote.clone(), self.mouth.clone());
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                // « chut » : silence immédiat sur l'appareil, sans attendre le noyau
+                if ev == HudEvent::Hush
+                    && let Some(m) = &mouth {
+                        m.speaker().flush();
+                    }
+                remote.send(ToCore::Event(ev));
+            }
+        });
+        // présence : inactivité de cet appareil, toutes les 15 s
+        let remote = self.remote.clone();
+        tokio::spawn(async move {
+            loop {
+                remote.send(ToCore::Activity { idle_secs: akastan_ui::idle::idle_secs() });
+                tokio::time::sleep(Duration::from_secs(15)).await;
+            }
+        });
+        // onde du HUD : niveau de ce qui sort du haut-parleur
+        if let Some(m) = self.mouth.clone() {
+            let hud = self.hud.clone();
+            tokio::spawn(async move {
+                loop {
+                    let sp = m.speaker();
+                    if sp.pending_secs() > 0.0 {
+                        let _ = hud.send(HudCommand::Level(sp.level()));
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+            });
+        }
+        // écoute (modèles téléchargés au premier lancement)
+        if listen {
+            let me = self.clone();
+            tokio::spawn(async move { me.ears().await });
+        }
+
+        if ClientConfig::load(&self.config_path).is_none() {
+            self.auto_pair().await;
+        }
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let Some(cfg) = ClientConfig::load(&self.config_path) else {
+                self.set_state(|s| s.paired = false);
+                self.paired.notified().await;
+                continue;
+            };
+            self.set_state(|s| s.paired = true);
+            let addr = match tokio::net::lookup_host(&cfg.core).await.ok().and_then(|mut a| a.next()) {
+                Some(a) => a,
+                None => {
+                    self.set_state(|s| s.problem = format!("adresse du noyau introuvable : {}", cfg.core));
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    continue;
+                }
+            };
+            let t0 = Instant::now();
+            match transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone())).await {
+                Ok(conn) => {
+                    backoff = Duration::from_secs(1);
+                    local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), cfg.core.clone());
+                    self.session(conn).await;
+                }
+                Err(e) => {
+                    local_check(&self.local, "Liaison avec le noyau", Health::Down, None, e.to_string());
+                    self.set_state(|s| {
+                        s.connected = false;
+                        s.problem = format!("noyau injoignable ({}) : nouvel essai…", cfg.core);
+                    });
+                }
+            }
+            self.remote.set_link(None);
+            let _ = self.conversation.send(false);
+            self.set_state(|s| s.connected = false);
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+
+    async fn session(&self, conn: quinn::Connection) {
+        let Ok((mut send, mut recv)) = conn.open_bi().await else { return };
+        if transport::send(&mut send, &ToCore::Hello { version: VERSION, device: name(), platform: platform().into() }).await.is_err() {
+            return;
+        }
+        match transport::recv::<ToClient>(&mut recv).await {
+            Ok(Some(ToClient::Welcome { nickname, onboarded, .. })) => {
+                self.set_state(|s| {
+                    s.connected = true;
+                    s.nickname = nickname;
+                    s.onboarded = onboarded;
+                    s.problem.clear();
+                });
+            }
+            Ok(Some(ToClient::Refused { reason })) => {
+                tracing::warn!(raison = %reason, "noyau : connexion refusée");
+                if reason.contains("inconnu") {
+                    // appareil retiré : on repart de l'appairage
+                    let _ = std::fs::remove_file(&self.config_path);
+                }
+                self.set_state(|s| s.problem = reason);
+                return;
+            }
+            _ => return,
+        }
+        let (tx, mut rx) = mpsc::unbounded_channel::<ToCore>();
+        self.remote.set_link(Some(tx));
+        let writer = tokio::spawn(async move {
+            while let Some(m) = rx.recv().await {
+                if transport::send(&mut send, &m).await.is_err() {
+                    break;
+                }
+            }
+        });
+        // voix d'Alfred
+        let voice = self.mouth.clone().map(|m| {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let Ok(mut uni) = conn.accept_uni().await else { return };
+                while let Ok(Some((generation, packet))) = transport::recv_voice(&mut uni).await {
+                    m.play(generation, &packet);
+                }
+            })
+        });
+        // réglages d'écoute
+        let remote = self.remote.clone();
+        let flags = (self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone());
+        tokio::spawn(async move {
+            if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
+                apply_listening(&settings, &flags);
+            }
+        });
+        loop {
+            match transport::recv::<ToClient>(&mut recv).await {
+                Ok(Some(ToClient::Hud(cmd))) => {
+                    let _ = self.hud.send(cmd);
+                }
+                Ok(Some(ToClient::Conversation { active })) => {
+                    let _ = self.conversation.send(active);
+                }
+                Ok(Some(ToClient::Flush { generation })) => {
+                    if let Some(m) = &self.mouth {
+                        m.flush(generation);
+                    }
+                }
+                Ok(Some(ToClient::Reply { id, result })) => {
+                    if let Ok(Response::Settings { settings, .. }) = &result {
+                        apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone()));
+                    }
+                    self.remote.resolve(id, result);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => break,
+            }
+        }
+        writer.abort();
+        if let Some(v) = voice {
+            v.abort();
+        }
+    }
+
+    /// Écoute : modèles (téléchargés une fois), puis boucle ; le texte part au noyau.
+    async fn ears(&self) {
+        let Some(mouth) = self.mouth.clone() else {
+            local_check(&self.local, "Haut-parleur", Health::Down, None, "aucune sortie audio");
+            return;
+        };
+        local_check(&self.local, "Haut-parleur", Health::Ok, None, "prêt");
+        let mut choice_rx = self.stt_choice.subscribe();
+        // attendre le réglage du noyau (ou « auto » au bout de 20 s, appareil hors ligne)
+        let choice = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(c) = choice_rx.borrow_and_update().clone() {
+                    return c;
+                }
+                if choice_rx.changed().await.is_err() {
+                    return "auto".to_string();
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| "auto".into());
+        local_check(&self.local, "Modèles vocaux", Health::Warn, None, "préparation (premier lancement : téléchargement)…");
+        let t0 = Instant::now();
+        let model = akastan_voice::models::device_stt(&choice);
+        let loaded = async {
+            let vad = akastan_voice::models::ensure(akastan_voice::models::VAD).await?;
+            let wake = akastan_voice::models::ensure(akastan_voice::models::WAKE).await?;
+            let stt_path = akastan_voice::models::ensure(model).await?;
+            let w = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&wake)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
+            let p = stt_path.clone();
+            let s = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&p)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
+            Ok::<_, akastan_voice::Error>((vad, w, stt_path, s))
+        };
+        let (vad, wake, stt_path, stt) = match loaded.await {
+            Ok(x) => x,
+            Err(e) => {
+                local_check(&self.local, "Modèles vocaux", Health::Down, None, e.to_string());
+                return;
+            }
+        };
+        local_check(&self.local, "Modèles vocaux", Health::Ok, Some(t0.elapsed().as_millis() as u32), format!("transcription : {}", model.file));
+        let smart = akastan_voice::models::turn().await.is_some();
+        local_check(&self.local, "Fin de parole (Smart Turn)", if smart { Health::Ok } else { Health::Warn }, None, if smart { "local" } else { "indisponible : au silence" });
+        let (tx, mut rx) = mpsc::unbounded_channel::<Heard>();
+        let remote = self.remote.clone();
+        let m = mouth.clone();
+        tokio::spawn(async move {
+            while let Some(h) = rx.recv().await {
+                match h {
+                    Heard::Utterance { text, wake } => {
+                        remote.send(ToCore::Utterance { text, wake });
+                    }
+                    Heard::Interrupt => {
+                        m.flush(0);
+                        remote.send(ToCore::Interrupt);
+                    }
+                }
+            }
+        });
+        let ears = Ears {
+            vad,
+            wake,
+            stt_path,
+            stt: std::sync::Mutex::new(Some(stt)),
+            unload_idle: self.unload_idle.clone(),
+            smart_turn: self.smart_turn.clone(),
+            speaker: mouth.speaker().clone(),
+            barge_in: self.barge_in.clone(),
+            wake_word: self.wake_word.clone(),
+        };
+        local_check(&self.local, "Micro", Health::Ok, None, "à l'écoute de « Alfred »");
+        if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
+            local_check(&self.local, "Micro", Health::Down, None, e.to_string());
+        }
+    }
+}
+
+type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>);
+
+fn apply_listening(s: &Settings, f: &Flags) {
+    f.0.store(s.voice.local_barge_in, Ordering::Relaxed);
+    f.1.store(s.voice.wake_word, Ordering::Relaxed);
+    f.2.store(s.voice.endpoint != "silence", Ordering::Relaxed);
+    f.3.store(s.voice.unload_idle, Ordering::Relaxed);
+    f.4.send_if_modified(|c| {
+        let new = Some(s.voice.stt_device.clone());
+        if *c == new {
+            false
+        } else {
+            *c = new;
+            true
+        }
+    });
+}
+
+/// Haut-parleur et lecteur de la voix d'Alfred.
+pub fn mouth() -> Option<Arc<Mouth>> {
+    match Speaker::open(0.85) {
+        Ok(s) => Some(Arc::new(Mouth::new(Arc::new(s)))),
+        Err(e) => {
+            tracing::warn!(erreur = %e, "haut-parleur");
+            None
+        }
+    }
+}

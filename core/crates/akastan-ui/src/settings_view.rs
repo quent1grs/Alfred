@@ -6,14 +6,15 @@
 //! jamais réaffichés.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use akastan_core::hud::HudEvent;
 use akastan_core::llm::SensitivePolicy;
-use akastan_core::journal::{Episode, Journal};
-use akastan_core::notes::{Note, Notes};
-use akastan_core::secrets::{self, Vault, names};
+use akastan_core::journal::Episode;
+use akastan_core::notes::Note;
+use akastan_core::secrets::{self, names};
+use akastan_link::Remote;
+use akastan_link::proto::{Check, DeviceInfo, Health, MedicReport, Request, Response};
 use akastan_core::settings::{CalendarSource, McpServer, McpTransport, Provider, ProviderKind, Settings, SttMode};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
@@ -71,10 +72,14 @@ enum Page {
     Phone,
     Memory,
     Privacy,
+    Models,
+    Map,
+    Devices,
+    Medic,
 }
 
 impl Page {
-    const ALL: [Page; 8] = [Page::General, Page::Brain, Page::Mcp, Page::Connectors, Page::Voice, Page::Phone, Page::Memory, Page::Privacy];
+    const ALL: [Page; 12] = [Page::Medic, Page::Map, Page::General, Page::Models, Page::Brain, Page::Mcp, Page::Connectors, Page::Voice, Page::Phone, Page::Memory, Page::Devices, Page::Privacy];
 
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).
     fn from_key(k: &str) -> Option<Page> {
@@ -87,6 +92,10 @@ impl Page {
             "telephone" => Page::Phone,
             "memoire" => Page::Memory,
             "confidentialite" => Page::Privacy,
+            "modeles" => Page::Models,
+            "connexions" => Page::Map,
+            "appareils" => Page::Devices,
+            "medic" => Page::Medic,
             _ => return None,
         })
     }
@@ -101,6 +110,10 @@ impl Page {
             Page::Phone => "Téléphone",
             Page::Memory => "Mémoire d'Alfred",
             Page::Privacy => "Confidentialité",
+            Page::Models => "Modèles par besoin",
+            Page::Map => "Connexions",
+            Page::Devices => "Appareils",
+            Page::Medic => "Alfred Medic",
         }
     }
     fn glyph(self) -> &'static str {
@@ -113,6 +126,10 @@ impl Page {
             Page::Phone => "☏",
             Page::Memory => "✎",
             Page::Privacy => "⛨",
+            Page::Models => "◈",
+            Page::Map => "◎",
+            Page::Devices => "▭",
+            Page::Medic => "✚",
         }
     }
     /// Couleur de la pastille, comme les icônes de Réglages Système.
@@ -126,6 +143,10 @@ impl Page {
             Page::Phone => rgb(0x30d158),
             Page::Memory => rgb(0xff375f),
             Page::Privacy => rgb(0x64d2ff),
+            Page::Models => rgb(0xac8e68),
+            Page::Map => rgb(0x0a84ff),
+            Page::Devices => rgb(0x8e8e93),
+            Page::Medic => rgb(0xff453a),
         }
     }
     fn keywords(self) -> &'static str {
@@ -137,6 +158,10 @@ impl Page {
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
+            Page::Models => "modèle besoin préréglage local qualité transcription fin de parole nuit téléphone",
+            Page::Map => "carte connexions schéma cloud local",
+            Page::Devices => "appareil appairage code mac windows linux retirer",
+            Page::Medic => "medic santé état latence diagnostic essai",
             Page::Privacy => "sensible cloud anonymiser notification appel délai",
         }
     }
@@ -150,28 +175,54 @@ struct Field {
     _sub: Subscription,
 }
 
+/// Réglages tenus par le noyau : chaque modification lui est envoyée ; ses réponses reviennent ici.
 pub struct SettingsWindow {
     settings: Settings,
-    path: PathBuf,
-    vault: Vault,
-    events: UnboundedSender<HudEvent>,
+    /// Noms des secrets renseignés sur le noyau (jamais leurs valeurs).
+    secrets: std::collections::HashSet<String>,
+    /// Réglages reçus du noyau (sinon : « connexion… »).
+    loaded: bool,
+    outbox: UnboundedSender<Request>,
+    /// Événements vers le noyau (réservé : boutons d'action dans les pages).
+    _events: UnboundedSender<HudEvent>,
     page: Page,
     search: Entity<InputState>,
     fields: HashMap<String, Field>,
     toast: Option<(String, bool)>,
-    /// Mémoire d'Alfred (prête quand le moteur a ouvert la base).
-    notes: NotesSlot,
     notes_cache: Option<(Vec<Note>, Vec<Episode>)>,
+    devices: Option<Vec<DeviceInfo>>,
+    pair_code: Option<String>,
+    medic: Option<MedicReport>,
+    /// Résultats des essais (Alfred Medic) : besoin → (réussi, latence, détail).
+    tries: HashMap<String, (bool, u32, String)>,
     /// Serveur MCP qu'Alfred vient de préparer : mis en avant.
     focus: String,
+    /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
+    local: LocalChecks,
     _search_sub: Subscription,
+    _pump: gpui_kit::Task<()>,
 }
 
-/// La mémoire d'Alfred, remplie par le moteur au démarrage.
-pub type NotesSlot = std::sync::Arc<std::sync::OnceLock<(Notes, Journal)>>;
+/// État des services de l'appareil, tenu par le client.
+pub type LocalChecks = std::sync::Arc<std::sync::Mutex<Vec<Check>>>;
 
 impl SettingsWindow {
-    fn new(settings: Settings, path: PathBuf, vault: Vault, events: UnboundedSender<HudEvent>, notes: NotesSlot, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalChecks, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // une seule file vers le noyau : réponses appliquées à la fenêtre, erreurs affichées en bas
+        let (outbox, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        let pump = cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+            while let Some(req) = rx.recv().await {
+                let try_need = if let Request::Try { need } = &req { Some(need.clone()) } else { None };
+                let r = remote.call(req).await;
+                if this.update(cx, |w, cx| {
+                    w.apply(r, try_need);
+                    cx.notify();
+                }).is_err() {
+                    break;
+                }
+            }
+        });
+        let _ = outbox.send(Request::Settings);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher"));
         let sub = cx.subscribe_in(&search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -182,15 +233,58 @@ impl SettingsWindow {
                 cx.notify();
             }
         });
-        Self { settings, path, vault, events, page: Page::General, search, fields: HashMap::new(), toast: None, notes, notes_cache: None, focus: String::new(), _search_sub: sub }
+        Self {
+            settings: Settings::default(),
+            secrets: Default::default(),
+            loaded: false,
+            outbox,
+            _events: events,
+            page: Page::General,
+            search,
+            fields: HashMap::new(),
+            toast: None,
+            notes_cache: None,
+            devices: None,
+            pair_code: None,
+            medic: None,
+            tries: HashMap::new(),
+            focus: String::new(),
+            local,
+            _search_sub: sub,
+            _pump: pump,
+        }
+    }
+
+    fn send(&self, req: Request) {
+        let _ = self.outbox.send(req);
+    }
+
+    /// Réponse du noyau.
+    fn apply(&mut self, r: Result<Response, String>, try_need: Option<String>) {
+        match r {
+            Err(e) => self.toast = Some((e, true)),
+            Ok(Response::Done) => {}
+            Ok(Response::Settings { settings, secrets }) => {
+                self.settings = *settings;
+                self.secrets = secrets.into_iter().collect();
+                self.loaded = true;
+                self.fields.clear();
+            }
+            Ok(Response::Memory { notes, episodes }) => self.notes_cache = Some((notes, episodes)),
+            Ok(Response::Devices { devices }) => self.devices = Some(devices),
+            Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
+            Ok(Response::Medic { report }) => self.medic = Some(report),
+            Ok(Response::Tried { ok, latency_ms, detail }) => {
+                if let Some(n) = try_need {
+                    self.tries.insert(n, (ok, latency_ms, detail));
+                }
+            }
+        }
     }
 
     /// Relit les réglages (Alfred a pu en changer) et va sur la page demandée.
     pub fn goto(&mut self, page: &str, focus: &str) {
-        if let Ok(s) = Settings::load(&self.path) {
-            self.settings = s;
-            self.fields.clear(); // les champs reprennent les valeurs relues
-        }
+        self.send(Request::Settings); // les champs reprendront les valeurs relues
         if let Some(p) = Page::from_key(page) {
             self.page = p;
         }
@@ -205,11 +299,11 @@ impl SettingsWindow {
     fn edit(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
         let mut next = self.settings.clone();
         f(&mut next);
-        match next.save(&self.path) {
+        match next.validate() {
             Ok(()) => {
-                self.settings = next;
+                self.settings = next.clone();
                 self.toast = None;
-                let _ = self.events.send(HudEvent::SettingsSaved);
+                self.send(Request::PutSettings { settings: Box::new(next) });
                 Ok(())
             }
             Err(e) => {
@@ -224,16 +318,10 @@ impl SettingsWindow {
         if v.is_empty() {
             return Ok(());
         }
-        match self.vault.set(name, v) {
-            Ok(()) => {
-                self.toast = Some(("Enregistré dans le trousseau".into(), false));
-                Ok(())
-            }
-            Err(e) => {
-                self.toast = Some((e.to_string(), true));
-                Err(e.to_string())
-            }
-        }
+        self.send(Request::SetSecret { name: name.into(), value: v.into() });
+        self.secrets.insert(name.into());
+        self.toast = Some(("Envoyé au coffre du noyau".into(), false));
+        Ok(())
     }
 
     /// Champ texte (créé une fois, gardé ensuite). Validé à la sortie du champ ou avec Entrée.
@@ -272,7 +360,7 @@ impl SettingsWindow {
     }
 
     fn secret_row(&mut self, name: String, title: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let present = self.vault.has(&name);
+        let present = self.secrets.contains(&name);
         let n = name.clone();
         let commit: Commit = Rc::new(move |this, v| this.set_secret(&n, &v));
         let placeholder = if present { "•••••••• enregistré" } else { "Non renseigné" };
@@ -288,9 +376,8 @@ impl SettingsWindow {
                 .child(div().w(px(200.0)).child(input))
                 .when(present, |d| {
                     d.child(small_button(SharedString::from(format!("clr-{name}")), "Effacer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = this.vault.delete(&clear) {
-                            this.toast = Some((e.to_string(), true));
-                        }
+                        this.send(Request::DeleteSecret { name: clear.clone() });
+                        this.secrets.remove(&clear);
                         cx.notify();
                     })))
                 }),
@@ -465,7 +552,7 @@ impl SettingsWindow {
             .when(!builtin, |d| {
                 d.child(small_button(SharedString::from(format!("rm-{id}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let id = id.clone();
-                    let _ = this.vault.delete(&secrets::provider_key(&id));
+                    this.send(Request::DeleteSecret { name: secrets::provider_key(&id) });
                     let _ = this.edit(|s| {
                         s.providers.retain(|p| p.id != id);
                         if s.brain.voice_provider == id {
@@ -557,7 +644,7 @@ impl SettingsWindow {
             .child(div().flex_1())
             .child(small_button(SharedString::from(format!("rm-mcp-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let name = name.clone();
-                let _ = this.vault.delete_prefix(&format!("mcp:{name}:"));
+                this.send(Request::DeleteSecretPrefix { prefix: format!("mcp:{name}:") });
                 let _ = this.edit(|s| s.mcp.retain(|m| m.name != name));
                 cx.notify();
             })))
@@ -716,17 +803,14 @@ impl SettingsWindow {
     }
 
     fn memory(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some((store, journal)) = self.notes.get().cloned() else {
-            return vec![group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("La mémoire s'ouvre avec Akastan…").into_any_element()], None)];
+        let Some((notes, episodes)) = self.notes_cache.clone() else {
+            self.send(Request::Memory);
+            return vec![loading("Lecture de la mémoire sur le noyau…")];
         };
-        if self.notes_cache.is_none() {
-            self.notes_cache = Some((store.list_now().unwrap_or_default(), journal.episodes_now().unwrap_or_default()));
-        }
-        let (notes, episodes) = self.notes_cache.clone().unwrap_or_default();
         let mut rows: Vec<AnyElement> = notes
             .iter()
             .map(|n| {
-                let (id, st) = (n.id.clone(), store.clone());
+                let id = n.id.clone();
                 div()
                     .flex()
                     .items_center()
@@ -747,10 +831,10 @@ impl SettingsWindow {
                             ))),
                     )
                     .child(small_button(SharedString::from(format!("forget-{}", n.id)), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = st.forget_now(&id) {
-                            this.toast = Some((e.to_string(), true));
+                        if let Some((n, _)) = this.notes_cache.as_mut() {
+                            n.retain(|x| x.id != id);
                         }
-                        this.notes_cache = None;
+                        this.send(Request::ForgetNote { id: id.clone() });
                         cx.notify();
                     })))
                     .into_any_element()
@@ -760,19 +844,18 @@ impl SettingsWindow {
             rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… », ou laissez-le noter ce que vous lui confiez.").into_any_element());
         }
         let count = notes.len();
-        let mut out = vec![group(Some("Ce qu'Alfred sait de vous"), rows, Some("Gardé chiffré sur ce Mac et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question."))];
+        let mut out = vec![group(Some("Ce qu'Alfred sait de vous"), rows, Some("Gardé chiffré sur le noyau et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question."))];
         if count > 0 {
             out.push(
                 div()
                     .flex()
                     .justify_end()
                     .child(small_button("forget-all", "Tout oublier", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = store.clear_now() {
-                            this.toast = Some((e.to_string(), true));
-                        } else {
-                            this.toast = Some((format!("{count} note(s) oubliée(s)"), false));
+                        this.send(Request::ClearNotes);
+                        this.toast = Some((format!("{count} note(s) oubliée(s)"), false));
+                        if let Some((n, _)) = this.notes_cache.as_mut() {
+                            n.clear();
                         }
-                        this.notes_cache = None;
                         cx.notify();
                     })))
                     .into_any_element(),
@@ -783,7 +866,7 @@ impl SettingsWindow {
             .iter()
             .rev()
             .map(|e| {
-                let (id, j) = (e.id.clone(), journal.clone());
+                let id = e.id.clone();
                 div()
                     .flex()
                     .items_center()
@@ -800,10 +883,10 @@ impl SettingsWindow {
                             .child(div().text_size(px(11.0)).text_color(c_muted()).child(format!("{} · {}", akastan_core::store::from_ms(e.started_at).format("%d/%m/%Y %H:%M"), e.channel))),
                     )
                     .child(small_button(SharedString::from(format!("forget-ep-{}", e.id)), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = j.forget_episode_now(&id) {
-                            this.toast = Some((e.to_string(), true));
+                        if let Some((_, ep)) = this.notes_cache.as_mut() {
+                            ep.retain(|x| x.id != id);
                         }
-                        this.notes_cache = None;
+                        this.send(Request::ForgetEpisode { id: id.clone() });
                         cx.notify();
                     })))
                     .into_any_element()
@@ -812,22 +895,279 @@ impl SettingsWindow {
         if rows.is_empty() {
             rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun résumé encore : ils sont écrits la nuit qui suit chaque conversation.").into_any_element());
         }
-        out.push(group(Some("Vos conversations"), rows, Some("Transcriptions gardées chiffrées sur ce Mac 24 h au plus, résumées la nuit par le modèle local puis effacées. Résumés gardés 30 jours ; Alfred relit ceux des trois derniers jours. La phrase secrète n'est jamais enregistrée.")));
+        out.push(group(Some("Vos conversations"), rows, Some("Transcriptions gardées chiffrées sur le noyau 24 h au plus, résumées la nuit par le modèle local puis effacées. Résumés gardés 30 jours ; Alfred relit ceux des trois derniers jours. La phrase secrète n'est jamais enregistrée.")));
         out.push(
             div()
                 .flex()
                 .justify_end()
                 .child(small_button("forget-history", "Effacer l'historique", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.toast = Some(match journal.clear_now() {
-                        Ok(()) => ("Historique effacé".into(), false),
-                        Err(e) => (e.to_string(), true),
-                    });
-                    this.notes_cache = None;
+                    this.send(Request::ClearHistory);
+                    this.toast = Some(("Historique effacé".into(), false));
+                    if let Some((_, ep)) = this.notes_cache.as_mut() {
+                        ep.clear();
+                    }
                     cx.notify();
                 })))
                 .into_any_element(),
         );
         out
+    }
+
+    /// Choix parmi une liste construite à la volée (fournisseurs…).
+    #[allow(clippy::too_many_arguments)]
+    fn choice_row(&self, id: &str, title: &str, caption: &str, options: Vec<(String, String)>, selected: &str, write: fn(&mut Settings, String), cx: &mut Context<Self>) -> AnyElement {
+        let seg = div().flex().flex_wrap().p(px(2.0)).gap(px(2.0)).rounded(px(7.0)).bg(c_control()).children(options.into_iter().map(|(value, label)| {
+            let on = value == selected;
+            div()
+                .id(SharedString::from(format!("{id}-{value}")))
+                .px(px(10.0))
+                .h(px(22.0))
+                .flex()
+                .items_center()
+                .rounded(px(5.0))
+                .text_size(px(12.0))
+                .when(on, |d| d.bg(rgba(0xffffff33)).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
+                .cursor_pointer()
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let v = value.clone();
+                    let _ = this.edit(|s| write(s, v));
+                    cx.notify();
+                }))
+        }));
+        row(title, caption, div().max_w(px(330.0)).child(seg))
+    }
+
+    fn providers(&self, filter: impl Fn(&Provider) -> bool) -> Vec<(String, String)> {
+        self.settings.providers.iter().filter(|p| p.enabled && filter(p)).map(|p| (p.id.clone(), p.label.clone())).collect()
+    }
+
+    fn is_cloud(&self, id: &str) -> bool {
+        self.settings.provider(id).is_some_and(|p| !(p.kind == ProviderKind::Ollama || p.local))
+    }
+
+    fn models(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = self.settings.clone();
+        let presets = div()
+            .flex()
+            .gap(px(8.0))
+            .children([("local", "Tout local"), ("equilibre", "Équilibré"), ("qualite", "Qualité maximale")].into_iter().map(|(k, label)| {
+                small_button(SharedString::from(format!("preset-{k}")), label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.edit(|s| s.apply_preset(k));
+                    this.toast = Some((format!("Préréglage « {label} » appliqué ; chaque besoin reste modifiable."), false));
+                    cx.notify();
+                }))
+            }))
+            .into_any_element();
+        let mut phone = vec![(String::new(), "Comme à la maison".to_string())];
+        phone.extend(self.providers(|_| true));
+        let night_cloud = self.is_cloud(&s.brain.night_provider);
+        vec![
+            group(Some("Préréglages"), vec![row("Appliquer", "« Tout local » : rien ne sort de chez vous (sauf la voix si ElevenLabs).", presets)], None),
+            group(Some("Cerveau"), vec![
+                self.choice_row("m-home", "Conversation à la maison", if self.is_cloud(&s.brain.voice_provider) { "En ligne : ce que vous dites part chez ce fournisseur." } else { "Local." }, self.providers(|_| true), &s.brain.voice_provider, |s, v| s.brain.voice_provider = v, cx),
+                self.choice_row("m-phone", "Conversation au téléphone", "Peut différer (un modèle plus rapide).", phone, &s.brain.phone_provider, |s, v| s.brain.phone_provider = v, cx),
+                self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions de la journée partent chez ce fournisseur." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
+                row("Vigile (tri des mails, de la banque…)", "Toujours local : il lit tout ce qui arrive. Modèle Ollama dans « Cerveau ».", div().text_size(px(12.0)).text_color(c_muted()).child(s.brain.vigile_model.clone())),
+                self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
+            ], None),
+            group(Some("Écoute et voix"), vec![
+                self.segmented_row("m-stt", "Transcription sur l'appareil", "« Auto » : grand modèle avec accélération graphique, plus petit sinon. Votre voix ne quitte pas l'appareil.", &[("auto", "Auto"), ("turbo", "Grand (turbo)"), ("small", "Petit")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
+                self.segmented_row("m-end", "Fin de parole", "Smart Turn comprend qu'une phrase est finie ; « Silence » attend 0,7 s.", &[("smart_turn", "Smart Turn"), ("silence", "Silence")], &s.voice.endpoint, |s, v| s.voice.endpoint = v.into(), cx),
+                self.toggle_row("m-unload", "Libérer la transcription au repos", "≈ 1 Go rendu après 10 min sans conversation ; ≈ 1 s de plus sur la demande suivante.", s.voice.unload_idle, |s, v| s.voice.unload_idle = v, cx),
+                self.segmented_row("m-call", "Transcription des appels", "Après la phrase secrète (elle, toujours en local).", &[("local", "Whisper local"), ("elevenlabs", "ElevenLabs Scribe")], if s.voice.stt_after_unlock == SttMode::Local { "local" } else { "elevenlabs" }, |s, v| s.voice.stt_after_unlock = if v == "local" { SttMode::Local } else { SttMode::Elevenlabs }, cx),
+                row("Voix d'Alfred", "ElevenLabs (clé et voix dans « Voix »).", div().text_size(px(12.0)).text_color(c_muted()).child("ElevenLabs")),
+            ], Some("Toujours locaux, non réglables : le mot « Alfred » (sinon le micro partirait en continu) et la phrase secrète au téléphone.")),
+        ]
+    }
+
+    fn devices_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(devices) = self.devices.clone() else {
+            self.send(Request::Devices);
+            return vec![loading("Liste des appareils…")];
+        };
+        let rows: Vec<AnyElement> = devices
+            .iter()
+            .map(|d| {
+                let id = d.id.clone();
+                let status = if d.current { "cet appareil".to_string() } else if d.online { "connecté".into() } else { format!("vu le {}", akastan_core::store::from_ms(d.last_seen).format("%d/%m %H:%M")) };
+                row(&d.name, &format!("{} · {status}", d.platform), div().when(!d.current, |x| {
+                    x.child(small_button(SharedString::from(format!("rm-dev-{}", d.id)), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.send(Request::RevokeDevice { id: id.clone() });
+                        if let Some(l) = this.devices.as_mut() {
+                            l.retain(|x| x.id != id);
+                        }
+                        cx.notify();
+                    })))
+                }))
+            })
+            .collect();
+        let mut out = vec![group(Some("Vos appareils"), rows, Some("Chacun a sa propre clé ; « Retirer » la révoque aussitôt."))];
+        let add = small_button("pair", "Ajouter un appareil…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.send(Request::PairCode);
+            cx.notify();
+        }));
+        let code = self.pair_code.clone();
+        out.push(group(Some("Ajouter un appareil"), vec![
+            row("Code d'appairage", "À saisir dans Akastan sur le nouvel appareil ; valable 10 minutes, une seule fois.", match &code {
+                Some(c) => div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(c.clone()).into_any_element(),
+                None => add.into_any_element(),
+            }),
+        ], None));
+        out
+    }
+
+    fn medic_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.medic.is_none() {
+            self.send(Request::Medic);
+        }
+        let mut checks: Vec<Check> = self.local.lock().map(|l| l.clone()).unwrap_or_default();
+        if let Some(r) = &self.medic {
+            checks.extend(r.checks.iter().cloned());
+        }
+        let mut out = Vec::new();
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.0))
+            .child(small_button("medic-refresh", "Rafraîchir", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.medic = None;
+                cx.notify();
+            })))
+            .children([("cerveau", "Essayer le cerveau"), ("voix", "Essayer la voix"), ("linphone", "Essayer Linphone"), ("ollama", "Essayer Ollama")].into_iter().map(|(need, label)| {
+                small_button(SharedString::from(format!("try-{need}")), label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.tries.insert(need.to_string(), (true, 0, "essai en cours…".into()));
+                    this.send(Request::Try { need: need.into() });
+                    cx.notify();
+                }))
+            }))
+            .into_any_element();
+        out.push(actions);
+        let mut tries: Vec<_> = self.tries.iter().collect();
+        tries.sort_by_key(|(k, _)| k.as_str());
+        if !tries.is_empty() {
+            out.push(group(Some("Essais"), tries.into_iter().map(|(k, (ok, ms, detail))| health_row(k, "", if detail.ends_with('…') { Health::Warn } else if *ok { Health::Ok } else { Health::Down }, (*ms > 0).then_some(*ms), detail, None)).collect(), None));
+        }
+        if checks.is_empty() {
+            out.push(loading("Examen des services…"));
+            return out;
+        }
+        let mut groups: Vec<String> = Vec::new();
+        for c in &checks {
+            if !groups.contains(&c.group) {
+                groups.push(c.group.clone());
+            }
+        }
+        for g in groups {
+            let rows = checks.iter().filter(|c| c.group == g).map(|c| health_row(&c.name, &c.place, c.health, c.latency_ms, &c.detail, Some(c.cloud))).collect();
+            let mut title = g.clone();
+            if let Some(f) = title.get_mut(0..1) {
+                f.make_ascii_uppercase();
+            }
+            out.push(group(Some(&title), rows, None));
+        }
+        out
+    }
+
+    fn map(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let s = self.settings.clone();
+        let mut nodes: Vec<(String, String, bool, Page)> = Vec::new();
+        if let Some(p) = s.provider(&s.brain.voice_provider) {
+            nodes.push(("Cerveau".into(), p.label.clone(), self.is_cloud(&p.id), Page::Models));
+        }
+        nodes.push(("Vigile".into(), s.brain.vigile_model.clone(), false, Page::Brain));
+        nodes.push(("Voix".into(), "ElevenLabs".into(), true, Page::Voice));
+        nodes.push(("Écoute".into(), format!("Whisper {} · {}", s.voice.stt_device, if s.voice.endpoint == "smart_turn" { "Smart Turn" } else { "silence" }), false, Page::Models));
+        if !s.mail.gmail_address.is_empty() {
+            nodes.push(("Gmail".into(), s.mail.gmail_address.clone(), true, Page::Connectors));
+        }
+        nodes.push(("Agenda".into(), format!("{:?}", s.calendar.source).to_lowercase(), !matches!(s.calendar.source, CalendarSource::Mac), Page::Connectors));
+        if self.secrets.contains(names::GOCARDLESS_SECRET_ID) {
+            nodes.push(("Banque".into(), "GoCardless".into(), true, Page::Connectors));
+        }
+        if self.secrets.contains(names::GITHUB_TOKEN) {
+            nodes.push(("GitHub".into(), s.github.login.clone(), true, Page::Connectors));
+        }
+        for m in &s.mcp {
+            nodes.push((format!("MCP {}", m.name), if m.enabled { "activé".into() } else { "désactivé".into() }, matches!(m.transport, McpTransport::Http { .. }), Page::Mcp));
+        }
+        if !s.phone.linphone_to.is_empty() {
+            nodes.push(("Linphone".into(), s.phone.linphone_to.clone(), true, Page::Phone));
+        }
+        if !s.phone.ovh_login.is_empty() {
+            nodes.push(("Ligne OVH".into(), s.phone.mobile_to.clone(), true, Page::Phone));
+        }
+        let (w, h) = (620.0_f32, 460.0_f32);
+        let (cxp, cyp) = (w / 2.0, h / 2.0);
+        let n = nodes.len().max(1);
+        let pos: Vec<(f32, f32)> = (0..nodes.len()).map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / n as f32;
+            (cxp + 230.0 * a.cos(), cyp + 180.0 * a.sin())
+        }).collect();
+        let lines = pos.clone();
+        let cloud_flags: Vec<bool> = nodes.iter().map(|n| n.2).collect();
+        let canvas = gpui_kit::canvas(
+            move |_, _, _| (),
+            move |bounds: Bounds<gpui_kit::Pixels>, _, window, _| {
+                let o = bounds.origin;
+                for ((x, y), cloud) in lines.iter().zip(cloud_flags.iter()) {
+                    let mut b = gpui_kit::PathBuilder::stroke(px(1.0));
+                    b.move_to(point(o.x + px(cxp), o.y + px(cyp)));
+                    b.line_to(point(o.x + px(*x), o.y + px(*y)));
+                    if let Ok(p) = b.build() {
+                        window.paint_path(p, if *cloud { rgba(0xff9f0a66) } else { rgba(0x30d15866) });
+                    }
+                }
+            },
+        )
+        .absolute()
+        .size_full();
+        let node = |id: String, title: String, sub: String, cloud: bool, x: f32, y: f32, page: Page, cx: &mut Context<Self>| {
+            div()
+                .id(SharedString::from(id))
+                .absolute()
+                .left(px(x - 70.0))
+                .top(px(y - 24.0))
+                .w(px(140.0))
+                .px(px(8.0))
+                .py(px(6.0))
+                .rounded(px(9.0))
+                .bg(c_card())
+                .border(px(1.0))
+                .border_color(if cloud { rgba(0xff9f0a99) } else { rgba(0x30d15899) })
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0xffffff14)))
+                .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_size(px(10.0)).text_color(c_muted()).truncate().child(format!("{} · {sub}", if cloud { "en ligne" } else { "local" })))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.page = page;
+                    cx.notify();
+                }))
+        };
+        let mut board = div().relative().w(px(w)).h(px(h)).child(canvas).child(
+            div()
+                .absolute()
+                .left(px(cxp - 60.0))
+                .top(px(cyp - 26.0))
+                .w(px(120.0))
+                .h(px(52.0))
+                .rounded(px(26.0))
+                .bg(c_accent())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child("Alfred"))
+                .child(div().text_size(px(10.0)).child("noyau")),
+        );
+        for (i, ((title, sub, cloud, page), (x, y))) in nodes.into_iter().zip(pos).enumerate() {
+            board = board.child(node(format!("map-{i}"), title, sub, cloud, x, y, page, cx));
+        }
+        vec![
+            board.into_any_element(),
+            div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Vert : local (rien ne sort de chez vous). Orange : service en ligne. Un clic ouvre le réglage ; l'état et les latences sont dans Alfred Medic.").into_any_element(),
+        ]
     }
 
     fn privacy(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -843,6 +1183,47 @@ impl SettingsWindow {
             ], None),
         ]
     }
+}
+
+/// Ligne d'Alfred Medic : pastille d'état, nom, lieu, latence, détail.
+fn health_row(name: &str, place: &str, health: Health, latency: Option<u32>, detail: &str, cloud: Option<bool>) -> AnyElement {
+    let color = match health {
+        Health::Ok => rgb(0x30d158),
+        Health::Warn => rgb(0xff9f0a),
+        Health::Down => rgb(0xff453a),
+        Health::Off => rgb(0x8e8e93),
+    };
+    let mut caption = String::new();
+    if !place.is_empty() {
+        caption.push_str(place);
+    }
+    if let Some(c) = cloud {
+        if !caption.is_empty() {
+            caption.push_str(" · ");
+        }
+        caption.push_str(if c { "en ligne" } else { "local" });
+    }
+    if !detail.is_empty() {
+        if !caption.is_empty() {
+            caption.push_str(" · ");
+        }
+        caption.push_str(detail);
+    }
+    div()
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(14.0))
+        .py(px(8.0))
+        .child(div().size(px(9.0)).rounded_full().bg(color))
+        .child(div().flex_1().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).child(name.to_string())).child(div().text_size(px(11.0)).text_color(c_muted()).child(caption)))
+        .child(div().text_size(px(12.0)).text_color(c_muted()).child(latency.map(|l| format!("{l} ms")).unwrap_or_default()))
+        .into_any_element()
+}
+
+/// Bloc d'attente (données en route depuis le noyau).
+fn loading(text: &str) -> AnyElement {
+    group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
 }
 
 fn matches_query(p: Page, q: &str) -> bool {
@@ -1000,7 +1381,12 @@ impl Render for SettingsWindow {
             Page::Phone => self.phone(window, cx),
             Page::Memory => self.memory(cx),
             Page::Privacy => self.privacy(cx),
+            Page::Models => self.models(cx),
+            Page::Map => self.map(cx),
+            Page::Devices => self.devices_page(cx),
+            Page::Medic => self.medic_page(cx),
         };
+        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic) { groups } else { vec![loading("Connexion au noyau…")] };
         let toast = self.toast.clone();
         let content = div()
             .flex_1()
@@ -1041,11 +1427,7 @@ impl Render for SettingsWindow {
     }
 }
 
-pub fn open(path: PathBuf, vault: Vault, events: UnboundedSender<HudEvent>, notes: NotesSlot, cx: &mut App) -> Option<(AnyWindowHandle, Entity<SettingsWindow>)> {
-    let settings = Settings::load(&path).unwrap_or_else(|e| {
-        eprintln!("akastan : réglages illisibles ({e}), valeurs par défaut affichées");
-        Settings::default()
-    });
+pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalChecks, cx: &mut App) -> Option<(AnyWindowHandle, Entity<SettingsWindow>)> {
     let bounds = Bounds::centered(None, size(px(860.0), px(620.0)), cx);
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -1054,5 +1436,5 @@ pub fn open(path: PathBuf, vault: Vault, events: UnboundedSender<HudEvent>, note
         focus: true,
         ..Default::default()
     };
-    gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsWindow::new(settings, path, vault, events, notes, window, cx))).ok()
+    gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsWindow::new(remote, events, local, window, cx))).ok()
 }

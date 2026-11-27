@@ -8,7 +8,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use akastan_brain::Session;
 use akastan_brain::tools::ToolBox;
@@ -56,14 +56,11 @@ pub enum HomeCommand {
     Announce { text: String, context: String },
     /// Consigne du moteur traitée comme un tour (briefing, rappel) : Alfred répond à voix haute.
     Ask(String),
+    /// Phrase de Monsieur, transcrite sur son appareil ; `wake` : elle commençait par « Alfred ».
+    Heard { text: String, wake: bool },
+    /// Monsieur coupe la parole à Alfred (son appareil a déjà vidé le haut-parleur).
+    Interrupt,
     Stop,
-}
-
-pub struct HomeConfig {
-    pub wake_word: bool,
-    pub barge_in: bool,
-    pub idle: Duration,
-    pub hide_after: Duration,
 }
 
 pub struct Models {
@@ -85,7 +82,7 @@ pub struct Segmenter {
     silent: usize,
     since_check: usize,
     /// Fin de parole sémantique (facultative).
-    turn: Option<Arc<crate::turn::SmartTurn>>,
+    pub turn: Option<Arc<crate::turn::SmartTurn>>,
     /// Silence maximal (échantillons) avant de clore une phrase jugée inachevée.
     patience: usize,
 }
@@ -174,192 +171,6 @@ impl Segmenter {
     }
 }
 
-struct Conversation {
-    session: Box<dyn Session>,
-    tools: ToolBox,
-    last_activity: Instant,
-}
-
-pub struct Home {
-    cfg: HomeConfig,
-    models: Models,
-    tts: ElevenLabs,
-    hud: mpsc::UnboundedSender<HudCommand>,
-    open: Opener,
-    decide: Decider,
-    gain: f32,
-}
-
-impl Home {
-    pub fn new(cfg: HomeConfig, models: Models, tts: ElevenLabs, hud: mpsc::UnboundedSender<HudCommand>, open: Opener, decide: Decider, gain: f32) -> Self {
-        Self { cfg, models, tts, hud, open, decide, gain }
-    }
-
-    fn hud(&self, c: HudCommand) {
-        let _ = self.hud.send(c);
-    }
-
-    async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
-        let w = w.clone();
-        tokio::task::spawn_blocking(move || w.transcribe(&audio, prompt).unwrap_or_default()).await.unwrap_or_default()
-    }
-
-    /// Boucle principale ; rend la main sur [`HomeCommand::Stop`] (Monsieur quitte la maison, Akastan s'arrête).
-    pub async fn run(self, mut commands: mpsc::UnboundedReceiver<HomeCommand>) -> Result<()> {
-        let (_mic, mut audio) = Mic::open()?;
-        let speaker = Speaker::open(self.gain)?;
-        let mut seg = Segmenter::new(Vad::load(&self.models.vad)?).with_turn(crate::models::turn().await);
-        let mut conv: Option<Conversation> = None;
-        let mut hide_at: Option<Instant> = None;
-        let mut tick = tokio::time::interval(Duration::from_millis(500));
-        tracing::info!("écoute à la maison");
-        loop {
-            tokio::select! {
-                Some(block) = audio.recv() => {
-                    // en conversation, Alfred laisse Monsieur hésiter ; pour le mot d'appel, jamais plus lent qu'avant
-                    seg.set_patience(if conv.is_some() { PATIENCE } else { END_SILENCE });
-                    match seg.push(&block) {
-                        Seg::Done(rec) => {
-                            if conv.is_none() {
-                                if !self.cfg.wake_word || rec.len() as f32 / RATE as f32 > MAX_WAKE_SEGMENT {
-                                    continue;
-                                }
-                                let heard = Self::transcribe(&self.models.wake, rec.clone(), WAKE_PROMPT).await;
-                                let Some(rest) = wake_request(&heard) else { continue };
-                                // « Alfred, quel temps demain ? » : la demande suit le mot d'appel. Le cerveau s'ouvre
-                                // pendant que la demande est transcrite par le grand modèle.
-                                let long = rest.split_whitespace().count() >= 2;
-                                let stt = self.models.stt.clone();
-                                let (c, request) = tokio::join!(self.start(&mut hide_at), async move {
-                                    if long { Self::transcribe(&stt, rec, STT_PROMPT).await } else { String::new() }
-                                });
-                                conv = c;
-                                let request = wake_request(&request).unwrap_or(request);
-                                if let (Some(c), false) = (conv.as_mut(), request.trim().is_empty()) {
-                                    self.turn(c, &request, &speaker, &mut seg, &mut audio).await;
-                                }
-                            } else if let Some(c) = conv.as_mut() {
-                                let said = Self::transcribe(&self.models.stt, rec, STT_PROMPT).await;
-                                if said.trim().is_empty() {
-                                    continue;
-                                }
-                                if let Some(approve) = crate::text::decision(&said)
-                                    && let Some(reply) = (self.decide)(approve).await {
-                                        c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
-                                        self.say_text(&reply, &speaker).await;
-                                        c.last_activity = Instant::now();
-                                        self.hud(HudCommand::Presence(Presence::Listening));
-                                        continue;
-                                    }
-                                self.turn(c, &said, &speaker, &mut seg, &mut audio).await;
-                            }
-                            if conv.as_ref().is_some_and(|c| c.tools.ended()) {
-                                self.end(&mut conv, &mut hide_at).await;
-                            }
-                        }
-                        Seg::Started | Seg::None => {}
-                    }
-                }
-                Some(cmd) = commands.recv() => match cmd {
-                    HomeCommand::Summon => {
-                        if conv.is_none() {
-                            conv = self.start(&mut hide_at).await;
-                        }
-                    }
-                    HomeCommand::Hush => {
-                        speaker.flush();
-                        self.end(&mut conv, &mut hide_at).await;
-                        self.hud(HudCommand::Clear);
-                        hide_at = None;
-                    }
-                    HomeCommand::Announce { text, context } => {
-                        if conv.is_none() {
-                            conv = self.start(&mut hide_at).await;
-                        }
-                        if let Some(c) = conv.as_mut() {
-                            c.tools.taint(); // le contexte d'une alerte vient de l'extérieur (mail, issue…)
-                            c.session.note(&context).await;
-                            self.say_text(&text, &speaker).await;
-                            c.last_activity = Instant::now();
-                            self.hud(HudCommand::Presence(Presence::Listening));
-                        }
-                    }
-                    HomeCommand::Ask(prompt) => {
-                        if conv.is_none() {
-                            conv = self.start(&mut hide_at).await;
-                        }
-                        if let Some(c) = conv.as_mut() {
-                            c.tools.taint();
-                            let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt}");
-                            self.turn(c, &p, &speaker, &mut seg, &mut audio).await;
-                        }
-                    }
-                    HomeCommand::Stop => {
-                        speaker.flush();
-                        self.end(&mut conv, &mut hide_at).await;
-                        self.hud(HudCommand::Clear);
-                        return Ok(());
-                    }
-                },
-                _ = tick.tick() => {
-                    if conv.as_ref().is_some_and(|c| c.last_activity.elapsed() >= self.cfg.idle) {
-                        self.end(&mut conv, &mut hide_at).await;
-                    }
-                    if hide_at.is_some_and(|t| Instant::now() >= t) {
-                        hide_at = None;
-                        self.hud(HudCommand::Clear);
-                    }
-                }
-                else => return Err(Error::Audio("micro fermé".into())),
-            }
-        }
-    }
-
-    async fn start(&self, hide_at: &mut Option<Instant>) -> Option<Conversation> {
-        *hide_at = None;
-        self.hud(HudCommand::Presence(Presence::Listening));
-        match (self.open)().await {
-            Ok((session, tools)) => Some(Conversation { session, tools, last_activity: Instant::now() }),
-            Err(e) => {
-                tracing::warn!(erreur = %e, "cerveau indisponible");
-                self.hud(HudCommand::Presence(Presence::Idle));
-                None
-            }
-        }
-    }
-
-    async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
-        if let Some(mut c) = conv.take() {
-            c.session.close().await;
-        }
-        self.hud(HudCommand::Presence(Presence::Idle));
-        *hide_at = Some(Instant::now() + self.cfg.hide_after);
-    }
-
-    async fn say_text(&self, text: &str, speaker: &Speaker) {
-        self.hud(HudCommand::Presence(Presence::Speaking));
-        let cancel = CancellationToken::new();
-        let mut s = Sentences::default();
-        let mut parts = s.push(text);
-        parts.extend(s.finish());
-        for p in parts {
-            if let Err(e) = self.tts.speak(&p, speaker, &cancel).await {
-                tracing::warn!(erreur = %e, "voix");
-            }
-        }
-        while speaker.pending_secs() > 0.05 {
-            self.hud(HudCommand::Level(speaker.level()));
-            tokio::time::sleep(Duration::from_millis(80)).await;
-        }
-    }
-
-    async fn turn(&self, c: &mut Conversation, said: &str, speaker: &Speaker, seg: &mut Segmenter, audio: &mut mpsc::UnboundedReceiver<Vec<f32>>) {
-        turn(&self.tts, speaker, Some(&self.hud), self.cfg.barge_in, c.session.as_mut(), said, seg, audio).await;
-        c.last_activity = Instant::now();
-        self.hud(HudCommand::Presence(Presence::Listening));
-    }
-}
-
 /// Un tour de conversation : réflexion, réponse dite phrase par phrase, interruption possible.
 /// Commun au Mac et au téléphone (`out`), avec ou sans HUD.
 #[allow(clippy::too_many_arguments)]
@@ -439,5 +250,117 @@ pub async fn turn(tts: &ElevenLabs, speaker: &dyn AudioOut, hud: Option<&mpsc::U
     if !barge_in {
         seg.reset(); // Alfred s'est peut-être entendu : on repart d'une écoute propre
         while audio.try_recv().is_ok() {}
+    }
+}
+
+/// Ce que l'écoute de l'appareil transmet au noyau.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Heard {
+    /// Phrase transcrite sur l'appareil ; `wake` : elle commençait par « Alfred ».
+    Utterance { text: String, wake: bool },
+    /// Monsieur reprend la parole pendant qu'Alfred parle (le haut-parleur est déjà vidé).
+    Interrupt,
+}
+
+/// Écoute de l'appareil : micro → détection de voix → fin de parole (Smart Turn) → « Alfred » (petit modèle)
+/// → transcription (grand modèle). Seul le **texte** sort d'ici ; la voix de Monsieur reste sur l'appareil.
+pub struct Ears {
+    pub vad: std::path::PathBuf,
+    pub wake: Arc<Whisper>,
+    /// Modèle de transcription (chargé à la demande s'il a été libéré au repos).
+    pub stt_path: std::path::PathBuf,
+    pub stt: std::sync::Mutex<Option<Arc<Whisper>>>,
+    /// Libérer le modèle de transcription après 10 min sans conversation.
+    pub unload_idle: Arc<std::sync::atomic::AtomicBool>,
+    /// Fin de parole sémantique (Smart Turn) ; sinon au silence.
+    pub smart_turn: Arc<std::sync::atomic::AtomicBool>,
+    pub speaker: Arc<Speaker>,
+    /// Monsieur peut couper Alfred (avec un casque) ; sinon l'écoute se tait pendant qu'Alfred parle.
+    pub barge_in: Arc<std::sync::atomic::AtomicBool>,
+    /// Le mot « Alfred » est exigé hors conversation.
+    pub wake_word: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Ears {
+    async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
+        let w = w.clone();
+        tokio::task::spawn_blocking(move || w.transcribe(&audio, prompt).unwrap_or_default()).await.unwrap_or_default()
+    }
+
+    /// Le grand modèle, rechargé s'il avait été libéré.
+    async fn stt(&self) -> Option<Arc<Whisper>> {
+        if let Some(w) = self.stt.lock().unwrap().clone() {
+            return Some(w);
+        }
+        let p = self.stt_path.clone();
+        let w = tokio::task::spawn_blocking(move || Whisper::load(&p)).await.ok()?.ok()?.shared();
+        *self.stt.lock().unwrap() = Some(w.clone());
+        Some(w)
+    }
+
+    async fn full(&self, audio: Vec<f32>) -> String {
+        match self.stt().await {
+            Some(w) => Self::transcribe(&w, audio, STT_PROMPT).await,
+            None => String::new(),
+        }
+    }
+
+    /// Boucle d'écoute. `conversation` : vrai quand le noyau a une conversation ouverte avec cet appareil.
+    pub async fn run(self, out: mpsc::UnboundedSender<Heard>, conversation: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        let (_mic, mut audio) = Mic::open()?;
+        let turn = crate::models::turn().await;
+        let mut smart = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
+        let mut seg = Segmenter::new(Vad::load(&self.vad)?).with_turn(if smart { turn.clone() } else { None });
+        let mut last_use = std::time::Instant::now();
+        tracing::info!("écoute");
+        while let Some(block) = audio.recv().await {
+            let want = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
+            if want != smart {
+                smart = want;
+                seg.turn = if smart { turn.clone() } else { None };
+            }
+            if self.unload_idle.load(std::sync::atomic::Ordering::Relaxed) && last_use.elapsed() > Duration::from_secs(600) && self.stt.lock().unwrap().take().is_some() {
+                tracing::info!("transcription libérée (repos)");
+            }
+            let _ = level(&block);
+            let talking = self.speaker.pending_secs() > 0.05;
+            let barge_in = self.barge_in.load(std::sync::atomic::Ordering::Relaxed);
+            if talking && !barge_in {
+                seg.reset(); // sans casque, Alfred s'entendrait lui-même
+                continue;
+            }
+            let active = *conversation.borrow();
+            seg.set_patience(if active { PATIENCE } else { END_SILENCE });
+            match seg.push(&block) {
+                Seg::Started if talking => {
+                    self.speaker.flush();
+                    let _ = out.send(Heard::Interrupt);
+                }
+                Seg::Done(rec) => {
+                    last_use = std::time::Instant::now();
+                    if active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed) {
+                        let said = self.full(rec).await;
+                        if !said.trim().is_empty() {
+                            let _ = out.send(Heard::Utterance { text: said, wake: !active });
+                        }
+                    } else if rec.len() as f32 / RATE as f32 <= MAX_WAKE_SEGMENT || *conversation.borrow() {
+                        // « Alfred » : petit modèle d'abord ; le grand seulement si une demande suit le mot d'appel
+                        let heard = Self::transcribe(&self.wake, rec.clone(), WAKE_PROMPT).await;
+                        let Some(rest) = wake_request(&heard) else { continue };
+                        let text = if rest.split_whitespace().count() >= 2 { self.full(rec).await } else { heard };
+                        let _ = out.send(Heard::Utterance { text, wake: true });
+                    } else if rec.len() as f32 / RATE as f32 <= MAX_SEGMENT {
+                        // phrase longue : « Alfred, … » suivi d'une vraie demande
+                        let heard = Self::transcribe(&self.wake, rec[..(RATE as usize * MAX_WAKE_SEGMENT as usize).min(rec.len())].to_vec(), WAKE_PROMPT).await;
+                        if wake_request(&heard).is_some() {
+                            let text = self.full(rec).await;
+                            let _ = out.send(Heard::Utterance { text, wake: true });
+                        }
+                    }
+                }
+                Seg::Started | Seg::None => {}
+            }
+        }
+        Err(Error::Audio("micro fermé".into()))
     }
 }

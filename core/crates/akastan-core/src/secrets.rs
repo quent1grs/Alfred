@@ -58,6 +58,8 @@ pub mod names {
     pub const GOCARDLESS_SECRET_ID: &str = "gocardless_secret_id";
     pub const GOCARDLESS_SECRET_KEY: &str = "gocardless_secret_key";
     pub const GOCARDLESS_TOKENS: &str = "gocardless_tokens";
+    /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
+    pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
 
     /// Liste affichée dans les réglages (nom, libellé).
     pub const KNOWN: &[(&str, &str)] = &[
@@ -87,25 +89,114 @@ pub trait Backend: Send + Sync {
     fn save(&self, blob: &str) -> Result<()>;
 }
 
-/// Le trousseau du système.
-pub struct Keyring;
+/// Le trousseau du système ; une entrée par profil (`vault` pour le profil principal, `vault:<profil>` sinon).
+pub struct Keyring {
+    account: String,
+}
 
 impl Keyring {
-    fn entry() -> Result<keyring::Entry> {
-        keyring::Entry::new(SERVICE, ACCOUNT).map_err(|e| Error::Secret(e.to_string()))
+    pub fn for_profile(profile: &str) -> Self {
+        Self { account: if profile == crate::profiles::MAIN { ACCOUNT.to_string() } else { format!("{ACCOUNT}:{profile}") } }
+    }
+    fn entry(&self) -> Result<keyring::Entry> {
+        keyring::Entry::new(SERVICE, &self.account).map_err(|e| Error::Secret(e.to_string()))
     }
 }
 
 impl Backend for Keyring {
     fn load(&self) -> Result<Option<Zeroizing<String>>> {
-        match Self::entry()?.get_password() {
+        match self.entry()?.get_password() {
             Ok(s) => Ok(Some(Zeroizing::new(s))),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(Error::Secret(e.to_string())),
         }
     }
     fn save(&self, blob: &str) -> Result<()> {
-        Self::entry()?.set_password(blob).map_err(|e| Error::Secret(e.to_string()))
+        self.entry()?.set_password(blob).map_err(|e| Error::Secret(e.to_string()))
+    }
+}
+
+/// Coffre dans un fichier chiffré (ChaCha20-Poly1305), pour un noyau Linux sans trousseau de bureau (VPS).
+/// La clé de 32 octets vient d'une donnée d'identification systemd (`systemd-creds`, chiffrée par la puce TPM
+/// quand elle existe : `$CREDENTIALS_DIRECTORY/akastan-vault-key`), sinon d'un fichier `vault.key` en 0600 à côté.
+pub struct FileVault {
+    path: std::path::PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl FileVault {
+    pub fn open(path: std::path::PathBuf) -> Result<Self> {
+        let key = Self::key(&path)?;
+        Ok(Self { path, key })
+    }
+
+    fn key(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>> {
+        let mut key = Zeroizing::new([0u8; 32]);
+        if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
+            let raw = Zeroizing::new(std::fs::read(std::path::Path::new(&dir).join("akastan-vault-key"))?);
+            let hex_text = String::from_utf8_lossy(&raw).trim().to_string();
+            hex::decode_to_slice(&hex_text, key.as_mut()).map_err(|_| Error::Secret("clé systemd-creds invalide (64 caractères hexadécimaux)".into()))?;
+            return Ok(key);
+        }
+        let key_path = path.with_file_name("vault.key");
+        match std::fs::read(&key_path) {
+            Ok(raw) if raw.len() == 32 => key.copy_from_slice(&raw),
+            Ok(_) => return Err(Error::Secret("vault.key invalide".into())),
+            Err(_) => {
+                getrandom::fill(key.as_mut()).map_err(|e| Error::Secret(e.to_string()))?;
+                write_private(&key_path, key.as_ref())?;
+                tracing::warn!("coffre : clé dans un fichier local (préférez systemd-creds, voir packaging/akastand.service)");
+            }
+        }
+        Ok(key)
+    }
+}
+
+fn write_private(path: &std::path::Path, data: &[u8]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
+        f.write_all(data)?;
+        f.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+impl Backend for FileVault {
+    fn load(&self) -> Result<Option<Zeroizing<String>>> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let raw = match std::fs::read(&self.path) {
+            Ok(r) => r,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if raw.len() < 12 {
+            return Err(Error::Secret("coffre illisible".into()));
+        }
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| Error::Secret("clé du coffre".into()))?;
+        let nonce = chacha20poly1305::Nonce::try_from(&raw[..12]).map_err(|_| Error::Secret("coffre illisible".into()))?;
+        let plain = cipher.decrypt(&nonce, &raw[12..]).map_err(|_| Error::Secret("coffre illisible : mauvaise clé".into()))?;
+        Ok(Some(Zeroizing::new(String::from_utf8(plain).map_err(|_| Error::Secret("coffre illisible".into()))?)))
+    }
+    fn save(&self, blob: &str) -> Result<()> {
+        use chacha20poly1305::aead::{Aead, KeyInit};
+        let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| Error::Secret("clé du coffre".into()))?;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|e| Error::Secret(e.to_string()))?;
+        let n = chacha20poly1305::Nonce::try_from(&nonce[..]).map_err(|_| Error::Secret("nonce".into()))?;
+        let sealed = cipher.encrypt(&n, blob.as_bytes()).map_err(|_| Error::Secret("chiffrement du coffre".into()))?;
+        let mut out = nonce.to_vec();
+        out.extend_from_slice(&sealed);
+        write_private(&self.path, &out)
     }
 }
 
@@ -147,12 +238,27 @@ impl Vault {
         Ok(Self { backend, items: Arc::new(Mutex::new(items)) })
     }
 
+    /// Coffre du profil principal dans le trousseau du système.
     pub fn system() -> Result<Self> {
-        Self::open(Arc::new(Keyring))
+        Self::open(Arc::new(Keyring::for_profile(crate::profiles::MAIN)))
+    }
+
+    /// Coffre d'un profil : trousseau du système, ou fichier chiffré si `AKASTAN_VAULT=file` (noyau Linux sans
+    /// bureau ; posé par le service systemd).
+    pub fn for_profile(layout: &crate::profiles::Layout, profile: &str) -> Result<Self> {
+        if std::env::var("AKASTAN_VAULT").as_deref() == Ok("file") {
+            return Self::open(Arc::new(FileVault::open(layout.profile_dir(profile).join("vault.bin"))?));
+        }
+        Self::open(Arc::new(Keyring::for_profile(profile)))
     }
 
     pub fn in_memory() -> Self {
         Self::open(Arc::new(InMemory::default())).expect("coffre en mémoire")
+    }
+
+    /// Noms des secrets renseignés (jamais leurs valeurs), hors clé interne de la base.
+    pub fn names(&self) -> Vec<String> {
+        self.items.lock().unwrap().iter().filter(|(k, v)| !v.is_empty() && k.as_str() != names::DB_KEY).map(|(k, _)| k.clone()).collect()
     }
 
     pub fn get(&self, name: &str) -> Option<Secret> {
@@ -197,11 +303,6 @@ impl Vault {
         Ok(())
     }
 
-    /// Noms des secrets présents (jamais leurs valeurs).
-    pub fn names(&self) -> Vec<String> {
-        self.items.lock().unwrap().keys().cloned().collect()
-    }
-
     /// Clé de 32 octets de la base chiffrée, créée au premier lancement.
     pub fn db_key(&self) -> Result<Zeroizing<[u8; 32]>> {
         if let Some(s) = self.get(names::DB_KEY) {
@@ -225,6 +326,21 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_vault_roundtrip_and_wrong_key() {
+        let dir = std::env::temp_dir().join(format!("akastan-vault-{}", std::process::id()));
+        let path = dir.join("vault.bin");
+        let v = Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).unwrap();
+        v.set("cle", "valeur secrète").unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("valeur"), "rien en clair sur le disque");
+        let again = Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).unwrap();
+        assert_eq!(again.get("cle").unwrap().expose(), "valeur secrète");
+        std::fs::write(dir.join("vault.key"), [7u8; 32]).unwrap();
+        assert!(Vault::open(Arc::new(FileVault::open(path).unwrap())).is_err(), "mauvaise clé : refus");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn set_get_delete_persist() {

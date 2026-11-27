@@ -184,7 +184,8 @@ pub struct Confirm {
 }
 
 /// Ordres du moteur vers l'interface.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "c", content = "v", rename_all = "snake_case")]
 pub enum HudCommand {
     Presence(Presence),
     /// Niveau sonore de la voix en cours (0.0 – 1.0), pour animer l'onde.
@@ -202,7 +203,8 @@ pub enum HudCommand {
 }
 
 /// Retours de l'interface vers le moteur.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "e", content = "v", rename_all = "snake_case")]
 pub enum HudEvent {
     Decide { action_id: String, approve: bool },
     Dismiss(String),

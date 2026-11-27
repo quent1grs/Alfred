@@ -1,0 +1,215 @@
+//! Alfred Medic côté noyau : état et latence de chaque service du profil, et essais à la demande.
+//! (L'appareil ajoute ses propres lignes : micro, modèles, transcription, fin de parole.)
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use akastan_core::secrets::names;
+use akastan_core::settings::{ProviderKind, SttMode};
+use akastan_core::store::now_ms;
+use akastan_link::proto::{Check, Health, MedicReport, Response};
+use akastan_voice::audio::AudioOut;
+
+use crate::devices::Device;
+use crate::hub::Hub;
+
+const NOYAU: &str = "noyau";
+
+fn check(group: &str, name: &str, cloud: bool, health: Health, latency_ms: Option<u32>, detail: impl Into<String>) -> Check {
+    Check { group: group.into(), name: name.into(), place: NOYAU.into(), cloud, health, latency_ms, detail: detail.into() }
+}
+
+fn ago(ms: i64) -> String {
+    let s = ((now_ms() - ms).max(0) / 1000) as u64;
+    match s {
+        0..=59 => format!("il y a {s} s"),
+        60..=3599 => format!("il y a {} min", s / 60),
+        _ => format!("il y a {} h", s / 3600),
+    }
+}
+
+pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
+    let e = &hub.engine;
+    let s = e.settings.read().await.clone();
+    let lat = e.latency.lock().await.clone();
+    let mut checks = Vec::new();
+
+    // liaison
+    checks.push(check("système", "Liaison avec le noyau", false, Health::Ok, hub.rtt_ms(&device.id), format!("{} appareil(s) connecté(s)", hub.online().len())));
+
+    // cerveau
+    match s.provider(&s.brain.voice_provider) {
+        Some(p) => {
+            let cloud = !(p.kind == ProviderKind::Ollama || p.local);
+            let ready = match p.kind {
+                ProviderKind::ClaudeCli => akastan_brain::claude::find_claude().is_some(),
+                ProviderKind::OpenAi => e.vault.has(&akastan_core::secrets::provider_key(&p.id)) || p.local,
+                ProviderKind::Ollama => true,
+            };
+            let detail = format!("{} · {}{}", p.label, p.model, lat.get("brain_open").map(|o| format!(" · ouverture {o} ms")).unwrap_or_default());
+            let health = if !ready { Health::Down } else if lat.contains_key("brain_first_word") { Health::Ok } else { Health::Warn };
+            checks.push(check("cerveau", "Conversation", cloud, health, lat.get("brain_first_word").copied(), if ready { detail } else { format!("{detail} · non prêt (programme ou clé manquante)") }));
+        }
+        None => checks.push(check("cerveau", "Conversation", false, Health::Down, None, "aucun fournisseur choisi")),
+    }
+    let ollama_up = ollama_up(&s).await;
+    checks.push(check("cerveau", "Vigile (tri local)", false, if ollama_up.is_some() { Health::Ok } else { Health::Off }, ollama_up, format!("{} · {}", s.brain.vigile_model, if ollama_up.is_some() { "Ollama en marche" } else { "Ollama arrêté (lancé à la demande)" })));
+
+    // voix
+    let voice_ok = e.vault.has(names::ELEVENLABS_API_KEY) && !s.voice.elevenlabs_voice_id.is_empty();
+    checks.push(check("voix", "Voix d'Alfred (ElevenLabs)", true, if voice_ok { Health::Ok } else { Health::Down }, lat.get("voice_first_audio").copied(), if voice_ok { format!("voix {}", s.voice.elevenlabs_voice_id) } else { "clé ou voix manquante".into() }));
+    let scribe = s.voice.stt_after_unlock == SttMode::Elevenlabs;
+    checks.push(check("voix", "Reconnaissance des appels", scribe, Health::Ok, None, if scribe { "ElevenLabs Scribe après la phrase secrète" } else { "Whisper local" }));
+
+    // connecteurs
+    let status = e.status.lock().await.clone();
+    let mut names_: Vec<&String> = status.keys().collect();
+    names_.sort();
+    for n in names_ {
+        let st = &status[n];
+        let label = match n.as_str() {
+            "gmail" => "Gmail",
+            "calendar" => "Agenda",
+            "bank" => "Banque",
+            "github" => "GitHub",
+            other => other,
+        };
+        checks.push(check("connecteurs", label, true, if st.ok { Health::Ok } else { Health::Down }, Some(st.latency_ms), if st.ok { format!("relevé {}", ago(st.at)) } else { format!("{} · {}", ago(st.at), st.error.chars().take(120).collect::<String>()) }));
+    }
+    if e.connectors.is_empty() {
+        checks.push(check("connecteurs", "Connecteurs", false, Health::Off, None, "aucun configuré"));
+    }
+    for m in s.mcp.iter() {
+        checks.push(check("connecteurs", &format!("MCP {}", m.name), true, if m.enabled { Health::Ok } else { Health::Off }, None, if m.enabled { "activé" } else { "désactivé" }));
+    }
+
+    // téléphone
+    if s.phone.linphone_to.trim().is_empty() {
+        checks.push(check("téléphone", "Linphone", true, Health::Off, None, "non configuré"));
+    } else {
+        let t0 = Instant::now();
+        match tokio::time::timeout(Duration::from_secs(4), akastan_voice::sip::probe_linphone()).await {
+            Ok(Ok(code)) => checks.push(check("téléphone", "Linphone (TLS)", true, if code == 200 { Health::Ok } else { Health::Warn }, Some(t0.elapsed().as_millis() as u32), format!("OPTIONS → {code}"))),
+            Ok(Err(x)) => checks.push(check("téléphone", "Linphone (TLS)", true, Health::Down, None, x.to_string())),
+            Err(_) => checks.push(check("téléphone", "Linphone (TLS)", true, Health::Down, None, "pas de réponse en 4 s")),
+        }
+    }
+    let ovh = !s.phone.ovh_login.is_empty() && e.vault.has(names::OVH_SIP_PASSWORD);
+    checks.push(check("téléphone", "Ligne OVH de secours", true, if ovh { Health::Ok } else { Health::Off }, None, if ovh { format!("vers {}", s.phone.mobile_to) } else { "non configurée".into() }));
+    checks.push(check("téléphone", "Présence", false, Health::Ok, None, if e.presence.is_home() { "là : Alfred parle sur l'appareil actif" } else { "absent : Alfred appelle" }));
+
+    // mémoire et noyau
+    let notes = e.notes.list().await.map(|n| n.len()).unwrap_or(0);
+    let eps = e.journal.episodes(0).await.map(|n| n.len()).unwrap_or(0);
+    checks.push(check("système", "Mémoire d'Alfred", false, Health::Ok, None, format!("{notes} note(s), {eps} résumé(s)")));
+    checks.push(check("système", "Noyau", false, Health::Ok, None, system_detail(&e.settings_path)));
+    MedicReport { checks, at: now_ms() }
+}
+
+async fn ollama_up(s: &akastan_core::settings::Settings) -> Option<u32> {
+    let base = s.provider(&s.brain.local_provider)?.base_url.trim_end_matches('/').to_string();
+    let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_millis(800)).no_proxy().build().ok()?;
+    let t0 = Instant::now();
+    http.get(format!("{base}/api/version")).send().await.ok().filter(|r| r.status().is_success()).map(|_| t0.elapsed().as_millis() as u32)
+}
+
+/// Mémoire du noyau et place libre sur son disque.
+fn system_detail(path: &std::path::Path) -> String {
+    #[cfg(unix)]
+    {
+        let mut parts = Vec::new();
+        // SAFETY : structures remplies par le système, lues ensuite.
+        unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) == 0 {
+                let kb = if cfg!(target_os = "macos") { ru.ru_maxrss / 1024 } else { ru.ru_maxrss };
+                parts.push(format!("mémoire (pic) {} Mo", kb / 1024));
+            }
+            let dir = path.parent().unwrap_or(path);
+            if let Ok(c) = std::ffi::CString::new(dir.to_string_lossy().as_bytes()) {
+                let mut st: libc::statvfs = std::mem::zeroed();
+                if libc::statvfs(c.as_ptr(), &mut st) == 0 {
+                    let free = st.f_bavail as u64 * st.f_frsize as u64;
+                    parts.push(format!("disque libre {} Go", free / 1_000_000_000));
+                }
+            }
+        }
+        parts.join(" · ")
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        String::new()
+    }
+}
+
+/// Sortie muette qui note l'arrivée du premier son.
+struct Probe {
+    t0: Instant,
+    first: AtomicU64,
+}
+
+impl AudioOut for Probe {
+    fn push(&self, samples: &[f32], _rate: u32) {
+        if !samples.is_empty() {
+            let _ = self.first.compare_exchange(0, self.t0.elapsed().as_millis() as u64 + 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+    fn flush(&self) {}
+    fn pending_secs(&self) -> f32 {
+        0.0
+    }
+    fn level(&self) -> f32 {
+        0.0
+    }
+}
+
+/// Essai d'un besoin depuis l'assistant ou Alfred Medic.
+pub async fn try_need(hub: &Arc<Hub>, need: &str) -> Result<Response, String> {
+    let e = &hub.engine;
+    let tried = |ok: bool, ms: u128, detail: String| Ok(Response::Tried { ok, latency_ms: ms as u32, detail });
+    match need {
+        "cerveau" => {
+            let t0 = Instant::now();
+            let (mut session, _tools) = (e.opener(true, String::new()))().await?;
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let r = session.say("[Consigne d'Akastan] Essai de liaison : réponds seulement « Je suis prêt. »", tx, Default::default()).await;
+            let mut text = String::new();
+            let mut first = None;
+            while let Some(t) = rx.recv().await {
+                first.get_or_insert_with(|| t0.elapsed().as_millis());
+                text.push_str(&t);
+            }
+            session.close().await;
+            match r {
+                Ok(()) => tried(!text.trim().is_empty(), first.unwrap_or(0), format!("« {} »", text.trim())),
+                Err(x) => tried(false, 0, x.to_string()),
+            }
+        }
+        "voix" => {
+            let tts = e.tts().await?;
+            let probe = Probe { t0: Instant::now(), first: AtomicU64::new(0) };
+            let r = tts.speak("Bonjour, je suis Alfred.", &probe, &Default::default()).await;
+            let ms = probe.first.load(Ordering::Relaxed).saturating_sub(1) as u128;
+            e.latency.lock().await.insert("voice_first_audio", ms as u32);
+            match r {
+                Ok(()) => tried(ms > 0, ms, "première syllabe reçue".into()),
+                Err(x) => tried(false, 0, x.to_string()),
+            }
+        }
+        "linphone" => {
+            let t0 = Instant::now();
+            match akastan_voice::sip::probe_linphone().await {
+                Ok(code) => tried(code == 200, t0.elapsed().as_millis(), format!("OPTIONS → {code}")),
+                Err(x) => tried(false, 0, x.to_string()),
+            }
+        }
+        "ollama" => {
+            let t0 = Instant::now();
+            let ok = e.ollama.ensure().await;
+            tried(ok, t0.elapsed().as_millis(), if ok { "Ollama répond".into() } else { "Ollama introuvable (installez-le sur le noyau)".into() })
+        }
+        other => Err(format!("essai inconnu : {other}")),
+    }
+}

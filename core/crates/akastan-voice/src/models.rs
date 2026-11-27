@@ -27,6 +27,20 @@ pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggin
 /// Reconnaissance des demandes et de la phrase secrète (≈ 550 Mo, quantifié : ~4× moins de mémoire que large-v3).
 pub const STT: Model = Model { file: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", min_bytes: 400_000_000, sha256: None };
 
+/// Transcription sur un appareil sans accélération graphique (≈ 190 Mo, 3 à 4 fois plus rapide sur processeur).
+pub const SMALL: Model = Model { file: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin", min_bytes: 150_000_000, sha256: None };
+
+/// Modèle de transcription de l'appareil selon le réglage : `turbo`, `small`, ou `auto` (grand modèle avec Metal,
+/// petit sinon).
+pub fn device_stt(choice: &str) -> Model {
+    match choice {
+        "turbo" => STT,
+        "small" => SMALL,
+        _ if cfg!(all(target_os = "macos", target_arch = "aarch64")) => STT,
+        _ => SMALL,
+    }
+}
+
 /// Fin de parole sémantique Smart Turn v3.2 (≈ 31 Mo), révision et empreinte figées. Version non quantifiée :
 /// la version int8 (8 Mo) donne des résultats faux avec `tract` ; celle-ci reproduit la référence au millième,
 /// en ≈ 17 ms par jugement, pour ≈ 19 Mo de mémoire en plus.

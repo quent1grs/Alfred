@@ -1,0 +1,367 @@
+//! Conversation avec Monsieur sur l'appareil où il se trouve, tenue par le noyau.
+//!
+//! L'appareil écoute (« Alfred », fin de parole, transcription) et n'envoie que le **texte**. Ici : le cerveau, la
+//! voix ElevenLabs encodée en Opus et renvoyée à l'appareil, le HUD, la fin de conversation. Une interruption
+//! (Monsieur reprend la parole) coupe net la réponse en cours.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use akastan_brain::Session;
+use akastan_brain::tools::ToolBox;
+use akastan_core::hud::{HudCommand, Presence};
+use akastan_link::proto::{ToClient, VOICE_RATE, VoiceFrame};
+use akastan_voice::audio::AudioOut;
+use akastan_voice::home::{Decider, HomeCommand, Opener};
+use akastan_voice::text::{Sentences, decision, wake_request};
+use akastan_voice::tts::ElevenLabs;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Vers l'appareil qui a la parole : messages de contrôle et paquets de voix.
+#[derive(Debug)]
+pub enum Out {
+    Control(ToClient),
+    Voice(Vec<u8>),
+}
+
+/// 20 ms à 24 kHz.
+const FRAME: usize = 480;
+
+struct VoiceState {
+    target: Option<mpsc::UnboundedSender<Out>>,
+    encoder: Option<opus::Encoder>,
+    leftover: Vec<f32>,
+    last_push: Instant,
+    playback_end: Instant,
+    generation: u32,
+}
+
+/// La voix d'Alfred, encodée en Opus et envoyée à l'appareil. L'attente de lecture est estimée à l'horloge.
+pub struct RemoteVoice {
+    st: Mutex<VoiceState>,
+}
+
+impl RemoteVoice {
+    pub fn new() -> Arc<Self> {
+        let encoder = opus::Encoder::new(VOICE_RATE, opus::Channels::Mono, opus::Application::Voip).ok();
+        if encoder.is_none() {
+            tracing::warn!("encodeur Opus indisponible : pas de voix vers les appareils");
+        }
+        Arc::new(Self {
+            st: Mutex::new(VoiceState { target: None, encoder, leftover: Vec::new(), last_push: Instant::now(), playback_end: Instant::now(), generation: 1 }),
+        })
+    }
+
+    /// Appareil qui reçoit la voix (et les états de conversation).
+    pub fn set_target(&self, tx: Option<mpsc::UnboundedSender<Out>>) {
+        self.st.lock().unwrap().target = tx;
+    }
+
+    pub fn control(&self, msg: ToClient) {
+        if let Some(t) = &self.st.lock().unwrap().target {
+            let _ = t.send(Out::Control(msg));
+        }
+    }
+
+    fn send_frames(st: &mut VoiceState, pad: bool) {
+        if pad && !st.leftover.is_empty() {
+            st.leftover.resize(FRAME, 0.0);
+        }
+        while st.leftover.len() >= FRAME {
+            let frame: Vec<f32> = st.leftover.drain(..FRAME).collect();
+            let generation = st.generation;
+            if let (Some(enc), Some(t)) = (st.encoder.as_mut(), st.target.as_ref()) {
+                let mut out = [0u8; 1500];
+                if let Ok(n) = enc.encode_float(&frame, &mut out) {
+                    let _ = t.send(Out::Voice(VoiceFrame::encode(generation, &out[..n])));
+                }
+            }
+        }
+    }
+}
+
+impl AudioOut for RemoteVoice {
+    fn push(&self, samples: &[f32], rate: u32) {
+        let samples = if rate == VOICE_RATE { samples.to_vec() } else { akastan_voice::audio::resample(samples, rate, VOICE_RATE) };
+        let mut st = self.st.lock().unwrap();
+        let now = Instant::now();
+        let dur = Duration::from_secs_f32(samples.len() as f32 / VOICE_RATE as f32);
+        st.playback_end = st.playback_end.max(now) + dur;
+        st.leftover.extend_from_slice(&samples);
+        st.last_push = now;
+        Self::send_frames(&mut st, false);
+    }
+
+    fn flush(&self) {
+        let mut st = self.st.lock().unwrap();
+        st.generation = st.generation.wrapping_add(1);
+        st.leftover.clear();
+        st.playback_end = Instant::now();
+        let g = st.generation;
+        if let Some(t) = &st.target {
+            let _ = t.send(Out::Control(ToClient::Flush { generation: g }));
+        }
+    }
+
+    fn pending_secs(&self) -> f32 {
+        let mut st = self.st.lock().unwrap();
+        // fin de phrase : le reste (< 20 ms) part complété de silence
+        if !st.leftover.is_empty() && st.last_push.elapsed() > Duration::from_millis(60) {
+            Self::send_frames(&mut st, true);
+        }
+        st.playback_end.saturating_duration_since(Instant::now()).as_secs_f32()
+    }
+
+    fn level(&self) -> f32 {
+        0.0 // l'appareil calcule le niveau de ce qu'il joue
+    }
+}
+
+struct Conversation {
+    session: Box<dyn Session>,
+    tools: ToolBox,
+    last_activity: Instant,
+}
+
+pub struct RemoteHome {
+    pub voice: Arc<RemoteVoice>,
+    pub hud: mpsc::UnboundedSender<HudCommand>,
+    pub open: Opener,
+    pub decide: Decider,
+    pub engine: Arc<crate::engine::Engine>,
+    pub idle: Duration,
+    pub hide_after: Duration,
+}
+
+enum TurnEnd {
+    Done,
+    Interrupted,
+    Hushed,
+}
+
+impl RemoteHome {
+    fn hud(&self, c: HudCommand) {
+        let _ = self.hud.send(c);
+    }
+
+    fn conversation(&self, active: bool) {
+        self.voice.control(ToClient::Conversation { active });
+    }
+
+    pub async fn run(self, mut rx: mpsc::UnboundedReceiver<HomeCommand>) {
+        let mut conv: Option<Conversation> = None;
+        let mut hide_at: Option<Instant> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(500));
+        let mut queue: Vec<HomeCommand> = Vec::new();
+        loop {
+            let cmd = if let Some(c) = (!queue.is_empty()).then(|| queue.remove(0)) {
+                c
+            } else {
+                tokio::select! {
+                    c = rx.recv() => match c { Some(c) => c, None => return },
+                    _ = tick.tick() => {
+                        if conv.as_ref().is_some_and(|c| c.last_activity.elapsed() >= self.idle) {
+                            self.end(&mut conv, &mut hide_at).await;
+                        }
+                        if hide_at.is_some_and(|t| Instant::now() >= t) {
+                            hide_at = None;
+                            self.hud(HudCommand::Clear);
+                        }
+                        continue;
+                    }
+                }
+            };
+            match cmd {
+                HomeCommand::Heard { text, wake } => {
+                    let said = if conv.is_none() {
+                        if !wake {
+                            continue; // hors conversation, seule une phrase commençant par « Alfred » compte
+                        }
+                        conv = self.start(&mut hide_at).await;
+                        wake_request(&text).unwrap_or_default()
+                    } else {
+                        text
+                    };
+                    let Some(c) = conv.as_mut() else { continue };
+                    c.last_activity = Instant::now();
+                    if said.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(approve) = decision(&said)
+                        && let Some(reply) = (self.decide)(approve).await {
+                            c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
+                            self.say_text(&reply).await;
+                            self.hud(HudCommand::Presence(Presence::Listening));
+                            continue;
+                        }
+                    match self.turn(c, &said, &mut rx, &mut queue).await {
+                        TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                        TurnEnd::Done | TurnEnd::Interrupted => {}
+                    }
+                    if conv.as_ref().is_some_and(|c| c.tools.ended()) {
+                        self.end(&mut conv, &mut hide_at).await;
+                    }
+                }
+                HomeCommand::Summon => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                }
+                HomeCommand::Hush => {
+                    self.voice.flush();
+                    self.end(&mut conv, &mut hide_at).await;
+                    self.hud(HudCommand::Clear);
+                    hide_at = None;
+                }
+                HomeCommand::Interrupt => self.voice.flush(),
+                HomeCommand::Announce { text, context } => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        c.tools.taint(); // le contexte d'une alerte vient de l'extérieur
+                        c.session.note(&context).await;
+                        self.say_text(&text).await;
+                        c.last_activity = Instant::now();
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                    }
+                }
+                HomeCommand::Ask(prompt) => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        c.tools.taint();
+                        let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt}");
+                        if let TurnEnd::Hushed = self.turn(c, &p, &mut rx, &mut queue).await {
+                            self.end(&mut conv, &mut hide_at).await;
+                        }
+                    }
+                }
+                HomeCommand::Stop => {
+                    self.voice.flush();
+                    self.end(&mut conv, &mut hide_at).await;
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn start(&self, hide_at: &mut Option<Instant>) -> Option<Conversation> {
+        *hide_at = None;
+        self.hud(HudCommand::Presence(Presence::Listening));
+        self.conversation(true);
+        match (self.open)().await {
+            Ok((session, tools)) => Some(Conversation { session, tools, last_activity: Instant::now() }),
+            Err(e) => {
+                tracing::warn!(erreur = %e, "cerveau indisponible");
+                self.hud(HudCommand::Presence(Presence::Idle));
+                self.conversation(false);
+                None
+            }
+        }
+    }
+
+    async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
+        if let Some(mut c) = conv.take() {
+            c.session.close().await;
+        }
+        self.conversation(false);
+        self.hud(HudCommand::Presence(Presence::Idle));
+        *hide_at = Some(Instant::now() + self.hide_after);
+    }
+
+    /// Voix du profil ; carte d'explication dans le HUD si elle n'est pas configurée.
+    async fn tts(&self) -> Option<ElevenLabs> {
+        match self.engine.tts().await {
+            Ok(t) => Some(t),
+            Err(e) => {
+                self.hud(HudCommand::Show(akastan_core::hud::Card::new("config-voix", akastan_core::hud::CardKind::Info, "Voix d'Alfred").rows(vec![akastan_core::hud::Row::text(e)])));
+                None
+            }
+        }
+    }
+
+    async fn say_text(&self, text: &str) {
+        let Some(tts) = self.tts().await else { return };
+        self.hud(HudCommand::Presence(Presence::Speaking));
+        let cancel = CancellationToken::new();
+        let mut s = Sentences::default();
+        let mut parts = s.push(text);
+        parts.extend(s.finish());
+        for p in parts {
+            if let Err(e) = tts.speak(&p, self.voice.as_ref(), &cancel).await {
+                tracing::warn!(erreur = %e, "voix");
+            }
+        }
+        while self.voice.pending_secs() > 0.05 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Un tour : le cerveau écrit, la voix suit phrase par phrase ; une interruption ou « chut » coupe tout.
+    /// Les autres messages reçus pendant le tour sont gardés pour après.
+    async fn turn(&self, c: &mut Conversation, said: &str, rx: &mut mpsc::UnboundedReceiver<HomeCommand>, queue: &mut Vec<HomeCommand>) -> TurnEnd {
+        self.hud(HudCommand::Presence(Presence::Thinking));
+        let cancel = CancellationToken::new();
+        let (text_tx, mut text_rx) = mpsc::unbounded_channel::<String>();
+        let tts = self.tts().await;
+        let voice = self.voice.clone();
+        let hud = self.hud.clone();
+        let cancel_v = cancel.clone();
+        let speak = async move {
+            let mut s = Sentences::default();
+            let mut spoke = false;
+            let mut say = async |p: String| {
+                if cancel_v.is_cancelled() {
+                    return;
+                }
+                if !spoke {
+                    let _ = hud.send(HudCommand::Presence(Presence::Speaking));
+                    spoke = true;
+                }
+                if let Some(t) = &tts
+                    && let Err(e) = t.speak(&p, voice.as_ref(), &cancel_v).await {
+                        tracing::warn!(erreur = %e, "voix");
+                    }
+            };
+            while let Some(chunk) = text_rx.recv().await {
+                for p in s.push(&chunk) {
+                    say(p).await;
+                }
+            }
+            if let Some(p) = s.finish() {
+                say(p).await;
+            }
+            while voice.pending_secs() > 0.05 && !cancel_v.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let session = c.session.as_mut();
+        let think = async {
+            if let Err(e) = session.say(said, text_tx, cancel.clone()).await {
+                tracing::warn!(erreur = %e, "cerveau");
+            }
+        };
+        let work = async { tokio::join!(think, speak) };
+        tokio::pin!(work);
+        let end = loop {
+            tokio::select! {
+                _ = &mut work => break TurnEnd::Done,
+                m = rx.recv() => match m {
+                    Some(HomeCommand::Interrupt) => { cancel.cancel(); self.voice.flush(); break TurnEnd::Interrupted }
+                    Some(HomeCommand::Hush) => { cancel.cancel(); self.voice.flush(); self.hud(HudCommand::Clear); break TurnEnd::Hushed }
+                    Some(HomeCommand::Stop) | None => { cancel.cancel(); self.voice.flush(); break TurnEnd::Hushed }
+                    Some(other) => queue.push(other),
+                }
+            }
+        };
+        if !matches!(end, TurnEnd::Done) {
+            let _ = (&mut work).await; // la session se termine proprement (annulée)
+        }
+        c.last_activity = Instant::now();
+        self.hud(HudCommand::Presence(Presence::Listening));
+        end
+    }
+}

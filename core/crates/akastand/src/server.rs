@@ -1,0 +1,256 @@
+//! Le noyau sert ses appareils : appairage, connexion, messages, requêtes des réglages.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use akastan_core::hud::HudEvent;
+use akastan_core::profiles::Layout;
+use akastan_link::proto::{ProfileChoice, Request, Response, ToClient, ToCore, VERSION};
+use akastan_link::transport::{self, Identity};
+use tokio::sync::{Mutex, mpsc};
+
+use crate::devices::{Device, Devices};
+use crate::hub::Hub;
+use crate::remote_home::Out;
+
+pub struct Core {
+    pub layout: Layout,
+    pub identity: Identity,
+    pub devices: Devices,
+    hubs: Mutex<HashMap<String, Arc<Hub>>>,
+}
+
+impl Core {
+    pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
+        let dir = layout.core_dir();
+        let identity = Identity::load_or_create(&dir, "core")?;
+        Ok(Arc::new(Self { devices: Devices::new(&dir), identity, layout, hubs: Mutex::new(HashMap::new()) }))
+    }
+
+    /// Le profil en marche (démarré à la première demande).
+    pub async fn hub(&self, profile: &str) -> anyhow::Result<Arc<Hub>> {
+        let mut hubs = self.hubs.lock().await;
+        if let Some(h) = hubs.get(profile) {
+            return Ok(h.clone());
+        }
+        let h = Hub::start(&self.layout, profile).await?;
+        hubs.insert(profile.to_string(), h.clone());
+        Ok(h)
+    }
+
+    /// Tous les profils tournent dès le démarrage : la surveillance n'attend pas qu'un appareil se connecte.
+    pub async fn start_all(&self) {
+        for p in self.layout.list().unwrap_or_default() {
+            if let Err(e) = self.hub(&p.id).await {
+                tracing::error!(profil = %p.id, erreur = %e, "démarrage du profil");
+            }
+        }
+    }
+
+    pub async fn stop_all(&self) {
+        for h in self.hubs.lock().await.values() {
+            h.stop().await;
+        }
+    }
+
+    /// Code d'appairage complet (code à usage unique + début d'empreinte du noyau).
+    pub fn new_pairing_code(&self) -> String {
+        transport::pairing_code(&self.devices.new_code().code, &self.identity.fingerprint())
+    }
+
+    pub async fn serve(self: Arc<Self>, ep: quinn::Endpoint) {
+        while let Some(incoming) = ep.accept().await {
+            let me = self.clone();
+            tokio::spawn(async move {
+                match incoming.await {
+                    Ok(conn) => me.connection(conn).await,
+                    Err(e) => tracing::debug!(erreur = %e, "poignée de main refusée"),
+                }
+            });
+        }
+    }
+
+    async fn connection(self: Arc<Self>, conn: quinn::Connection) {
+        let Some(fp) = transport::peer_fingerprint(&conn) else { return };
+        let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
+        let first: Option<ToCore> = transport::recv(&mut recv).await.ok().flatten();
+        let refuse = async |send: &mut quinn::SendStream, reason: String| {
+            let _ = transport::send(send, &ToClient::Refused { reason }).await;
+            let _ = send.finish();
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        };
+        match first {
+            Some(ToCore::Pair { code, device, platform, profile }) => {
+                let digits = transport::parse_pairing_code(&code).map(|(d, _)| d).unwrap_or_default();
+                if !self.devices.check_code(&digits) {
+                    tracing::warn!("appairage refusé : code faux ou expiré");
+                    return refuse(&mut send, "Code faux ou expiré : demandez-en un nouveau au noyau.".into()).await;
+                }
+                let profile_id = match profile {
+                    ProfileChoice::Existing { id } if self.layout.get(&id).ok().flatten().is_some() => id,
+                    ProfileChoice::Existing { .. } => return refuse(&mut send, "Profil inconnu.".into()).await,
+                    ProfileChoice::New { nickname } => match self.layout.create(&nickname) {
+                        Ok(p) => p.id,
+                        Err(e) => return refuse(&mut send, e.to_string()).await,
+                    },
+                };
+                if let Err(e) = self.hub(&profile_id).await {
+                    return refuse(&mut send, format!("profil indisponible : {e}")).await;
+                }
+                let d = self.devices.add(&device, &platform, &fp, &profile_id);
+                let nickname = self.layout.get(&profile_id).ok().flatten().map(|p| p.nickname).unwrap_or_default();
+                tracing::info!(appareil = %d.name, profil = %profile_id, "appareil appairé");
+                let _ = transport::send(&mut send, &ToClient::Paired { profile: profile_id, nickname }).await;
+                let _ = send.finish();
+                conn.closed().await;
+            }
+            Some(ToCore::Hello { version, .. }) if version != VERSION => {
+                refuse(&mut send, format!("Version du client ({version}) différente de celle du noyau ({VERSION}) : mettez Akastan à jour.")).await;
+            }
+            Some(ToCore::Hello { device: name, platform, .. }) => {
+                let Some(mut device) = self.devices.by_fingerprint(&fp) else {
+                    return refuse(&mut send, "Appareil inconnu : appairez-le avec un code du noyau.".into()).await;
+                };
+                device.name = name;
+                device.platform = platform;
+                self.devices.seen(&device.id);
+                let hub = match self.hub(&device.profile).await {
+                    Ok(h) => h,
+                    Err(e) => return refuse(&mut send, format!("profil indisponible : {e}")).await,
+                };
+                let info = self.layout.get(&device.profile).ok().flatten();
+                let welcome = ToClient::Welcome {
+                    version: VERSION,
+                    profile: device.profile.clone(),
+                    nickname: info.as_ref().map(|p| p.nickname.clone()).unwrap_or_default(),
+                    onboarded: info.is_some_and(|p| p.onboarded),
+                };
+                if transport::send(&mut send, &welcome).await.is_err() {
+                    return;
+                }
+                self.session(conn, send, recv, device, hub).await;
+            }
+            _ => refuse(&mut send, "Message inattendu.".into()).await,
+        }
+    }
+
+    async fn session(self: Arc<Self>, conn: quinn::Connection, mut send: quinn::SendStream, mut recv: quinn::RecvStream, device: Device, hub: Arc<Hub>) {
+        let Ok(mut voice) = conn.open_uni().await else { return };
+        let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
+        let writer = tokio::spawn(async move {
+            while let Some(o) = rx.recv().await {
+                let ok = match o {
+                    Out::Control(m) => transport::send(&mut send, &m).await.is_ok(),
+                    Out::Voice(frame) => voice.write_all(&frame).await.is_ok(),
+                };
+                if !ok {
+                    break;
+                }
+            }
+        });
+        hub.attach(device.clone(), tx.clone(), conn.clone());
+        loop {
+            let msg: ToCore = match transport::recv(&mut recv).await {
+                Ok(Some(m)) => m,
+                _ => break,
+            };
+            match msg {
+                ToCore::Event(ev) => hub.event(&device.id, ev).await,
+                ToCore::Utterance { text, wake } => hub.heard(&device.id, text, wake),
+                ToCore::Interrupt => hub.interrupt(),
+                ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
+                ToCore::Playback { .. } => {}
+                ToCore::Request { id, req } => {
+                    let (me, hub, device, tx) = (self.clone(), hub.clone(), device.clone(), tx.clone());
+                    tokio::spawn(async move {
+                        let result = me.request(&hub, &device, req).await;
+                        let _ = tx.send(Out::Control(ToClient::Reply { id, result }));
+                    });
+                }
+                ToCore::Hello { .. } | ToCore::Pair { .. } => {}
+            }
+        }
+        hub.detach(&device.id);
+        writer.abort();
+    }
+
+    async fn request(&self, hub: &Arc<Hub>, device: &Device, req: Request) -> Result<Response, String> {
+        let e = &hub.engine;
+        let err = |x: &dyn std::fmt::Display| x.to_string();
+        Ok(match req {
+            Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
+            Request::PutSettings { settings } => {
+                settings.save(&e.settings_path).map_err(|x| err(&x))?;
+                if let Err(x) = self.layout.update(&e.profile, |p| p.nickname = settings.general.user_name.clone()) {
+                    tracing::warn!(erreur = %x, "surnom du profil");
+                }
+                e.handle(HudEvent::SettingsSaved).await;
+                Response::Done
+            }
+            Request::SetSecret { name, value } => {
+                validate_secret_name(&name)?;
+                e.vault.set(&name, value.trim()).map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::DeleteSecret { name } => {
+                validate_secret_name(&name)?;
+                e.vault.delete(&name).map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::DeleteSecretPrefix { prefix } => {
+                if !prefix.starts_with("mcp:") {
+                    return Err("préfixe refusé".into());
+                }
+                e.vault.delete_prefix(&prefix).map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))? },
+            Request::ForgetNote { id } => {
+                e.notes.forget(&id).await.map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::ClearNotes => {
+                let notes = e.notes.clone();
+                tokio::task::spawn_blocking(move || notes.clear_now()).await.map_err(|x| err(&x))?.map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::ForgetEpisode { id } => {
+                let j = e.journal.clone();
+                tokio::task::spawn_blocking(move || j.forget_episode_now(&id)).await.map_err(|x| err(&x))?.map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::ClearHistory => {
+                let j = e.journal.clone();
+                tokio::task::spawn_blocking(move || j.clear_now()).await.map_err(|x| err(&x))?.map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::PairCode => Response::PairCode { code: self.new_pairing_code(), expires_in_secs: 600 },
+            Request::Devices => Response::Devices { devices: self.devices.info(&e.profile, &hub.online(), &device.id) },
+            Request::RevokeDevice { id } => {
+                let d = self.devices.list().into_iter().find(|d| d.id == id).ok_or("appareil inconnu")?;
+                if d.profile != e.profile {
+                    return Err("appareil d'un autre profil".into());
+                }
+                self.devices.revoke(&id);
+                hub.kick(&id);
+                Response::Done
+            }
+            Request::Medic => Response::Medic { report: crate::medic::report(hub, device).await },
+            Request::Try { need } => crate::medic::try_need(hub, &need).await?,
+            Request::Onboarded => {
+                self.layout.update(&e.profile, |p| p.onboarded = true).map_err(|x| err(&x))?;
+                Response::Done
+            }
+        })
+    }
+}
+
+/// Noms de secrets acceptés depuis un appareil : ceux qu'Akastan connaît, jamais la clé de la base.
+fn validate_secret_name(name: &str) -> Result<(), String> {
+    use akastan_core::secrets::names;
+    if name == names::DB_KEY {
+        return Err("secret réservé".into());
+    }
+    let ok = name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_:-.".contains(c));
+    if ok { Ok(()) } else { Err("nom de secret invalide".into()) }
+}

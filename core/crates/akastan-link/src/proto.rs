@@ -1,0 +1,161 @@
+//! Messages entre le noyau (`akastand`) et les clients (`akastan`). Version du protocole dans [`VERSION`] : un client
+//! d'une autre version est prévenu au lieu de mal se comporter.
+//!
+//! Flux d'une connexion QUIC :
+//! - un flux bidirectionnel de **contrôle** : messages JSON préfixés de leur longueur ([`ToCore`] / [`ToClient`]) ;
+//! - un flux unidirectionnel noyau → client pour la **voix d'Alfred** : paquets Opus 24 kHz mono ([`VoiceFrame`]).
+//!
+//! La voix de Monsieur ne passe jamais par ici : elle est transcrite sur le client, seul le texte part.
+
+use akastan_core::hud::{HudCommand, HudEvent};
+use akastan_core::journal::Episode;
+use akastan_core::notes::Note;
+use akastan_core::settings::Settings;
+use serde::{Deserialize, Serialize};
+
+pub const VERSION: u32 = 1;
+pub const ALPN: &[u8] = b"akastan/1";
+/// Port par défaut du noyau (UDP).
+pub const PORT: u16 = 47_470;
+/// Taille maximale d'un message de contrôle.
+pub const MAX_MESSAGE: usize = 8 << 20;
+/// Échantillonnage de la voix d'Alfred.
+pub const VOICE_RATE: u32 = 24_000;
+
+/// Client → noyau.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ToCore {
+    /// Premier message de chaque connexion.
+    Hello { version: u32, device: String, platform: String },
+    /// Appairage d'un nouvel appareil (seul message accepté d'un appareil inconnu).
+    Pair { code: String, device: String, platform: String, profile: ProfileChoice },
+    /// Clic, raccourci, menu.
+    Event(HudEvent),
+    /// Ce que Monsieur vient de dire, transcrit sur le client. `wake` : la phrase commençait par « Alfred ».
+    Utterance { text: String, wake: bool },
+    /// Monsieur coupe la parole à Alfred (le client a déjà vidé son haut-parleur).
+    Interrupt,
+    /// Voix d'Alfred encore en attente de lecture sur le client (ms).
+    Playback { pending_ms: u32 },
+    /// Secondes depuis la dernière action de Monsieur sur cet appareil (clavier, souris) ; `None` : inconnu.
+    Activity { idle_secs: Option<u32> },
+    /// Question avec réponse ([`ToClient::Reply`] de même `id`).
+    Request { id: u64, req: Request },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ProfileChoice {
+    /// Rejoindre un profil existant (son identifiant).
+    Existing { id: String },
+    /// Créer un profil (le premier appareil, ou une nouvelle personne).
+    New { nickname: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Request {
+    Settings,
+    PutSettings { settings: Box<Settings> },
+    SetSecret { name: String, value: String },
+    DeleteSecret { name: String },
+    DeleteSecretPrefix { prefix: String },
+    Memory,
+    ForgetNote { id: String },
+    ClearNotes,
+    ForgetEpisode { id: String },
+    ClearHistory,
+    /// Nouveau code d'appairage (pour ajouter un appareil).
+    PairCode,
+    Devices,
+    RevokeDevice { id: String },
+    Medic,
+    /// Essai d'un besoin (conversation, voix…) : bout de phrase, latence.
+    Try { need: String },
+    /// Fin de l'assistant de démarrage.
+    Onboarded,
+}
+
+/// Noyau → client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ToClient {
+    Welcome { version: u32, profile: String, nickname: String, onboarded: bool },
+    Paired { profile: String, nickname: String },
+    Refused { reason: String },
+    Hud(HudCommand),
+    /// Une conversation est ouverte : le client écoute sans attendre « Alfred ».
+    Conversation { active: bool },
+    /// Couper la voix d'Alfred : les paquets de génération inférieure sont jetés.
+    Flush { generation: u32 },
+    Reply { id: u64, result: Result<Response, String> },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Response {
+    Done,
+    Settings { settings: Box<Settings>, secrets: Vec<String> },
+    Memory { notes: Vec<Note>, episodes: Vec<Episode> },
+    PairCode { code: String, expires_in_secs: u32 },
+    Devices { devices: Vec<DeviceInfo> },
+    Medic { report: MedicReport },
+    Tried { ok: bool, latency_ms: u32, detail: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub profile: String,
+    pub paired_at: i64,
+    pub last_seen: i64,
+    pub online: bool,
+    /// Cet appareil-ci.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Health {
+    Ok,
+    Warn,
+    Down,
+    Off,
+}
+
+/// Une ligne d'Alfred Medic : un service, où il tourne, son état, sa latence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Check {
+    pub name: String,
+    /// « noyau » ou « cet appareil ».
+    pub place: String,
+    /// Les données quittent la maison (service en ligne).
+    pub cloud: bool,
+    pub health: Health,
+    pub latency_ms: Option<u32>,
+    pub detail: String,
+    /// Groupe d'affichage : cerveau, voix, connecteurs, téléphone, système…
+    pub group: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct MedicReport {
+    pub checks: Vec<Check>,
+    pub at: i64,
+}
+
+/// Paquet de la voix d'Alfred sur le flux audio : `[génération u32][longueur u16][Opus]`.
+pub struct VoiceFrame;
+
+impl VoiceFrame {
+    pub fn encode(generation: u32, packet: &[u8]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(6 + packet.len());
+        b.extend_from_slice(&generation.to_be_bytes());
+        b.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+        b.extend_from_slice(packet);
+        b
+    }
+}

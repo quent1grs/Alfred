@@ -5,14 +5,13 @@ use akastan_core::hud::HudEvent;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tokio::sync::mpsc::UnboundedSender;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 /// À garder en vie tant que l'application tourne.
 pub struct Tray {
     _icon: TrayIcon,
     _hotkeys: Option<GlobalHotKeyManager>,
-    _home: CheckMenuItem,
 }
 
 /// Icône 36×36 dessinée à la volée : un anneau fin et un point (modèle monochrome sur macOS).
@@ -33,25 +32,22 @@ fn icon() -> Icon {
     Icon::from_rgba(px, N as u32, N as u32).expect("icône")
 }
 
-pub fn install(events: UnboundedSender<HudEvent>, home: bool) -> Result<Tray, String> {
+/// Présence : déduite de l'activité des appareils par le noyau (plus de case « À la maison »).
+pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let talk = MenuItem::with_id("talk", "Parler à Alfred\t⌥Espace", true, None);
     let hush = MenuItem::with_id("hush", "Effacer le HUD", true, None);
-    let home_item = CheckMenuItem::with_id("home", "À la maison", true, home, None);
     let settings = MenuItem::with_id("settings", "Réglages…", true, None);
     let demo = MenuItem::with_id("demo", "Démo du HUD", true, None);
     let quit = MenuItem::with_id("quit", "Quitter Akastan", true, None);
     let menu = Menu::new();
-    menu.append_items(&[&talk, &hush, &PredefinedMenuItem::separator(), &home_item, &PredefinedMenuItem::separator(), &settings, &demo, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&talk, &hush, &PredefinedMenuItem::separator(), &settings, &demo, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
 
     let tx = events.clone();
-    // l'élément de menu n'est pas partageable entre fils : on suit l'état coché nous-mêmes
-    let home_state = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(home));
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
         let ev = match e.id.as_ref() {
             "talk" => HudEvent::Summon,
             "hush" => HudEvent::Hush,
-            "home" => HudEvent::SetHome(!home_state.fetch_xor(true, std::sync::atomic::Ordering::Relaxed)),
             "settings" => HudEvent::OpenSettings,
             "demo" => HudEvent::Demo,
             "quit" => HudEvent::Quit,
@@ -80,5 +76,5 @@ pub fn install(events: UnboundedSender<HudEvent>, home: bool) -> Result<Tray, St
         }
     }));
 
-    Ok(Tray { _icon: icon, _hotkeys: hotkeys, _home: home_item })
+    Ok(Tray { _icon: icon, _hotkeys: hotkeys })
 }

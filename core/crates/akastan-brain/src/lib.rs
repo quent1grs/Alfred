@@ -45,7 +45,7 @@ pub trait Session: Send {
 /// Ouvre une conversation avec le fournisseur choisi.
 pub async fn open(provider: &Provider, vault: &Vault, system: String, tools: ToolBox) -> Result<Box<dyn Session>> {
     Ok(match provider.kind {
-        ProviderKind::ClaudeCli => Box::new(claude::ClaudeSession::start(&provider.model, &system, tools).await?),
+        ProviderKind::ClaudeCli => Box::new(claude::ClaudeSession::start(&provider.model, &system, tools, vault.get(akastan_core::secrets::names::CLAUDE_TOKEN)).await?),
         ProviderKind::OpenAi => {
             let key = vault.get(&provider_key(&provider.id));
             if provider.needs_key() && key.is_none() {

@@ -5,7 +5,7 @@
 //! page), une note demande l'accord de Monsieur, pour qu'un message piégé ne puisse pas s'installer dans sa mémoire.
 
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::actions::ActionSpec;
@@ -17,7 +17,7 @@ pub const MAX_LEN: usize = 300;
 /// Nombre maximal de notes (au-delà, Alfred doit en oublier une).
 pub const MAX_NOTES: usize = 300;
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Note {
     pub id: String,
     pub text: String,

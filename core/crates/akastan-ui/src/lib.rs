@@ -1,41 +1,67 @@
-//! Interface native d'Akastan (GPUI) : HUD plein écran, demande de confirmation, réglages, barre de menu.
+//! Interface native d'Akastan sur l'appareil (GPUI) : HUD plein écran, demande de confirmation, réglages,
+//! assistant de démarrage, barre de menu.
 //!
-//! Elle tourne sur le fil principal ; le moteur lui parle par canal ([`HudCommand`]) et elle lui répond de
-//! même ([`HudEvent`]). Aucun serveur, aucun webview.
+//! Elle tourne sur le fil principal ; le client lui transmet les ordres du noyau ([`HudCommand`]) et relaie ses
+//! événements ([`HudEvent`]). Les réglages passent par le noyau ([`Remote`]). Aucun serveur local, aucun webview.
 
 mod chart;
 mod confirm_view;
 mod hud_view;
+pub mod idle;
 mod native;
+mod onboarding;
 pub mod settings_view;
 mod theme;
 mod tray;
 
 use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards};
-use akastan_core::secrets::Vault;
+use akastan_link::Remote;
+use akastan_link::proto::ProfileChoice;
 use gpui_kit::{
     ActivationPolicy, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, WindowBackgroundAppearance, WindowBounds,
     WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{oneshot, watch};
 
 use confirm_view::ConfirmView;
 use hud_view::HudView;
+pub use settings_view::LocalChecks;
+
+/// État de la liaison avec le noyau, tenu par le client.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LinkState {
+    /// Cet appareil appartient à un noyau.
+    pub paired: bool,
+    pub connected: bool,
+    pub nickname: String,
+    /// Assistant de démarrage terminé pour ce profil.
+    pub onboarded: bool,
+    /// Dernier refus ou erreur de liaison.
+    pub problem: String,
+}
+
+/// Demande d'appairage venue de l'assistant.
+pub struct PairRequest {
+    pub core: String,
+    pub code: String,
+    pub profile: ProfileChoice,
+    pub reply: oneshot::Sender<Result<String, String>>,
+}
 
 pub struct UiConfig {
-    /// Ordres du moteur.
+    /// Ordres du noyau (via le client).
     pub commands: UnboundedReceiver<HudCommand>,
-    /// Événements renvoyés au moteur.
+    /// Événements à relayer au noyau.
     pub events: UnboundedSender<HudEvent>,
-    pub settings_path: std::path::PathBuf,
-    pub vault: Vault,
-    pub home: bool,
+    pub remote: Remote,
+    pub state: watch::Receiver<LinkState>,
+    pub pair: UnboundedSender<PairRequest>,
+    pub local: LocalChecks,
     /// Joue la démonstration au lancement.
     pub demo: bool,
     /// Ouvre les réglages au lancement.
     pub open_settings: bool,
-    /// Mémoire d'Alfred, remplie par le moteur quand la base est ouverte.
-    pub notes: settings_view::NotesSlot,
 }
 
 struct Ui {
@@ -44,10 +70,12 @@ struct Ui {
     hud_view: Entity<HudView>,
     confirm: Option<WindowHandle<ConfirmView>>,
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
+    wizard: Option<gpui_kit::AnyWindowHandle>,
     events: UnboundedSender<HudEvent>,
-    settings_path: std::path::PathBuf,
-    vault: Vault,
-    notes: settings_view::NotesSlot,
+    remote: Remote,
+    state: watch::Receiver<LinkState>,
+    pair: UnboundedSender<PairRequest>,
+    local: LocalChecks,
 }
 
 fn overlay_options(bounds: Bounds<gpui_kit::Pixels>, display: Option<gpui_kit::DisplayId>) -> WindowOptions {
@@ -120,15 +148,26 @@ impl Ui {
     }
 
     fn open_settings(&mut self, cx: &mut App) {
+        let st = self.state.borrow().clone();
+        if !st.paired || (st.connected && !st.onboarded) {
+            return self.open_wizard(cx);
+        }
         if let Some((w, _)) = &self.settings
             && w.update(cx, |_, window, _| window.activate_window()).is_ok() {
                 cx.activate(true);
                 return;
             }
-        let path = self.settings_path.clone();
-        let vault = self.vault.clone();
-        let events = self.events.clone();
-        self.settings = settings_view::open(path, vault, events, self.notes.clone(), cx);
+        self.settings = settings_view::open(self.remote.clone(), self.events.clone(), self.local.clone(), cx);
+        cx.activate(true);
+    }
+
+    fn open_wizard(&mut self, cx: &mut App) {
+        if let Some(w) = &self.wizard
+            && w.update(cx, |_, window, _| window.activate_window()).is_ok() {
+                cx.activate(true);
+                return;
+            }
+        self.wizard = onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx);
         cx.activate(true);
     }
 
@@ -150,7 +189,7 @@ impl Ui {
 
 /// Lance l'interface ; ne rend la main qu'à la fermeture d'Akastan.
 pub fn run(cfg: UiConfig) {
-    let UiConfig { commands, events, settings_path, vault, home, demo, open_settings, notes } = cfg;
+    let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
         gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
@@ -173,7 +212,7 @@ pub fn run(cfg: UiConfig) {
 
         // la barre de menu et le raccourci passent par l'interface : elle garde pour elle ce qui la concerne
         let (ui_tx, mut ui_rx) = unbounded_channel::<HudEvent>();
-        let tray = match tray::install(ui_tx.clone(), home) {
+        let tray = match tray::install(ui_tx.clone()) {
             Ok(t) => Some(t),
             Err(e) => {
                 eprintln!("akastan : barre de menu indisponible ({e})");
@@ -181,7 +220,7 @@ pub fn run(cfg: UiConfig) {
             }
         };
 
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, settings: None, events: ui_tx, settings_path, vault, notes });
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, settings: None, wizard: None, events: ui_tx, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }
@@ -189,7 +228,23 @@ pub fn run(cfg: UiConfig) {
             ui.update(cx, |ui, cx| ui.open_settings(cx));
         }
 
-        // ordres du moteur
+        // assistant de démarrage : appareil pas encore appairé, ou profil pas encore réglé
+        let ui_state = ui.clone();
+        let mut st = state;
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                let s = st.borrow_and_update().clone();
+                if !s.paired || (s.connected && !s.onboarded) {
+                    cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
+                }
+                if st.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // ordres du noyau
         let ui_cmd = ui.clone();
         let mut commands = commands;
         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -204,32 +259,31 @@ pub fn run(cfg: UiConfig) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             let _tray = tray; // vit autant que la boucle
             while let Some(ev) = ui_rx.recv().await {
-                let forward = cx
-                    .update(|cx| {
-                        ui_ev.update(cx, |ui, cx| match &ev {
-                            HudEvent::OpenSettings => {
-                                ui.open_settings(cx);
-                                false
-                            }
-                            HudEvent::Demo => {
-                                ui.demo(cx);
-                                false
-                            }
-                            HudEvent::Hush => {
-                                ui.apply(HudCommand::Clear, cx);
-                                true
-                            }
-                            HudEvent::Decide { action_id, .. } => {
-                                ui.apply(HudCommand::ConfirmDone(action_id.clone()), cx);
-                                true
-                            }
-                            HudEvent::Quit => {
-                                cx.quit();
-                                true
-                            }
-                            _ => true,
-                        })
-                    });
+                let forward = cx.update(|cx| {
+                    ui_ev.update(cx, |ui, cx| match &ev {
+                        HudEvent::OpenSettings => {
+                            ui.open_settings(cx);
+                            false
+                        }
+                        HudEvent::Demo => {
+                            ui.demo(cx);
+                            false
+                        }
+                        HudEvent::Hush => {
+                            ui.apply(HudCommand::Clear, cx);
+                            true
+                        }
+                        HudEvent::Decide { action_id, .. } => {
+                            ui.apply(HudCommand::ConfirmDone(action_id.clone()), cx);
+                            true
+                        }
+                        HudEvent::Quit => {
+                            cx.quit();
+                            true
+                        }
+                        _ => true,
+                    })
+                });
                 if forward {
                     let _ = events.send(ev);
                 }

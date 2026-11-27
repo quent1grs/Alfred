@@ -1,0 +1,31 @@
+[package]
+name = "akastand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Noyau d'Akastan : connecteurs, Vigile, cerveau, mémoire, appels ; sert les clients par QUIC"
+
+[dependencies]
+akastan-brain = { version = "0.2.0", path = "../akastan-brain" }
+akastan-connectors = { version = "0.2.0", path = "../akastan-connectors" }
+akastan-core = { version = "0.2.0", path = "../akastan-core" }
+akastan-link = { version = "0.2.0", path = "../akastan-link" }
+akastan-voice = { version = "0.2.0", path = "../akastan-voice" }
+anyhow = "1.0.105"
+async-trait = "0.1.92"
+chrono = "0.4.45"
+chrono-tz = "0.10.4"
+getrandom = "0.3"
+hex = "0.4.3"
+libc = "0.2.191"
+opus = "0.4"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rusqlite = "0.43.0"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal", "fs"] }
+tokio-util = "0.7.20"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }

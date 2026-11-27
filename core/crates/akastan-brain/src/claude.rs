@@ -65,7 +65,8 @@ fn private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
 }
 
 impl ClaudeSession {
-    pub async fn start(model: &str, system: &str, tools: ToolBox) -> Result<Self> {
+    /// `token` : jeton d'abonnement (`claude setup-token`) quand le noyau n'a pas de session `claude` ouverte.
+    pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>) -> Result<Self> {
         let claude = find_claude().ok_or_else(|| Error::Provider("programme « claude » introuvable".into()))?;
         let bridge = BridgeServer::start(tools)?;
         let mcp = json!({"mcpServers": {"akastan": {
@@ -81,7 +82,11 @@ impl ClaudeSession {
         let mcp_file = dir.path().join("mcp.json");
         private_file(&system_file, system.as_bytes())?;
         private_file(&mcp_file, mcp.to_string().as_bytes())?;
-        let mut child = Command::new(claude)
+        let mut cmd = Command::new(claude);
+        if let Some(t) = &token {
+            cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t.expose());
+        }
+        let mut child = cmd
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--model", model])
             .arg("--system-prompt-file")

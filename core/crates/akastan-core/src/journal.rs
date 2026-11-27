@@ -10,7 +10,7 @@
 //!   contradictions mises de côté pour qu'Alfred pose la question à Monsieur (jamais tranchées en silence).
 
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::Result;
@@ -24,7 +24,7 @@ pub const TRANSCRIPT_TTL_MS: i64 = 24 * 3600 * 1000;
 pub const EPISODE_TTL_MS: i64 = 30 * 24 * 3600 * 1000;
 const QUESTIONS_KEY: &str = "notes_questions";
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Episode {
     pub id: String,
     pub channel: String,

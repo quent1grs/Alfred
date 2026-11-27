@@ -65,6 +65,8 @@ pub struct General {
     pub quiet_end: u8,
     /// Briefing du matin (« HH:MM », vide = désactivé).
     pub briefing_time: String,
+    /// Absent après ce temps sans activité sur aucun appareil (minutes) : Alfred appelle au lieu de parler.
+    pub away_after_min: u32,
 }
 
 impl Default for General {
@@ -76,6 +78,7 @@ impl Default for General {
             quiet_start: 23,
             quiet_end: 7,
             briefing_time: "07:30".into(),
+            away_after_min: 10,
         }
     }
 }
@@ -90,6 +93,12 @@ pub struct Brain {
     pub vigile_model: String,
     pub sensitive_policy: SensitivePolicy,
     pub timeout_secs: u64,
+    /// Conversation au téléphone (vide : comme à la maison).
+    pub phone_provider: String,
+    /// Résumés et rangement de la nuit (local par défaut : les transcriptions ne sortent pas).
+    pub night_provider: String,
+    /// Garder une session du cerveau prête d'avance (≈ 150 Mo en permanence ; ~1–3 s gagnées).
+    pub warm_session: bool,
 }
 
 impl Default for Brain {
@@ -100,6 +109,9 @@ impl Default for Brain {
             vigile_model: "qwen3:8b".into(),
             sensitive_policy: SensitivePolicy::Ask,
             timeout_secs: 120,
+            phone_provider: String::new(),
+            night_provider: "local".into(),
+            warm_session: false,
         }
     }
 }
@@ -272,6 +284,13 @@ pub struct Voice {
     pub local_idle_secs: u32,
     /// Reconnaissance après la phrase secrète : ElevenLabs Scribe ou Whisper local tout l'appel.
     pub stt_after_unlock: SttMode,
+    /// Transcription sur l'appareil : `auto` (selon la machine), `turbo` (Whisper large-v3-turbo), `small`.
+    pub stt_device: String,
+    /// Fin de parole : `smart_turn` (sémantique, local) ou `silence`.
+    pub endpoint: String,
+    /// Libérer le gros modèle de transcription de l'appareil après 10 min sans conversation (≈ 1 Go rendu,
+    /// ≈ 1 s de plus sur la demande suivante).
+    pub unload_idle: bool,
 }
 
 impl Default for Voice {
@@ -284,6 +303,9 @@ impl Default for Voice {
             local_barge_in: false,
             local_idle_secs: 25,
             stt_after_unlock: SttMode::Local,
+            stt_device: "auto".into(),
+            endpoint: "smart_turn".into(),
+            unload_idle: false,
         }
     }
 }
@@ -419,6 +441,42 @@ impl Settings {
         }
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+
+    /// Préréglages : `local` (rien ne sort, sauf la voix ElevenLabs si elle est choisie), `equilibre`
+    /// (réglage d'origine), `qualite` (meilleurs modèles en ligne). Chaque besoin reste modifiable ensuite.
+    pub fn apply_preset(&mut self, preset: &str) {
+        match preset {
+            "local" => {
+                self.brain.voice_provider = self.brain.local_provider.clone();
+                self.brain.phone_provider = String::new();
+                self.brain.night_provider = self.brain.local_provider.clone();
+                self.voice.stt_after_unlock = SttMode::Local;
+                self.voice.stt_device = "auto".into();
+            }
+            "qualite" => {
+                self.brain.voice_provider = "claude".into();
+                self.brain.phone_provider = String::new();
+                self.brain.night_provider = self.brain.local_provider.clone();
+                self.voice.stt_after_unlock = SttMode::Elevenlabs;
+                self.voice.stt_device = "turbo".into();
+                self.brain.warm_session = true;
+            }
+            _ => {
+                self.brain.voice_provider = "claude".into();
+                self.brain.phone_provider = String::new();
+                self.brain.night_provider = self.brain.local_provider.clone();
+                self.voice.stt_after_unlock = SttMode::Local;
+                self.voice.stt_device = "auto".into();
+                self.brain.warm_session = false;
+            }
+        }
+        self.voice.endpoint = "smart_turn".into();
+    }
+
+    /// Fournisseur de la conversation au téléphone.
+    pub fn phone_provider_id(&self) -> &str {
+        if self.brain.phone_provider.trim().is_empty() { &self.brain.voice_provider } else { &self.brain.phone_provider }
     }
 
     pub fn provider(&self, id: &str) -> Option<&Provider> {

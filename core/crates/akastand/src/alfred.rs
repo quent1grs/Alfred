@@ -55,25 +55,24 @@ fn card_from(v: &Value) -> Card {
 
 /// Prépare un serveur MCP (désactivé) et ouvre les réglages dessus. Ni commande ni clé ne viennent du cerveau :
 /// Monsieur les saisit dans la fenêtre (une commande dictée par un modèle serait un programme lancé sur le Mac).
-async fn prepare_connector(settings: &tokio::sync::RwLock<Settings>, v: &Value) -> Result<String, String> {
+async fn prepare_connector(settings: &tokio::sync::RwLock<Settings>, path: &std::path::Path, v: &Value) -> Result<String, String> {
     let name: String = v["nom"].as_str().unwrap_or_default().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>().trim_matches('-').chars().take(32).collect();
     let name = if name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) { name } else { format!("mcp-{name}").chars().take(32).collect() };
-    let path = Settings::default_path().map_err(|e| e.to_string())?;
-    let mut next = Settings::load(&path).map_err(|e| e.to_string())?;
+    let mut next = Settings::load(path).map_err(|e| e.to_string())?;
     if !next.mcp.iter().any(|m| m.name == name) {
         let url = v["adresse"].as_str().filter(|u| u.starts_with("https://")).unwrap_or("https://").to_string();
         let transport = if v["genre"].as_str() == Some("local") { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } } else { McpTransport::Http { url, headers: vec![] } };
         next.mcp.push(McpServer { name: name.clone(), transport, sensitive: true, autonomous_tools: vec![], enabled: false });
-        next.save(&path).map_err(|e| e.to_string())?;
+        next.save(path).map_err(|e| e.to_string())?;
         *settings.write().await = next;
     }
     Ok(name)
 }
 
-pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: Vec<(String, String, String, Value)>, settings: Option<Arc<tokio::sync::RwLock<Settings>>>) -> ToolBox {
+pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: Vec<(String, String, String, Value)>, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
     // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur
-    if let Some(st) = settings {
+    if let Some((st, path)) = settings {
         let h = hud.clone();
         tools.push(Tool::new(
             "connecteur_ajouter",
@@ -84,9 +83,9 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 "adresse": {"type": "string", "description": "adresse HTTPS officielle du serveur MCP si tu la connais avec certitude"}
             }}),
             move |v, _| {
-                let (st, h) = (st.clone(), h.clone());
+                let (st, h, path) = (st.clone(), h.clone(), path.clone());
                 async move {
-                    match prepare_connector(&st, &v).await {
+                    match prepare_connector(&st, &path, &v).await {
                         Ok(name) => {
                             let _ = h.send(HudCommand::OpenSettingsAt { page: "mcp".into(), focus: name.clone() });
                             json!({"ok": true, "serveur": name, "a_dire": "La fenêtre des réglages est ouverte sur ce connecteur. Monsieur doit y vérifier l'adresse ou la commande, renseigner la clé, puis l'activer ; ses outils seront là à la conversation suivante."})

@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
+akastan-link = { version = "0.2.0", path = "../akastan-link" }
 global-hotkey = "0.8.0"
 gpui-kit = "0.10.0"
 tokio = { version = "1.54.1", features = ["sync"] }
@@ -18,9 +19,9 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation"] }
 
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
-x11rb = { version = "0.13", features = ["shape"] }
+x11rb = { version = "0.13", features = ["shape", "screensaver"] }
 wayland-client = "0.31"
 wayland-backend = { version = "0.3", features = ["client_system"] }

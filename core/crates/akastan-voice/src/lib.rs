@@ -19,6 +19,7 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 pub mod home;
 pub mod models;
+pub mod mouth;
 pub mod stt;
 pub mod tts;
 pub mod turn;

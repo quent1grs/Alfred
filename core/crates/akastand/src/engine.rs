@@ -21,12 +21,13 @@ use akastan_core::memory::{Cooldowns, Memory};
 use akastan_core::journal::Journal;
 use akastan_core::notes::Notes;
 use akastan_core::pipeline::{Escalation, Pipeline, Presence};
+use akastan_core::profiles::Layout;
 use akastan_core::scheduler::{Reminders, next_daily};
 use akastan_core::secrets::{Vault, names};
 use akastan_core::settings::{CalendarSource, Settings};
 use akastan_core::store::{Db, new_id, now_ms};
 use akastan_core::vigile::Vigile;
-use akastan_voice::home::{Decider, Home, HomeCommand, HomeConfig, Models, Opener};
+use akastan_voice::home::{Decider, HomeCommand, Opener};
 use async_trait::async_trait;
 use chrono::Utc;
 use rusqlite::params;
@@ -97,6 +98,21 @@ pub struct Engine {
     pub ollama: crate::ollama::OnDemand,
     pub notes: Notes,
     pub journal: Journal,
+    pub profile: String,
+    pub settings_path: std::path::PathBuf,
+    /// Dernier relevé de chaque connecteur (Alfred Medic).
+    pub status: Mutex<std::collections::HashMap<String, Status_>>,
+    /// Latences mesurées des dernières conversations (Alfred Medic) : (premier mot du cerveau, ouverture).
+    pub latency: Mutex<std::collections::HashMap<&'static str, u32>>,
+}
+
+/// État du dernier relevé d'un connecteur.
+#[derive(Debug, Clone, Default)]
+pub struct Status_ {
+    pub ok: bool,
+    pub at: i64,
+    pub latency_ms: u32,
+    pub error: String,
 }
 
 /// Session d'Alfred qui tient le journal de la conversation (transcriptions chiffrées, 24 h au plus, résumées
@@ -106,6 +122,7 @@ struct Journaled {
     journal: Journal,
     conv: String,
     channel: &'static str,
+    engine: Arc<Engine>,
 }
 
 #[async_trait]
@@ -116,9 +133,16 @@ impl akastan_brain::Session for Journaled {
         }
         // le texte d'Alfred part vers la voix au fil de l'eau, et une copie est gardée pour le journal
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let t0 = std::time::Instant::now();
+        let engine = self.engine.clone();
         let copy = tokio::spawn(async move {
             let mut said = String::new();
+            let mut first = true;
             while let Some(chunk) = rx.recv().await {
+                if first {
+                    first = false;
+                    engine.latency.lock().await.insert("brain_first_word", t0.elapsed().as_millis() as u32);
+                }
                 said.push_str(&chunk);
                 if out.send(chunk).is_err() {
                     break;
@@ -218,11 +242,16 @@ fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, a
 }
 
 impl Engine {
-    pub async fn start(settings: Settings, vault: Vault, hud: mpsc::UnboundedSender<HudCommand>, home_now: bool) -> anyhow::Result<Arc<Self>> {
-        let data = Settings::data_dir()?;
-        std::fs::create_dir_all(&data)?;
+    /// Moteur d'un profil : sa base, ses connecteurs, son coffre. `hud` : vers l'appareil où se trouve la personne.
+    pub async fn start(layout: &Layout, profile: &str, vault: Vault, hud: mpsc::UnboundedSender<HudCommand>, home_now: bool) -> anyhow::Result<Arc<Self>> {
+        let settings_path = layout.settings_path(profile);
+        let settings = Settings::load(&settings_path).unwrap_or_else(|e| {
+            tracing::warn!(profil = profile, erreur = %e, "réglages illisibles, valeurs par défaut");
+            Settings::default()
+        });
+        std::fs::create_dir_all(layout.profile_dir(profile))?;
         let key = vault.db_key()?;
-        let db = Db::open(&data.join("akastan.db"), &key)?;
+        let db = Db::open(&layout.db_path(profile), &key)?;
         let tz = settings.tz();
         let http = http_client();
 
@@ -320,6 +349,10 @@ impl Engine {
             ollama: crate::ollama::OnDemand::new(&local.base_url),
             notes,
             journal,
+            profile: profile.to_string(),
+            settings_path,
+            status: Mutex::new(Default::default()),
+            latency: Mutex::new(Default::default()),
         });
         engine.phone.set_engine(&engine);
         engine.clone().spawn_background();
@@ -393,7 +426,10 @@ impl Engine {
     }
 
     async fn poll_one(&self, c: &Arc<dyn Connector>) {
-        match c.poll().await {
+        let t0 = std::time::Instant::now();
+        let r = c.poll().await;
+        self.status.lock().await.insert(c.name().to_string(), Status_ { ok: r.is_ok(), at: now_ms(), latency_ms: t0.elapsed().as_millis() as u32, error: r.as_ref().err().map(|e| e.to_string()).unwrap_or_default() });
+        match r {
             Ok(events) => {
                 self.ingest(events).await;
                 if c.name() == "bank" {
@@ -557,21 +593,39 @@ impl Engine {
     async fn night_loop(&self) {
         loop {
             tokio::time::sleep(Duration::from_secs(600)).await;
-            let (tz, model, base, timeout) = {
+            let (tz, night, model, timeout) = {
                 let s = self.settings.read().await;
                 let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
-                (s.tz(), s.brain.vigile_model.clone(), local.base_url, s.brain.timeout_secs.max(120))
+                let night = s.provider(&s.brain.night_provider).cloned().unwrap_or(local);
+                (s.tz(), night, s.brain.vigile_model.clone(), s.brain.timeout_secs.max(120))
             };
             let now = Utc::now().with_timezone(&tz);
             let today = now.date_naive().to_string();
             let done = self.db.kv_get("journal_night").await.ok().flatten().and_then(|v| v.as_str().map(String::from));
             if chrono::Timelike::hour(&now) >= 3 && done.as_deref() != Some(today.as_str()) {
                 let busy = self.db.call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM transcripts) + (SELECT count(*) FROM notes)", [], |r| r.get::<_, i64>(0))?)).await.unwrap_or(0);
-                if busy > 0 && self.ollama.ensure().await
-                    && let Ok(llm) = Ollama::new(&base, &model, false, Duration::from_secs(timeout)) {
-                        let r = self.journal.consolidate(&self.notes, &llm).await;
-                        tracing::info!(resumes = r.summarized, fusions = r.merged, expires = r.expired, questions = r.questions, "mémoire consolidée");
+                if busy > 0 {
+                    // modèle de la nuit : local par défaut (Ollama lancé seulement s'il y a à faire) ; un fournisseur en
+                    // ligne reçoit alors les transcriptions de la journée (choix de Monsieur, signalé dans les réglages)
+                    let llm: Option<Box<dyn akastan_core::llm::Backend>> = match night.kind {
+                        akastan_core::settings::ProviderKind::Ollama => {
+                            let m = if night.id == self.settings.read().await.brain.local_provider { model.clone() } else { night.model.clone() };
+                            if self.ollama.ensure().await { Ollama::new(&night.base_url, &m, false, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _) } else { None }
+                        }
+                        akastan_core::settings::ProviderKind::OpenAi => {
+                            let key = self.vault.get(&akastan_core::secrets::provider_key(&night.id)).map(|k| k.expose().to_string()).unwrap_or_default();
+                            akastan_core::llm::OpenAiCompatible::new(&night.base_url, key, &night.model, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _)
+                        }
+                        akastan_core::settings::ProviderKind::ClaudeCli => None,
+                    };
+                    match llm {
+                        Some(llm) => {
+                            let r = self.journal.consolidate(&self.notes, llm.as_ref()).await;
+                            tracing::info!(resumes = r.summarized, fusions = r.merged, expires = r.expired, questions = r.questions, "mémoire consolidée");
+                        }
+                        None => tracing::warn!("consolidation de la nuit : modèle indisponible (Ollama ou fournisseur compatible OpenAI requis)"),
                     }
+                }
                 let _ = self.db.kv_set("journal_night", &json!(today)).await;
             }
             // 24 h au plus, que la consolidation ait pu se faire ou non
@@ -587,8 +641,9 @@ impl Engine {
             let greeting = greeting.clone();
             Box::pin(async move {
                 let s = me.settings.read().await.clone();
-                let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
-                let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_catalog.read().await.clone(), (!phone).then(|| me.settings.clone()));
+                let id = if phone { s.phone_provider_id().to_string() } else { s.brain.voice_provider.clone() };
+                let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
+                let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_catalog.read().await.clone(), (!phone).then(|| (me.settings.clone(), me.settings_path.clone())));
                 // à la maison, Alfred sait tout de suite ; au téléphone, rien avant la phrase secrète (voir call.rs)
                 let system = if phone {
                     persona::phone(&greeting, Utc::now(), s.tz())
@@ -599,8 +654,10 @@ impl Engine {
                     }
                     persona::home(&s.general.home_city) + &known
                 };
+                let t0 = std::time::Instant::now();
                 let inner = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
-                let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" } });
+                me.latency.lock().await.insert("brain_open", t0.elapsed().as_millis() as u32);
+                let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" }, engine: me.clone() });
                 Ok((session, tools))
             })
         })
@@ -624,55 +681,16 @@ impl Engine {
         })
     }
 
-    /// Démarre l'écoute à la maison (micro, mot « Alfred »), si la voix est configurée.
-    pub async fn start_home(self: &Arc<Self>) {
-        if self.home.lock().await.is_some() {
-            return;
-        }
-        let s = self.settings.read().await.clone();
-        let Some(key) = self.vault.get(names::ELEVENLABS_API_KEY) else {
-            let _ = self.hud.send(HudCommand::Show(Card::new("config-voix", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text("Clé ElevenLabs manquante : Réglages > Voix")])));
-            return;
-        };
-        let tts = match akastan_voice::tts::ElevenLabs::new(key, &s.voice.elevenlabs_voice_id, &s.voice.elevenlabs_model) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = self.hud.send(HudCommand::Show(Card::new("config-voix", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text(e.to_string())])));
-                return;
-            }
-        };
-        let (tx, rx) = mpsc::unbounded_channel();
-        *self.home.lock().await = Some(tx);
-        let me = self.clone();
-        tokio::spawn(async move {
-            let models = async {
-                let (vad, wake, stt) = akastan_voice::models::loaded().await?;
-                Ok::<_, akastan_voice::Error>(Models { vad, wake, stt })
-            };
-            let _ = me.hud.send(HudCommand::Show(Card::new("modeles", CardKind::Info, "Voix d'Alfred").rows(vec![Row::text("Préparation des modèles vocaux…")])));
-            let models = match models.await {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = me.hud.send(HudCommand::Show(Card::new("modeles", CardKind::Alert, "Voix d'Alfred").rows(vec![Row::text(e.to_string())])));
-                    *me.home.lock().await = None;
-                    return;
-                }
-            };
-            let _ = me.hud.send(HudCommand::Remove("modeles".into()));
-            let cfg = HomeConfig { wake_word: s.voice.wake_word, barge_in: s.voice.local_barge_in, idle: Duration::from_secs(s.voice.local_idle_secs as u64), hide_after: Duration::from_secs(s.hud.hide_after_secs as u64) };
-            let home = Home::new(cfg, models, tts, me.hud.clone(), me.opener(false, String::new()), me.decider(), s.voice.gain);
-            if let Err(e) = home.run(rx).await {
-                tracing::warn!(erreur = %e, "voix à la maison");
-                let _ = me.hud.send(HudCommand::Show(Card::new("micro", CardKind::Alert, "Micro").rows(vec![Row::text(e.to_string())])));
-            }
-            *me.home.lock().await = None;
-        });
+    /// Voix d'Alfred pour la conversation sur l'appareil de Monsieur (clé ElevenLabs du profil).
+    pub async fn tts(&self) -> Result<akastan_voice::tts::ElevenLabs, String> {
+        let s = self.settings.read().await;
+        let key = self.vault.get(names::ELEVENLABS_API_KEY).ok_or("Clé ElevenLabs manquante : Réglages > Voix")?;
+        akastan_voice::tts::ElevenLabs::new(key, &s.voice.elevenlabs_voice_id, &s.voice.elevenlabs_model).map_err(|e| e.to_string())
     }
 
-    pub async fn stop_home(&self) {
-        if let Some(h) = self.home.lock().await.take() {
-            let _ = h.send(HomeCommand::Stop);
-        }
+    /// La conversation sur l'appareil (tenue par le noyau, voir `remote_home`) : branchée par le hub.
+    pub async fn set_home(&self, tx: Option<mpsc::UnboundedSender<HomeCommand>>) {
+        *self.home.lock().await = tx;
     }
 
     /// Événements de l'interface (barre de menu, HUD).
@@ -685,7 +703,6 @@ impl Engine {
                 }
             }
             HudEvent::Summon => {
-                self.start_home().await;
                 if let Some(h) = self.home.lock().await.as_ref() {
                     let _ = h.send(HomeCommand::Summon);
                 }
@@ -696,18 +713,12 @@ impl Engine {
                 }
             }
             HudEvent::SetHome(home) => {
+                // la présence se déduit de l'activité des appareils (hub) ; ceci reste un forçage ponctuel
                 self.presence.set(home);
                 let _ = self.db.kv_set("presence", &json!({"home": home, "at": now_ms()})).await;
-                if home {
-                    if self.settings.read().await.voice.wake_word {
-                        self.start_home().await;
-                    }
-                } else {
-                    self.stop_home().await;
-                }
             }
             HudEvent::SettingsSaved => {
-                if let Ok(s) = Settings::load(&Settings::default_path().unwrap_or_default()) {
+                if let Ok(s) = Settings::load(&self.settings_path) {
                     let changed = self.settings.read().await.mcp != s.mcp;
                     *self.settings.write().await = s;
                     if changed {

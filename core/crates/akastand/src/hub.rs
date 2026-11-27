@@ -1,0 +1,193 @@
+//! Un profil en marche : son moteur, ses appareils connectés, sa présence, sa conversation.
+//!
+//! - **Présence** : la personne est « là » si l'un de ses appareils a eu de l'activité (clavier, souris) depuis
+//!   moins de `away_after_min` ; sinon elle est absente, et une alerte grave la fait appeler.
+//! - **Où parler** : l'appareil qui vient d'entendre la personne garde la conversation ; à défaut, le plus actif.
+//!   Le HUD et la voix y vont, nulle part ailleurs.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use akastan_core::hud::{HudCommand, HudEvent};
+use akastan_core::profiles::Layout;
+use akastan_core::secrets::Vault;
+use akastan_link::proto::ToClient;
+use akastan_voice::home::HomeCommand;
+use tokio::sync::mpsc;
+
+use crate::devices::Device;
+use crate::engine::Engine;
+use crate::remote_home::{Out, RemoteHome, RemoteVoice};
+
+pub struct Client {
+    pub device: Device,
+    pub tx: mpsc::UnboundedSender<Out>,
+    pub conn: quinn::Connection,
+    /// Secondes sans activité au dernier relevé (`None` : l'appareil ne sait pas le dire).
+    pub idle: Option<u32>,
+    pub reported: Instant,
+}
+
+impl Client {
+    /// Inactivité estimée maintenant.
+    fn idle_now(&self) -> Option<u32> {
+        self.idle.map(|i| i + self.reported.elapsed().as_secs() as u32)
+    }
+}
+
+pub struct Hub {
+    pub engine: Arc<Engine>,
+    clients: Mutex<HashMap<String, Client>>,
+    home: mpsc::UnboundedSender<HomeCommand>,
+    voice: Arc<RemoteVoice>,
+    /// Appareil qui a la conversation.
+    speaker: Mutex<Option<String>>,
+}
+
+impl Hub {
+    pub async fn start(layout: &Layout, profile: &str) -> anyhow::Result<Arc<Self>> {
+        let vault = Vault::for_profile(layout, profile)?;
+        let (hud_tx, mut hud_rx) = mpsc::unbounded_channel::<HudCommand>();
+        let engine = Engine::start(layout, profile, vault, hud_tx, false).await?;
+        let voice = RemoteVoice::new();
+        let (home_tx, home_rx) = mpsc::unbounded_channel();
+        engine.set_home(Some(home_tx.clone())).await;
+        let s = engine.settings.read().await.clone();
+        let home = RemoteHome {
+            voice: voice.clone(),
+            hud: engine.hud.clone(),
+            open: engine.opener(false, String::new()),
+            decide: engine.decider(),
+            engine: engine.clone(),
+            idle: Duration::from_secs(s.voice.local_idle_secs as u64),
+            hide_after: Duration::from_secs(s.hud.hide_after_secs as u64),
+        };
+        tokio::spawn(home.run(home_rx));
+        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
+        let h = hub.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = hud_rx.recv().await {
+                h.route(ToClient::Hud(cmd));
+            }
+        });
+        let h = hub.clone();
+        tokio::spawn(async move {
+            loop {
+                h.presence().await;
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+        });
+        Ok(hub)
+    }
+
+    /// Appareil qui reçoit le HUD et la voix : celui de la conversation s'il est encore là, sinon le plus actif.
+    fn target(&self) -> Option<String> {
+        let clients = self.clients.lock().unwrap();
+        if let Some(s) = self.speaker.lock().unwrap().clone()
+            && clients.contains_key(&s) {
+                return Some(s);
+            }
+        clients.values().min_by_key(|c| c.idle_now().unwrap_or(u32::MAX / 2)).map(|c| c.device.id.clone())
+    }
+
+    fn sender(&self, id: &str) -> Option<mpsc::UnboundedSender<Out>> {
+        self.clients.lock().unwrap().get(id).map(|c| c.tx.clone())
+    }
+
+    fn aim_voice(&self) {
+        self.voice.set_target(self.target().and_then(|t| self.sender(&t)));
+    }
+
+    /// Message pour l'appareil où se trouve la personne.
+    pub fn route(&self, msg: ToClient) {
+        if let Some(tx) = self.target().and_then(|t| self.sender(&t)) {
+            let _ = tx.send(Out::Control(msg));
+        }
+    }
+
+    pub fn attach(&self, device: Device, tx: mpsc::UnboundedSender<Out>, conn: quinn::Connection) {
+        tracing::info!(appareil = %device.name, profil = %device.profile, "appareil connecté");
+        self.clients.lock().unwrap().insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() });
+        self.aim_voice();
+    }
+
+    pub fn detach(&self, id: &str) {
+        if let Some(c) = self.clients.lock().unwrap().remove(id) {
+            tracing::info!(appareil = %c.device.name, "appareil déconnecté");
+        }
+        self.aim_voice();
+    }
+
+    /// Coupe un appareil (révocation).
+    pub fn kick(&self, id: &str) {
+        if let Some(c) = self.clients.lock().unwrap().remove(id) {
+            c.conn.close(1u32.into(), b"appareil retire");
+        }
+        self.aim_voice();
+    }
+
+    pub fn online(&self) -> Vec<String> {
+        self.clients.lock().unwrap().keys().cloned().collect()
+    }
+
+    pub fn rtt_ms(&self, id: &str) -> Option<u32> {
+        self.clients.lock().unwrap().get(id).map(|c| c.conn.rtt().as_millis() as u32)
+    }
+
+    pub fn activity(&self, id: &str, idle: Option<u32>) {
+        if let Some(c) = self.clients.lock().unwrap().get_mut(id) {
+            c.idle = idle;
+            c.reported = Instant::now();
+        }
+    }
+
+    fn take_floor(&self, id: &str) {
+        *self.speaker.lock().unwrap() = Some(id.to_string());
+        self.activity(id, Some(0)); // parler à Alfred, c'est être là
+        self.aim_voice();
+    }
+
+    pub fn heard(&self, id: &str, text: String, wake: bool) {
+        self.take_floor(id);
+        let _ = self.home.send(HomeCommand::Heard { text, wake });
+    }
+
+    pub fn interrupt(&self) {
+        let _ = self.home.send(HomeCommand::Interrupt);
+    }
+
+    pub async fn event(&self, id: &str, ev: HudEvent) {
+        match ev {
+            HudEvent::Summon => {
+                self.take_floor(id);
+                let _ = self.home.send(HomeCommand::Summon);
+            }
+            HudEvent::Hush => {
+                let _ = self.home.send(HomeCommand::Hush);
+            }
+            HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
+            other => self.engine.handle(other).await,
+        }
+    }
+
+    /// Présence : là si un appareil a servi récemment ; sans appareil connecté, absent.
+    async fn presence(&self) {
+        let away = Duration::from_secs(self.engine.settings.read().await.general.away_after_min.max(1) as u64 * 60);
+        let here = {
+            let clients = self.clients.lock().unwrap();
+            // un appareil qui ne sait pas mesurer l'inactivité (Wayland) compte comme présent tant qu'il est connecté
+            clients.values().any(|c| c.idle_now().is_none_or(|i| (i as u64) < away.as_secs()))
+        };
+        if here != self.engine.presence.is_home() {
+            tracing::info!(profil = %self.engine.profile, present = here, "présence");
+        }
+        self.engine.presence.set(here);
+        self.aim_voice();
+    }
+
+    pub async fn stop(&self) {
+        let _ = self.home.send(HomeCommand::Stop);
+        self.engine.ollama.stop().await;
+    }
+}
