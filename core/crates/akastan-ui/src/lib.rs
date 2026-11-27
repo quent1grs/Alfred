@@ -4,6 +4,7 @@
 //! Elle tourne sur le fil principal ; le client lui transmet les ordres du noyau ([`HudCommand`]) et relaie ses
 //! événements ([`HudEvent`]). Les réglages passent par le noyau ([`Remote`]). Aucun serveur local, aucun webview.
 
+pub mod autostart;
 mod chart;
 mod confirm_view;
 mod hud_view;

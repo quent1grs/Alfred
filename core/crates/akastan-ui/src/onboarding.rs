@@ -198,6 +198,10 @@ impl Wizard {
     }
 
     fn finish(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Alfred doit être là sans qu'on y pense : ouverture avec la session (réglable dans Général)
+        if let Err(e) = crate::autostart::set(true) {
+            tracing_warn(&e);
+        }
         self.call(Request::Onboarded, cx, |_, _, window, _| window.remove_window());
         let _ = window;
     }
@@ -225,10 +229,26 @@ impl Wizard {
                         }))),
                 )
                 .when(self.new_profile, |d| d.child(field("Comment Alfred vous appellera", Input::new(&self.new_nickname).into_any_element())))
-                .child(button("pair", "Appairer", true).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
-                    w.do_pair(cx);
-                    cx.notify();
-                })))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(button("pair", "Appairer", true).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                            w.do_pair(cx);
+                            cx.notify();
+                        })))
+                        .when(crate::autostart::bundled_core().is_some(), |d| {
+                            d.child(button("install-core", "Installer le noyau sur cet appareil", false).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                                // le noyau démarre, crée son code ; l'appareil s'appaire alors tout seul
+                                w.message = Some(match crate::autostart::install_core() {
+                                    Ok(m) => (format!("{m} Appairage automatique en cours…"), false),
+                                    Err(e) => (e, true),
+                                });
+                                cx.notify();
+                            })))
+                        }),
+                )
+                .child(hint("Un seul appareil, toujours allumé ? Installez-y le noyau : Alfred y tournera en permanence."))
                 .into_any_element(),
             _ if !st.connected => col().child(text("Connexion au noyau…")).child(hint(&st.problem)).into_any_element(),
             1 => col()
@@ -448,4 +468,8 @@ pub fn open(remote: Remote, state: watch::Receiver<LinkState>, pair: UnboundedSe
         ..Default::default()
     };
     gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| Wizard::new(remote, state, pair, local, window, cx))).ok().map(|(h, _)| h)
+}
+
+fn tracing_warn(e: &str) {
+    eprintln!("akastan : ouverture automatique : {e}");
 }

@@ -31,8 +31,8 @@ impl OnDemand {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 let mut s = m.state.lock().await;
                 if s.child.is_some() && s.last_use.is_some_and(|t| t.elapsed() > IDLE)
-                    && let Some(mut c) = s.child.take() {
-                        let _ = c.kill().await;
+                    && let Some(c) = s.child.take() {
+                        shutdown(c).await;
                         tracing::info!("Ollama arrêté (inactif)");
                     }
             }
@@ -42,8 +42,8 @@ impl OnDemand {
 
     /// Arrête Ollama s'il a été lancé par Akastan (fermeture d'Akastan).
     pub async fn stop(&self) {
-        if let Some(mut c) = self.state.lock().await.child.take() {
-            let _ = c.kill().await;
+        if let Some(c) = self.state.lock().await.child.take() {
+            shutdown(c).await;
             tracing::info!("Ollama arrêté");
         }
     }
@@ -79,6 +79,22 @@ impl OnDemand {
         }
         false
     }
+}
+
+/// Arrêt propre : SIGTERM laisse Ollama fermer ses processus de modèle (`llama-server`) ; un arrêt brutal les
+/// laisserait orphelins, chacun avec plusieurs Go de mémoire. Forcé au bout de 5 s.
+async fn shutdown(mut c: Child) {
+    #[cfg(unix)]
+    if let Some(pid) = c.id() {
+        // SAFETY : signal envoyé à notre propre processus enfant.
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
+        }
+        if tokio::time::timeout(Duration::from_secs(5), c.wait()).await.is_ok() {
+            return;
+        }
+    }
+    let _ = c.kill().await;
 }
 
 fn reqwest_lite() -> akastan_connectors::reqwest::Client {

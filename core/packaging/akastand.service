@@ -1,0 +1,40 @@
+# Noyau d'Akastan sur un serveur Linux (VPS) — service système.
+#
+# 1. Utilisateur dédié :      sudo useradd --system --create-home --home-dir /var/lib/akastan akastan
+# 2. Binaire :                sudo install -m 0755 akastand /usr/local/bin/akastand
+# 3. Clé du coffre chiffrée par systemd (puce TPM si présente) :
+#      openssl rand -hex 32 | sudo systemd-creds encrypt --name=akastan-vault-key - /etc/akastan/vault-key.cred
+# 4. sudo cp akastand.service /etc/systemd/system/ && sudo systemctl enable --now akastand
+# 5. Code du premier appareil : sudo -u akastan AKASTAN_DATA=/var/lib/akastan AKASTAN_VAULT=file akastand pair
+#
+# Le port UDP 47470 ne doit pas être ouvert sur Internet : passez par WireGuard ou Tailscale.
+[Unit]
+Description=Akastan — noyau d'Alfred
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=akastan
+Environment=AKASTAN_DATA=/var/lib/akastan
+Environment=AKASTAN_VAULT=file
+Environment=AKASTAN_LISTEN=0.0.0.0:47470
+LoadCredentialEncrypted=akastan-vault-key:/etc/akastan/vault-key.cred
+ExecStart=/usr/local/bin/akastand
+Restart=on-failure
+RestartSec=5
+# durcissement
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/akastan
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

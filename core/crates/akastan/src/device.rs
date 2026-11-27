@@ -99,7 +99,7 @@ impl Device {
                 true
             }
             Err(e) => {
-                tracing::warn!(erreur = %e, "appairage local");
+                tracing::debug!(erreur = %e, "appairage local");
                 false
             }
         }
@@ -162,14 +162,18 @@ impl Device {
             tokio::spawn(async move { me.ears().await });
         }
 
-        if ClientConfig::load(&self.config_path).is_none() {
-            self.auto_pair().await;
-        }
         let mut backoff = Duration::from_secs(1);
         loop {
             let Some(cfg) = ClientConfig::load(&self.config_path) else {
                 self.set_state(|s| s.paired = false);
-                self.paired.notified().await;
+                // un noyau peut apparaître sur ce Mac (installé depuis l'assistant) : appairage local dès qu'il est prêt
+                if self.auto_pair().await {
+                    continue;
+                }
+                tokio::select! {
+                    _ = self.paired.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                }
                 continue;
             };
             self.set_state(|s| s.paired = true);

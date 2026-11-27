@@ -462,6 +462,21 @@ impl SettingsWindow {
                 self.stepper_row("qs", "Heures calmes : début", "Seuls les appels urgents passent.", s.general.quiet_start as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_start = v as u8, cx),
                 self.stepper_row("qe", "Heures calmes : fin", "", s.general.quiet_end as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_end = v as u8, cx),
             ], None),
+            group(Some("Cet appareil"), vec![
+                row(
+                    "Ouvrir à l'ouverture de session",
+                    "Alfred est là sans y penser.",
+                    toggle("autostart", crate::autostart::enabled()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Err(e) = crate::autostart::set(!crate::autostart::enabled()) {
+                            this.toast = Some((e, true));
+                        }
+                        cx.notify();
+                    })),
+                ),
+            ], None),
+            group(Some("Présence"), vec![
+                self.stepper_row("away", "Absent après", "Sans activité sur aucun appareil : Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
+            ], None),
             group(Some("HUD"), vec![
                 self.stepper_row("hide", "Disparition", "Après la fin de la conversation.", s.hud.hide_after_secs as f64, 2.0, 60.0, 1.0, " s", |s, v| s.hud.hide_after_secs = v as u32, cx),
             ], None),

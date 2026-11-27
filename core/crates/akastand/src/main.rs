@@ -3,6 +3,7 @@
 //! - `akastand` : démarre tous les profils, écoute les appareils (`--listen 0.0.0.0:47470` par défaut).
 //! - `akastand pair` : affiche un code d'appairage pour un nouvel appareil (valable 10 minutes).
 //! - `akastand devices` : liste des appareils appairés.
+//! - `akastand service install|uninstall` : démarrage automatique (LaunchAgent macOS, systemd Linux).
 //! - `akastand selftest [net]`, `akastand migrate [dossier]`, `akastand --test-call[=linphone|ovh]`.
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
@@ -16,6 +17,7 @@ mod ollama;
 mod phone;
 mod remote_home;
 mod server;
+mod service;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -64,6 +66,23 @@ fn main() {
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
         (Some("devices"), _) => std::process::exit(list_devices(&layout)),
+        (Some("service"), Some(action)) => {
+            let r = match action {
+                "install" => service::install(),
+                "uninstall" => service::uninstall(),
+                _ => Err("« akastand service install » ou « uninstall »".into()),
+            };
+            match r {
+                Ok(m) => {
+                    println!("{m}");
+                    std::process::exit(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    std::process::exit(1)
+                }
+            }
+        }
         _ => {}
     }
     let test_call: Option<Option<String>> = args.iter().find_map(|a| a.strip_prefix("--test-call").map(|rest| rest.strip_prefix('=').map(str::to_string)));
