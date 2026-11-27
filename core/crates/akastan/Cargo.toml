@@ -39,3 +39,4 @@ info-plist-path = "../../packaging/Info.plist"
 minimum-system-version = "13.0"
 # certificat local créé par packaging/make-signing-cert.sh : signature stable, le trousseau ne redemande plus l'accès
 signing-identity = "Akastan"
+entitlements = "../../packaging/entitlements.plist"
