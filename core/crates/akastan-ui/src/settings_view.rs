@@ -64,6 +64,7 @@ const FONT: &str = ".SystemUIFont";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
+    Home,
     General,
     Brain,
     Mcp,
@@ -79,11 +80,21 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 12] = [Page::Medic, Page::Map, Page::General, Page::Models, Page::Brain, Page::Mcp, Page::Connectors, Page::Voice, Page::Phone, Page::Memory, Page::Devices, Page::Privacy];
+    const ALL: [Page; 13] = [Page::Home, Page::General, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Voice, Page::Phone, Page::Medic, Page::Devices, Page::Privacy];
+
+    /// Barre latérale par intention (et non par technique).
+    const SECTIONS: [(&'static str, &'static [Page]); 5] = [
+        ("Alfred", &[Page::Home, Page::General, Page::Memory]),
+        ("Intelligence", &[Page::Models, Page::Brain]),
+        ("Connexions", &[Page::Connectors, Page::Mcp, Page::Map]),
+        ("Voix et téléphone", &[Page::Voice, Page::Phone]),
+        ("Système", &[Page::Medic, Page::Devices, Page::Privacy]),
+    ];
 
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).
     fn from_key(k: &str) -> Option<Page> {
         Some(match k {
+            "accueil" => Page::Home,
             "general" => Page::General,
             "cerveau" => Page::Brain,
             "mcp" => Page::Mcp,
@@ -102,23 +113,25 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
-            Page::General => "Général",
-            Page::Brain => "Cerveau",
+            Page::Home => "Accueil",
+            Page::General => "Vous",
+            Page::Brain => "Fournisseurs",
             Page::Mcp => "Outils MCP",
-            Page::Connectors => "Connecteurs",
+            Page::Connectors => "Services",
             Page::Voice => "Voix",
             Page::Phone => "Téléphone",
             Page::Memory => "Mémoire d'Alfred",
             Page::Privacy => "Confidentialité",
             Page::Models => "Modèles par besoin",
             Page::Map => "Connexions",
-            Page::Devices => "Appareils",
+            Page::Devices => "Appareils et mises à jour",
             Page::Medic => "Alfred Medic",
         }
     }
     fn glyph(self) -> &'static str {
         match self {
-            Page::General => "⚙︎",
+            Page::Home => "⌂",
+            Page::General => "☺",
             Page::Brain => "✦",
             Page::Mcp => "⌘",
             Page::Connectors => "⇄",
@@ -135,6 +148,7 @@ impl Page {
     /// Couleur de la pastille, comme les icônes de Réglages Système.
     fn tint(self) -> Rgba {
         match self {
+            Page::Home => rgb(0x0a84ff),
             Page::General => rgb(0x8e8e93),
             Page::Brain => rgb(0xbf5af2),
             Page::Mcp => rgb(0x5e5ce6),
@@ -151,10 +165,11 @@ impl Page {
     }
     fn keywords(self) -> &'static str {
         match self {
-            Page::General => "nom ville fuseau briefing heures calmes hud",
+            Page::Home => "accueil état résumé santé actions",
+            Page::General => "nom surnom ville fuseau briefing heures calmes hud présence absent session mise à jour",
             Page::Brain => "fournisseur modèle claude openai ollama vigile clé api",
             Page::Mcp => "serveur outil commande http",
-            Page::Connectors => "gmail mail agenda ical banque gocardless github trésorerie",
+            Page::Connectors => "services connecteurs gmail mail agenda ical banque gocardless github trésorerie internet recherche staan brave marchés bourse",
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
@@ -199,6 +214,11 @@ pub struct SettingsWindow {
     focus: String,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
+    /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
+    open: std::collections::HashSet<String>,
+    /// Dernier enregistrement (« ✓ Enregistré » dans l'en-tête).
+    saved_at: Option<std::time::Instant>,
+    saved_timer: bool,
     _search_sub: Subscription,
     _pump: gpui_kit::Task<()>,
 }
@@ -239,7 +259,7 @@ impl SettingsWindow {
             loaded: false,
             outbox,
             _events: events,
-            page: Page::General,
+            page: Page::Home,
             search,
             fields: HashMap::new(),
             toast: None,
@@ -250,6 +270,9 @@ impl SettingsWindow {
             tries: HashMap::new(),
             focus: String::new(),
             local,
+            open: Default::default(),
+            saved_at: None,
+            saved_timer: false,
             _search_sub: sub,
             _pump: pump,
         }
@@ -303,6 +326,7 @@ impl SettingsWindow {
             Ok(()) => {
                 self.settings = next.clone();
                 self.toast = None;
+                self.saved_at = Some(std::time::Instant::now());
                 self.send(Request::PutSettings { settings: Box::new(next) });
                 Ok(())
             }
@@ -320,7 +344,8 @@ impl SettingsWindow {
         }
         self.send(Request::SetSecret { name: name.into(), value: v.into() });
         self.secrets.insert(name.into());
-        self.toast = Some(("Envoyé au coffre du noyau".into(), false));
+        self.open.remove(&format!("replace:{name}"));
+        self.saved_at = Some(std::time::Instant::now());
         Ok(())
     }
 
@@ -359,29 +384,122 @@ impl SettingsWindow {
         row(title, caption, div().w(px(240.0)).child(input))
     }
 
+    /// Clé ou mot de passe : « ✓ Enregistrée » avec Remplacer / Retirer ; le champ n'apparaît que pour saisir.
     fn secret_row(&mut self, name: String, title: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let present = self.secrets.contains(&name);
-        let n = name.clone();
-        let commit: Commit = Rc::new(move |this, v| this.set_secret(&n, &v));
-        let placeholder = if present { "•••••••• enregistré" } else { "Non renseigné" };
-        let input = self.input(&format!("secret:{name}"), "", placeholder, true, commit, window, cx);
-        let clear = name.clone();
-        row(
-            title,
-            if present { "Dans le trousseau. Saisissez une nouvelle valeur pour la remplacer." } else { "Rangé dans le trousseau, jamais réaffiché." },
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(div().w(px(200.0)).child(input))
-                .when(present, |d| {
-                    d.child(small_button(SharedString::from(format!("clr-{name}")), "Effacer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.send(Request::DeleteSecret { name: clear.clone() });
-                        this.secrets.remove(&clear);
+        let replacing = self.open.contains(&format!("replace:{name}"));
+        if present && !replacing {
+            let (r, d) = (name.clone(), name.clone());
+            return row(
+                title,
+                "Dans le coffre du noyau, jamais réaffichée.",
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(pill("✓ Enregistrée", rgb(0x30d158)))
+                    .child(small_button(SharedString::from(format!("rep-{name}")), "Remplacer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open.insert(format!("replace:{r}"));
                         cx.notify();
                     })))
-                }),
+                    .child(small_button(SharedString::from(format!("clr-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.send(Request::DeleteSecret { name: d.clone() });
+                        this.secrets.remove(&d);
+                        cx.notify();
+                    }))),
+            );
+        }
+        let n = name.clone();
+        let commit: Commit = Rc::new(move |this, v| this.set_secret(&n, &v));
+        let input = self.input(&format!("secret:{name}"), "", "Coller ici, puis Entrée", true, commit, window, cx);
+        let cancel = name.clone();
+        row(
+            title,
+            "Envoyée au coffre du noyau, jamais réaffichée.",
+            div().flex().items_center().gap(px(8.0)).child(div().w(px(220.0)).child(input)).when(replacing, |d| {
+                d.child(small_button(SharedString::from(format!("cancel-{name}")), "Annuler", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open.remove(&format!("replace:{cancel}"));
+                    cx.notify();
+                })))
+            }),
         )
+    }
+
+    /// Options avancées repliées (divulgation progressive).
+    fn advanced(&mut self, id: &str, rows: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("adv:{id}");
+        let opened = self.open.contains(&key);
+        let k = key.clone();
+        let head = div()
+            .id(SharedString::from(key))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .px(px(4.0))
+            .text_size(px(12.0))
+            .text_color(c_muted())
+            .cursor_pointer()
+            .hover(|d| d.text_color(c_text()))
+            .child(if opened { "▾ Options avancées" } else { "▸ Options avancées" })
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.open.remove(&k) {
+                    this.open.insert(k.clone());
+                }
+                cx.notify();
+            }));
+        div().flex().flex_col().gap(px(6.0)).child(head).when(opened, |d| d.child(group(None, rows, None))).into_any_element()
+    }
+
+    /// État d'un service d'après Alfred Medic (sinon d'après sa configuration).
+    fn service_state(&self, medic_name: &str, configured: bool) -> (&'static str, Rgba, String) {
+        if let Some(c) = self.medic.as_ref().and_then(|m| m.checks.iter().find(|c| c.group == "connecteurs" && c.name == medic_name)) {
+            return match c.health {
+                Health::Ok => ("Connecté", rgb(0x30d158), c.detail.clone()),
+                Health::Warn => ("À vérifier", rgb(0xff9f0a), c.detail.clone()),
+                Health::Down => ("Erreur", rgb(0xff453a), c.detail.clone()),
+                Health::Off => ("Désactivé", rgb(0x8e8e93), c.detail.clone()),
+            };
+        }
+        if configured { ("Configuré", rgb(0x64d2ff), String::new()) } else { ("À configurer", rgb(0x8e8e93), String::new()) }
+    }
+
+    /// Carte d'un service : icône, rôle, état, « Configurer » qui déplie ses réglages.
+    #[allow(clippy::too_many_arguments)]
+    fn service_card(&mut self, id: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, state: (&'static str, Rgba, String), body: Vec<AnyElement>, footer: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("card:{id}");
+        let opened = self.open.contains(&key) || self.focus == id;
+        let k = key.clone();
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .px(px(14.0))
+            .py(px(12.0))
+            .child(div().size(px(32.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(15.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(name.to_string()))
+                    .child(div().text_size(px(11.0)).text_color(c_muted()).child(if state.2.is_empty() { purpose.to_string() } else { state.2.clone() })),
+            )
+            .child(pill(state.0, state.1))
+            .child(small_button(SharedString::from(key), if opened { "Fermer" } else { "Configurer" }, !opened && state.0 == "À configurer").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.open.remove(&k) {
+                    this.open.insert(k.clone());
+                }
+                cx.notify();
+            })));
+        let mut card = div().flex().flex_col().rounded(px(12.0)).bg(c_card()).border(px(0.5)).border_color(rgba(0xffffff14)).child(header);
+        if opened {
+            let n = body.len();
+            card = card
+                .child(div().border_t(px(0.5)).border_color(c_sep()).children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r))))
+                .when_some(footer, |d, f| d.child(div().px(px(14.0)).py(px(10.0)).border_t(px(0.5)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child(f.to_string())));
+        }
+        card.into_any_element()
     }
 
     fn toggle_row(&self, id: &str, title: &str, caption: &str, on: bool, write: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
@@ -452,37 +570,20 @@ impl SettingsWindow {
     fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.settings.clone();
         vec![
-            group(Some("Monsieur"), vec![
-                self.text_row("name", "Nom", "Utilisé par Alfred avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
+            group(Some("Identité"), vec![
+                self.text_row("name", "Surnom", "Comment Alfred s'adresse à vous, avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
                 self.text_row("city", "Ville", "Pour la météo : seule la ville est envoyée.", s.general.home_city.clone(), |s, v| s.general.home_city = v, window, cx),
                 self.text_row("tz", "Fuseau horaire", "Exemple : Europe/Paris.", s.general.timezone.clone(), |s, v| s.general.timezone = v, window, cx),
             ], None),
-            group(Some("Rythme"), vec![
+            group(Some("Rythme de la journée"), vec![
                 self.text_row("brief", "Briefing du matin", "HH:MM. Vide pour le désactiver.", s.general.briefing_time.clone(), |s, v| s.general.briefing_time = v, window, cx),
                 self.stepper_row("qs", "Heures calmes : début", "Seuls les appels urgents passent.", s.general.quiet_start as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_start = v as u8, cx),
                 self.stepper_row("qe", "Heures calmes : fin", "", s.general.quiet_end as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_end = v as u8, cx),
             ], None),
-            group(Some("Cet appareil"), vec![
-                row(
-                    "Ouvrir à l'ouverture de session",
-                    "Alfred est là sans y penser.",
-                    toggle("autostart", crate::autostart::enabled()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = crate::autostart::set(!crate::autostart::enabled()) {
-                            this.toast = Some((e, true));
-                        }
-                        cx.notify();
-                    })),
-                ),
-            ], None),
-            group(Some("Mises à jour"), vec![
-                self.text_row("upd", "Adresse du manifeste", "HTTPS ; seule une mise à jour signée par votre clé est proposée.", s.general.update_url.clone(), |s, v| s.general.update_url = v, window, cx),
-            ], None),
-            group(Some("Présence"), vec![
-                self.stepper_row("away", "Absent après", "Sans activité sur aucun appareil : Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
-            ], None),
-            group(Some("HUD"), vec![
-                self.stepper_row("hide", "Disparition", "Après la fin de la conversation.", s.hud.hide_after_secs as f64, 2.0, 60.0, 1.0, " s", |s, v| s.hud.hide_after_secs = v as u32, cx),
-            ], None),
+            group(Some("Discrétion"), vec![
+                self.stepper_row("ncool", "Entre deux rappels", "Pour un même sujet.", s.antispam.notify_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.notify_cooldown_min = v as u32, cx),
+                self.stepper_row("ccool", "Entre deux appels", "Pour un même sujet.", s.antispam.call_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.call_cooldown_min = v as u32, cx),
+            ], Some("Alfred ne revient sur un même sujet qu'après ce délai, sauf si la situation s'aggrave.")),
         ]
     }
 
@@ -516,10 +617,26 @@ impl SettingsWindow {
                     .into_any_element()
             })
             .collect();
-        let mut out = vec![
-            group(Some("Alfred parle avec"), choices, Some("Claude (abonnement) par défaut. Ajoutez n'importe quel service compatible OpenAI plus bas.")),
-            group(None, vec![self.text_row("vigile", "Modèle du Vigile", "Toujours local : il lit vos mails et votre banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)], None),
-        ];
+        let _ = choices; // le choix « qui sert à quoi » est dans Modèles par besoin
+        let to_models = div()
+            .id("to-models")
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .p(px(12.0))
+            .rounded(px(10.0))
+            .bg(c_card())
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0xffffff0a)))
+            .child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Ici, les fournisseurs disponibles. Pour choisir lequel sert à quoi (conversation, téléphone, nuit…) :"))
+            .child(div().text_size(px(12.0)).text_color(c_accent()).child("Modèles par besoin ›"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Models;
+                cx.notify();
+            }))
+            .into_any_element();
+        let vigile = vec![self.text_row("vigile", "Modèle du Vigile", "Modèle Ollama du noyau ; toujours local : il lit vos mails et votre banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)];
+        let mut out = vec![to_models, self.advanced("vigile", vigile, cx)];
         for (i, p) in s.providers.iter().enumerate() {
             out.push(self.provider_group(i, p, window, cx));
         }
@@ -719,7 +836,8 @@ impl SettingsWindow {
             rows.push(self.secret_row(secrets::mcp_key(&m.name, var), &format!("Valeur de {var}"), window, cx));
         }
         let sensitive = m.sensitive;
-        rows.push(row(
+        let mut adv = Vec::new();
+        adv.push(row(
             "Contenu sensible",
             "Ce qu'il renvoie ne part jamais vers un modèle cloud sans votre accord.",
             toggle(SharedString::from(key("sens")), sensitive).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -730,12 +848,13 @@ impl SettingsWindow {
         let c: Commit = Rc::new(move |this, v| {
             this.edit(|s| if let Some(m) = at(s, i) { m.autonomous_tools = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() })
         });
-        rows.push(row(
+        adv.push(row(
             "Outils sans validation",
             "Les autres outils demandent votre accord.",
             div().w(px(240.0)).child(self.input(&key("auto"), &m.autonomous_tools.join(", "), "search, …", false, c, window, cx)),
         ));
-        let g = group(None, rows, None);
+        let adv = self.advanced(&format!("mcp-{i}"), adv, cx);
+        let g = div().flex().flex_col().gap(px(6.0)).child(group(None, rows, None)).child(adv).into_any_element();
         if self.focus == m.name {
             div().rounded(px(12.0)).border(px(2.0)).border_color(c_accent()).child(g).into_any_element()
         } else {
@@ -744,65 +863,222 @@ impl SettingsWindow {
     }
 
     fn connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.medic.is_none() {
+            self.send(Request::Medic); // états des services
+        }
         let s = self.settings.clone();
         let cal = match s.calendar.source {
             CalendarSource::Auto => "auto",
             CalendarSource::Mac => "mac",
             CalendarSource::Ics => "ics",
         };
-        vec![
-            group(Some("Gmail"), vec![
-                self.text_row("gmail", "Adresse", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
-                self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
-            ], None),
-            group(Some("Agenda"), vec![
-                self.segmented_row("cal", "Source", "", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
-                    s.calendar.source = match v {
-                        "mac" => CalendarSource::Mac,
-                        "ics" => CalendarSource::Ics,
-                        _ => CalendarSource::Auto,
-                    }
-                }, cx),
-                self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
-            ], None),
-            group(Some("Banque"), vec![
-                self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "GoCardless : identifiant", window, cx),
-                self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "GoCardless : clé", window, cx),
-                self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
-                self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
-            ], None),
-            group(Some("Internet"), vec![
-                self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
-                self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
-            ], Some("Recherche sur Internet : Staan en priorité (index européen, données dans l'UE), Brave en secours. La lecture d'une page marche sans clé ; ce qui vient du web demande votre accord avant toute action, et les adresses de la maison sont refusées.")),
-            group(Some("Marchés"), vec![
-                self.text_row("watch", "Valeurs suivies", "Symboles Yahoo séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
-                self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
-            ], Some("Cours de Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent. Pris en compte au prochain démarrage du noyau.")),
-            group(Some("GitHub"), vec![
-                self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
-                self.secret_row(names::GITHUB_TOKEN.into(), "Jeton", window, cx),
-            ], None),
-        ]
+        let secrets = self.secrets.clone();
+        let has = |n: &str| secrets.contains(n);
+        let mut out = Vec::new();
+
+        let body = vec![
+            self.text_row("gmail", "Adresse", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
+            self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
+        ];
+        let st = self.service_state("Gmail", !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD));
+        out.push(self.service_card("gmail", "✉", rgb(0xff453a), "Gmail", "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", st, body, Some("Mot de passe d'application : myaccount.google.com › Sécurité › Mots de passe des applications."), cx));
+
+        let body = vec![
+            self.segmented_row("cal", "Source", "« Mac » lit tous les agendas configurés sur le Mac (iCloud, Google…).", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
+                s.calendar.source = match v {
+                    "mac" => CalendarSource::Mac,
+                    "ics" => CalendarSource::Ics,
+                    _ => CalendarSource::Auto,
+                }
+            }, cx),
+            self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
+        ];
+        let st = self.service_state("Agenda", true);
+        out.push(self.service_card("agenda", "▦", rgb(0xff9f0a), "Agenda", "Rendez-vous à venir et conflits ; lecture seule.", st, body, None, cx));
+
+        let body = vec![
+            self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
+            self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
+            self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
+            self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
+        ];
+        let st = self.service_state("Banque", has(names::GOCARDLESS_SECRET_ID));
+        out.push(self.service_card("banque", "€", rgb(0x30d158), "Banque", "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", st, body, None, cx));
+
+        let body = vec![
+            self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
+            self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
+        ];
+        let st = self.service_state("Internet", true);
+        out.push(self.service_card("internet", "◍", rgb(0x0a84ff), "Internet", "Recherche (Staan, index européen ; Brave en secours) et lecture de pages.", st, body, Some("Ce qui vient du web demande votre accord avant toute action ; les adresses de la maison sont refusées. La lecture de pages marche sans clé."), cx));
+
+        let body = vec![
+            self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
+            self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
+        ];
+        let st = self.service_state("Marchés", !s.markets.watchlist.is_empty());
+        out.push(self.service_card("marches", "↗", rgb(0xbf5af2), "Marchés", "Cours, variation du jour, courbes dans le HUD, alertes.", st, body, Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent. Nouvelle liste prise en compte au prochain démarrage du noyau."), cx));
+
+        let body = vec![
+            self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
+            self.secret_row(names::GITHUB_TOKEN.into(), "Jeton", window, cx),
+        ];
+        let st = self.service_state("GitHub", has(names::GITHUB_TOKEN));
+        out.push(self.service_card("github", "⌥", rgb(0x636366), "GitHub", "Notifications, issues et revues qui vous concernent.", st, body, None, cx));
+
+        out.push(
+            div()
+                .flex()
+                .justify_end()
+                .child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.page = Page::Mcp;
+                    cx.notify();
+                })))
+                .into_any_element(),
+        );
+        out
+    }
+
+    fn nav_item(&self, p: Page, page: Page, cx: &mut Context<Self>) -> AnyElement {
+        let on = p == page;
+        div()
+            .id(SharedString::from(format!("nav-{}", p.title())))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .h(px(30.0))
+            .px(px(8.0))
+            .rounded(px(6.0))
+            .when(on, |d| d.bg(c_accent()))
+            .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff0d))))
+            .cursor_pointer()
+            .child(div().size(px(20.0)).rounded(px(5.0)).bg(p.tint()).flex().items_center().justify_center().text_size(px(11.0)).text_color(rgb(0xffffff)).child(p.glyph()))
+            .child(div().text_size(px(13.0)).child(p.title()))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.page = p;
+                this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
+                if matches!(p, Page::Home | Page::Connectors | Page::Medic) {
+                    this.medic = None; // états à jour
+                }
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn home(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.medic.is_none() {
+            self.send(Request::Medic);
+        }
+        let checks: Vec<Check> = self.local.lock().map(|l| l.clone()).unwrap_or_default().into_iter().chain(self.medic.iter().flat_map(|m| m.checks.clone())).collect();
+        let (ok, warn, down) = checks.iter().fold((0, 0, 0), |(o, w, d), c| match c.health {
+            Health::Ok => (o + 1, w, d),
+            Health::Warn => (o, w + 1, d),
+            Health::Down => (o, w, d + 1),
+            Health::Off => (o, w, d),
+        });
+        let presence = checks.iter().find(|c| c.name == "Présence").map(|c| c.detail.clone()).unwrap_or_default();
+        let version = checks.iter().find(|c| c.name == "Noyau").map(|c| c.detail.split(" · ").next().unwrap_or_default().to_string()).unwrap_or_default();
+        let nickname = self.settings.general.user_name.clone();
+        let hero = div()
+            .flex()
+            .items_center()
+            .gap(px(16.0))
+            .p(px(18.0))
+            .rounded(px(14.0))
+            .bg(c_card())
+            .border(px(0.5))
+            .border_color(rgba(0xffffff14))
+            .child(div().size(px(54.0)).rounded_full().bg(c_accent()).flex().items_center().justify_center().text_size(px(24.0)).text_color(rgb(0xffffff)).child("A"))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(18.0)).font_weight(FontWeight::SEMIBOLD).child(format!("Alfred, au service de {nickname}")))
+                    .child(div().text_size(px(12.0)).text_color(c_muted()).child(if presence.is_empty() { "Connexion au noyau…".to_string() } else { presence }))
+                    .when(!version.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_faint()).child(format!("Noyau {version}")))),
+            )
+            .child(pill(if self.loaded { "Connecté" } else { "Hors ligne" }, if self.loaded { rgb(0x30d158) } else { rgb(0xff453a) }));
+        let health = div()
+            .id("home-health")
+            .flex()
+            .items_center()
+            .gap(px(14.0))
+            .p(px(14.0))
+            .rounded(px(12.0))
+            .bg(c_card())
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0xffffff0a)))
+            .child(div().flex_1().text_size(px(13.0)).child(if down > 0 { format!("{down} service(s) en erreur") } else if warn > 0 { format!("{warn} point(s) à vérifier") } else { "Tout fonctionne".to_string() }))
+            .child(pill(&format!("{ok} ok"), rgb(0x30d158)))
+            .when(warn > 0, |d| d.child(pill(&format!("{warn} à vérifier"), rgb(0xff9f0a))))
+            .when(down > 0, |d| d.child(pill(&format!("{down} en erreur"), rgb(0xff453a))))
+            .child(div().text_size(px(12.0)).text_color(c_muted()).child("Alfred Medic ›"))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Medic;
+                cx.notify();
+            }));
+        let problems: Vec<AnyElement> = checks.iter().filter(|c| matches!(c.health, Health::Down | Health::Warn)).take(5).map(|c| health_row(&c.name, &c.place, c.health, c.latency_ms, &c.detail, Some(c.cloud))).collect();
+        let action = |id: &'static str, label: &'static str, sub: &'static str| {
+            div()
+                .id(id)
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(c_card())
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0xffffff12)))
+                .child(div().text_size(px(13.0)).font_weight(FontWeight::MEDIUM).child(label))
+                .child(div().text_size(px(11.0)).text_color(c_muted()).child(sub))
+        };
+        let actions = div()
+            .flex()
+            .gap(px(10.0))
+            .child(action("qa-talk", "Parler à Alfred", "ou dites « Alfred »").on_click(cx.listener(|this, _: &ClickEvent, _, _| {
+                let _ = this._events.send(HudEvent::Summon);
+            })))
+            .child(action("qa-service", "Ajouter un service", "Gmail, banque, marchés…").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Connectors;
+                cx.notify();
+            })))
+            .child(action("qa-device", "Ajouter un appareil", "un code à saisir").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Devices;
+                this.send(Request::PairCode);
+                cx.notify();
+            })))
+            .child(action("qa-models", "Choisir les modèles", "un modèle par besoin").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Models;
+                cx.notify();
+            })));
+        let mut out = vec![hero.into_any_element(), health.into_any_element()];
+        if !problems.is_empty() {
+            out.push(group(Some("À regarder"), problems, None));
+        }
+        out.push(div().flex().flex_col().gap(px(6.0)).child(div().px(px(4.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child("Raccourcis")).child(actions).into_any_element());
+        out
     }
 
     fn voice(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.settings.clone();
+        let adv = vec![self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx)];
+        let adv = self.advanced("voice", adv, cx);
         vec![
-            group(Some("ElevenLabs"), vec![
-                self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé d'API", window, cx),
-                self.text_row("voice", "Voix", "Identifiant de « Paul K — Deep French Narrator ».", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
-                self.text_row("vmodel", "Modèle", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx),
+            group(Some("Voix d'Alfred"), vec![
+                self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé ElevenLabs", window, cx),
+                self.text_row("voice", "Voix", "Identifiant de la voix ElevenLabs.", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
                 self.stepper_row("gain", "Volume", "", (s.voice.gain * 100.0).round() as f64, 10.0, 100.0, 5.0, " %", |s, v| s.voice.gain = (v / 100.0) as f32, cx),
-            ], None),
-            group(Some("À la maison"), vec![
-                self.toggle_row("wake", "Mot « Alfred »", "Écoute locale du mot d'appel.", s.voice.wake_word, |s, v| s.voice.wake_word = v, cx),
+            ], Some("Seul le texte qu'Alfred prononce part chez ElevenLabs.")),
+            group(Some("Conversation"), vec![
+                self.toggle_row("wake", "Mot « Alfred »", "Écoute locale du mot d'appel sur vos appareils.", s.voice.wake_word, |s, v| s.voice.wake_word = v, cx),
                 self.toggle_row("barge", "Interruption", "Vous coupez Alfred quand il parle (avec un casque).", s.voice.local_barge_in, |s, v| s.voice.local_barge_in = v, cx),
                 self.stepper_row("idle", "Fin de conversation", "Après ce silence.", s.voice.local_idle_secs as f64, 5.0, 120.0, 5.0, " s", |s, v| s.voice.local_idle_secs = v as u32, cx),
-            ], None),
-            group(Some("Reconnaissance au téléphone"), vec![
-                self.toggle_row("stt", "ElevenLabs Scribe", "Réponses plus rapides et meilleure écoute sur la ligne OVH. Votre voix part chez ElevenLabs (sans conservation).", s.voice.stt_after_unlock == SttMode::Elevenlabs, |s, v| s.voice.stt_after_unlock = if v { SttMode::Elevenlabs } else { SttMode::Local }, cx),
-            ], Some("Désactivé, tout est reconnu sur ce Mac (Whisper). La phrase secrète est toujours reconnue en local, et Scribe n'entend que ce qui suit.")),
+                self.stepper_row("hide", "Disparition du HUD", "Après la fin de la conversation.", s.hud.hide_after_secs as f64, 2.0, 60.0, 1.0, " s", |s, v| s.hud.hide_after_secs = v as u32, cx),
+            ], Some("Transcription et fin de parole : Modèles par besoin.")),
+            adv,
         ]
     }
 
@@ -825,6 +1101,9 @@ impl SettingsWindow {
                 self.text_row("debrief", "Débrief quotidien", "HH:MM. Vide pour le désactiver.", s.phone.debrief_time.clone(), |s, v| s.phone.debrief_time = v, window, cx),
                 self.stepper_row("maxmin", "Durée maximale", "", s.phone.max_minutes as f64, 1.0, 60.0, 1.0, " min", |s, v| s.phone.max_minutes = v as u32, cx),
             ], Some("Alfred ne dit rien de personnel avant d'avoir entendu la phrase secrète.")),
+            group(Some("Absence"), vec![
+                self.stepper_row("away", "Absent après", "Sans activité sur aucun de vos appareils, Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
+            ], None),
         ]
     }
 
@@ -1008,7 +1287,7 @@ impl SettingsWindow {
         ]
     }
 
-    fn devices_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn devices_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(devices) = self.devices.clone() else {
             self.send(Request::Devices);
             return vec![loading("Liste des appareils…")];
@@ -1029,7 +1308,17 @@ impl SettingsWindow {
                 }))
             })
             .collect();
-        let mut out = vec![group(Some("Vos appareils"), rows, Some("Chacun a sa propre clé ; « Retirer » la révoque aussitôt."))];
+        let this_device = group(Some("Cet appareil"), vec![row(
+            "Ouvrir à l'ouverture de session",
+            "Alfred est là sans y penser.",
+            toggle("autostart", crate::autostart::enabled()).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if let Err(e) = crate::autostart::set(!crate::autostart::enabled()) {
+                    this.toast = Some((e, true));
+                }
+                cx.notify();
+            })),
+        )], None);
+        let mut out = vec![this_device, group(Some("Vos appareils"), rows, Some("Chacun a sa propre clé ; « Retirer » la révoque aussitôt."))];
         let add = small_button("pair", "Ajouter un appareil…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
             this.send(Request::PairCode);
             cx.notify();
@@ -1041,6 +1330,12 @@ impl SettingsWindow {
                 None => add.into_any_element(),
             }),
         ], None));
+        if self.loaded {
+            let url = self.settings.general.update_url.clone();
+            out.push(group(Some("Mises à jour"), vec![
+                self.text_row("upd", "Adresse du manifeste", "HTTPS ; seule une mise à jour signée par votre clé est proposée.", url, |s, v| s.general.update_url = v, window, cx),
+            ], Some("Le noyau vérifie chaque jour et vous prévient ; l'installation reste votre geste.")));
+        }
         out
     }
 
@@ -1207,12 +1502,31 @@ impl SettingsWindow {
             group(Some("Données sensibles vers le cloud"), vec![
                 self.segmented_row("policy", "Politique", "Mails, banque et outils sensibles.", &[("ask", "Demander"), ("anonymize", "Pseudonymiser")], pol, |s, v| s.brain.sensitive_policy = if v == "anonymize" { SensitivePolicy::Anonymize } else { SensitivePolicy::Ask }, cx),
             ], Some("« Demander » bloque l'envoi jusqu'à votre accord. « Pseudonymiser » remplace noms, adresses et numéros en local avant l'envoi.")),
-            group(Some("Discrétion"), vec![
-                self.stepper_row("ncool", "Entre deux rappels", "Pour un même sujet.", s.antispam.notify_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.notify_cooldown_min = v as u32, cx),
-                self.stepper_row("ccool", "Entre deux appels", "Pour un même sujet.", s.antispam.call_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.call_cooldown_min = v as u32, cx),
-            ], None),
+            div()
+                .id("to-map")
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(c_card())
+                .cursor_pointer()
+                .hover(|d| d.bg(rgba(0xffffff0a)))
+                .child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Ce qui sort de chez vous, service par service :"))
+                .child(div().text_size(px(12.0)).text_color(c_accent()).child("Carte des connexions ›"))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.page = Page::Map;
+                    cx.notify();
+                }))
+                .into_any_element(),
         ]
     }
+}
+
+/// Pastille d'état (« Connecté », « À configurer »…).
+fn pill(text: &str, color: Rgba) -> AnyElement {
+    let bg = Rgba { a: 0.16, ..color };
+    div().px(px(8.0)).py(px(2.0)).rounded_full().bg(bg).text_size(px(11.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(text.to_string()).into_any_element()
 }
 
 /// Ligne d'Alfred Medic : pastille d'état, nom, lieu, latence, détail.
@@ -1380,29 +1694,17 @@ impl Render for SettingsWindow {
             .border_r(px(0.5))
             .border_color(rgba(0x00000066))
             .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
-            .children(Page::ALL.into_iter().filter(|p| matches_query(*p, &query)).map(|p| {
-                let on = p == page;
-                div()
-                    .id(SharedString::from(format!("nav-{}", p.title())))
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .h(px(30.0))
-                    .px(px(8.0))
-                    .rounded(px(6.0))
-                    .when(on, |d| d.bg(c_accent()))
-                    .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff0d))))
-                    .cursor_pointer()
-                    .child(div().size(px(20.0)).rounded(px(5.0)).bg(p.tint()).flex().items_center().justify_center().text_size(px(11.0)).text_color(rgb(0xffffff)).child(p.glyph()))
-                    .child(div().text_size(px(13.0)).child(p.title()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.page = p;
-                        this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
-                        cx.notify();
-                    }))
+            .children(Page::SECTIONS.iter().filter_map(|(title, pages)| {
+                let shown: Vec<Page> = pages.iter().copied().filter(|p| matches_query(*p, &query)).collect();
+                (!shown.is_empty()).then_some((title, shown))
+            }).flat_map(|(title, shown)| {
+                std::iter::once(div().pt(px(10.0)).pb(px(3.0)).px(px(8.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c_faint()).child(title.to_string()).into_any_element())
+                    .chain(shown.into_iter().map(|p| self.nav_item(p, page, cx)))
+                    .collect::<Vec<_>>()
             }));
 
         let groups = match page {
+            Page::Home => self.home(cx),
             Page::General => self.general(window, cx),
             Page::Brain => self.brain(window, cx),
             Page::Mcp => self.mcp(window, cx),
@@ -1413,10 +1715,23 @@ impl Render for SettingsWindow {
             Page::Privacy => self.privacy(cx),
             Page::Models => self.models(cx),
             Page::Map => self.map(cx),
-            Page::Devices => self.devices_page(cx),
+            Page::Devices => self.devices_page(window, cx),
             Page::Medic => self.medic_page(cx),
         };
-        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic) { groups } else { vec![loading("Connexion au noyau…")] };
+        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home) { groups } else { vec![loading("Connexion au noyau…")] };
+        // « ✓ Enregistré » quelques secondes après chaque modification
+        let saved = self.saved_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
+        if saved && !self.saved_timer {
+            self.saved_timer = true;
+            cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                cx.background_executor().timer(std::time::Duration::from_millis(2100)).await;
+                let _ = this.update(cx, |w, cx| {
+                    w.saved_timer = false;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         let toast = self.toast.clone();
         let content = div()
             .flex_1()
@@ -1431,7 +1746,8 @@ impl Render for SettingsWindow {
                     .px(px(28.0))
                     .border_b(px(0.5))
                     .border_color(c_sep())
-                    .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(page.title())),
+                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                    .when(saved, |d| d.child(div().text_size(px(12.0)).text_color(rgb(0x30d158)).child("✓ Enregistré"))),
             )
             .child(
                 div()

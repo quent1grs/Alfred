@@ -5,6 +5,9 @@ on:
     paths: ["core/**", ".github/workflows/rust.yml"]
   pull_request:
     paths: ["core/**"]
+env:
+  # pas d'informations de débogage en CI : des Go de moins sur le disque (limité) des machines GitHub
+  CARGO_PROFILE_DEV_DEBUG: "0"
 jobs:
   build:
     strategy:
@@ -23,6 +26,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: core
+      - name: Place disque (Linux)
+        if: runner.os == 'Linux'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - name: Dépendances système (Linux)
         if: runner.os == 'Linux'
         run: |
