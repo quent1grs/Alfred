@@ -41,6 +41,8 @@ Prérequis de compilation : Rust stable, `cmake` (whisper.cpp, Opus). Linux : vo
 - Mémoire d'Alfred : tables `notes` (faits datés), `transcripts` (24 h au plus) et `episodes` (résumés, 30 jours) de la base chiffrée ; visibles et effaçables dans Réglages > Mémoire d'Alfred. Consolidation chaque nuit à partir de 3 h, par le modèle local.
 - Modèle Smart Turn : `models/smart-turn-v3.2.onnx` (révision et empreinte figées).
 
-En développement (`cargo run`), chaque recompilation change la signature de l'exécutable : macOS redemande l'accès
-au trousseau au lancement suivant (« Toujours autoriser »). `Akastan.app`, signée avec le certificat local, garde
-l'autorisation d'une version à l'autre.
+Trousseau : macOS ne retient « Toujours autoriser » d'une compilation à l'autre que pour une signature Apple (avec
+identifiant d'équipe). Avec le certificat local, chaque nouvel exécutable redemande le mot de passe une fois :
+au quotidien, lancer `Akastan.app` (une demande par nouvelle version) plutôt que `cargo run`. Pour ne plus rien
+demander du tout : certificat gratuit « Apple Development » (Xcode, identifiant Apple), puis
+`signing-identity` dans `crates/akastan/Cargo.toml`.

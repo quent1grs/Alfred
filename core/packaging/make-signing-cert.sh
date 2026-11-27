@@ -1,9 +1,9 @@
 #!/bin/sh
 # Crée, une seule fois, un certificat de signature local « Akastan » dans le trousseau de session.
 #
-# Pourquoi : macOS lie l'accès au trousseau (« Toujours autoriser ») à la signature de l'application. Sans
-# signature stable, chaque nouvelle version redemande l'accès. Signée avec ce certificat, Akastan.app garde
-# l'autorisation d'une version à l'autre. Le certificat ne sert qu'à ce Mac (il n'est pas reconnu par Apple).
+# Pourquoi : Akastan.app est signée avec une identité stable (droits micro et agenda sous le runtime renforcé).
+# Limite : sans identifiant d'équipe Apple, le trousseau redemande l'accès à chaque nouvelle version (une fois).
+# Le certificat ne sert qu'à ce Mac (il n'est pas reconnu par Apple).
 #
 # Usage : sh packaging/make-signing-cert.sh
 set -eu
