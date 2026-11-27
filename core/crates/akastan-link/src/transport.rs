@@ -208,8 +208,9 @@ pub fn server(identity: &Identity, addr: SocketAddr) -> Result<quinn::Endpoint> 
     quinn::Endpoint::server(cfg, addr).map_err(io)
 }
 
-/// Connexion d'un client au noyau.
-pub async fn connect(identity: &Identity, addr: SocketAddr, expect: Expect) -> Result<quinn::Connection> {
+/// Connexion d'un client au noyau. Le point d'accès (`Endpoint`) est rendu avec la connexion et doit vivre aussi
+/// longtemps qu'elle : sans lui, plus rien n'est reçu (ni messages, ni maintien de la liaison).
+pub async fn connect(identity: &Identity, addr: SocketAddr, expect: Expect) -> Result<(quinn::Endpoint, quinn::Connection)> {
     let verifier = Arc::new(CoreVerifier { expect, algs: algorithms() });
     let mut tls = rustls::ClientConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
@@ -228,7 +229,7 @@ pub async fn connect(identity: &Identity, addr: SocketAddr, expect: Expect) -> R
     let conn = ep.connect(addr, "akastan").map_err(io)?.await.map_err(|e| {
         if e.to_string().contains("empreinte") { LinkError::WrongCore } else { io(e) }
     })?;
-    Ok(conn)
+    Ok((ep, conn))
 }
 
 /// Empreinte du certificat présenté par l'autre bout.
@@ -317,7 +318,7 @@ mod tests {
         let wrong = connect(&device, addr, Expect::Pinned("00".repeat(32))).await;
         assert!(wrong.is_err());
         // appairage par début d'empreinte, puis échange
-        let conn = connect(&device, addr, Expect::Prefix(short_fingerprint(&core.fingerprint()))).await.unwrap();
+        let (_ep, conn) = connect(&device, addr, Expect::Prefix(short_fingerprint(&core.fingerprint()))).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         send(&mut tx, &ToCore::Hello { version: 1, device: "test".into(), platform: "macos".into() }).await.unwrap();
         let r: ToClient = recv(&mut rx).await.unwrap().unwrap();

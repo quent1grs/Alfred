@@ -64,7 +64,7 @@ impl Device {
     pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice) -> Result<String, String> {
         let addr: SocketAddr = tokio::net::lookup_host(core).await.map_err(|e| format!("adresse du noyau : {e}"))?.next().ok_or("adresse du noyau introuvable")?;
         let (_, prefix) = transport::parse_pairing_code(code).ok_or("code invalide (6 chiffres, un tiret, 8 caractères)")?;
-        let conn = transport::connect(&self.identity, addr, Expect::Prefix(prefix)).await.map_err(|e| match e {
+        let (_endpoint, conn) = transport::connect(&self.identity, addr, Expect::Prefix(prefix)).await.map_err(|e| match e {
             akastan_link::LinkError::WrongCore => "Ce n'est pas le noyau du code : vérifiez l'adresse (ou une interception sur le réseau).".to_string(),
             other => format!("noyau injoignable : {other}"),
         })?;
@@ -189,7 +189,7 @@ impl Device {
             };
             let t0 = Instant::now();
             match transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone())).await {
-                Ok(conn) => {
+                Ok((_endpoint, conn)) => {
                     backoff = Duration::from_secs(1);
                     local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), cfg.core.clone());
                     self.session(conn).await;
@@ -262,6 +262,7 @@ impl Device {
                 apply_listening(&settings, &flags);
             }
         });
+        tracing::info!("liaison avec le noyau établie");
         loop {
             match transport::recv::<ToClient>(&mut recv).await {
                 Ok(Some(ToClient::Hud(cmd))) => {
@@ -282,7 +283,14 @@ impl Device {
                     self.remote.resolve(id, result);
                 }
                 Ok(Some(_)) => {}
-                Ok(None) | Err(_) => break,
+                Ok(None) => {
+                    tracing::warn!(raison = ?conn.close_reason(), "liaison fermée par le noyau");
+                    break;
+                }
+                Err(e) => {
+                    tracing::warn!(erreur = %e, raison = ?conn.close_reason(), "liaison interrompue");
+                    break;
+                }
             }
         }
         writer.abort();
