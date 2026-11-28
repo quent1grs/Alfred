@@ -92,6 +92,7 @@ pub struct Mic {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     /// Branché sur l'unité d'annulation d'écho du haut-parleur.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     echo: bool,
 }
 
