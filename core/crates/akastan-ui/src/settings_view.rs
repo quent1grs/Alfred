@@ -964,38 +964,71 @@ impl SettingsWindow {
         row(title, caption, div().w(px(280.0)).child(input))
     }
 
-    /// Carte d'une connexion : pictogramme, nom, rôle (ou état détaillé), pastille d'état, « Configurer ».
+    /// Fiche d'une connexion : pictogramme, nom, pastille d'état, rôle et infos du moment (une ligne chacune).
+    /// Toute la fiche est cliquable : elle ouvre la fenêtre de réglage de ce service, enregistrée à part.
     #[allow(clippy::too_many_arguments)]
-    fn connection_card(&mut self, key: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
-        let primary = state.0 == "À configurer";
+    fn connection_card(&mut self, key: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
+        let mut lines: Vec<String> = info.into_iter().filter(|l| !l.is_empty()).collect();
+        if !state.2.is_empty() && !lines.contains(&state.2) {
+            lines.push(state.2.clone());
+        }
+        let todo = state.0 == "À configurer";
         div()
-            .w_full()
+            .id(SharedString::from(format!("card-{key}")))
+            .flex_1()
+            .min_w_0()
+            .h(px(150.0))
             .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(12.0))
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(14.0))
             .rounded(px(12.0))
             .bg(c_card())
             .border(px(0.5))
             .border_color(rgba(0xffffff14))
-            .child(div().flex_none().size(px(34.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(16.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
+            .cursor_pointer()
+            .hover(|d| d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff33)))
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(div().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
-                    .child(div().text_size(px(11.0)).text_color(c_muted()).child(if state.2.is_empty() { purpose.to_string() } else { state.2.clone() })),
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_none().size(px(32.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(15.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
+                    .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
+                    .child(div().flex_none().child(pill(state.0, state.1))),
             )
-            .child(div().flex_none().child(pill(state.0, state.1)))
-            .child(div().flex_none().child(small_button(SharedString::from(format!("cfg-{key}")), "Configurer", primary).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .child(div().text_size(px(11.0)).text_color(c_muted()).line_clamp(2).child(purpose.to_string()))
+            .child(div().flex_1())
+            .children(lines.into_iter().take(2).map(|l| div().text_size(px(11.0)).text_color(c_text()).truncate().child(l)))
+            .child(div().text_size(px(11.0)).text_color(c_accent()).child(if todo { "Configurer ›" } else { "Régler ›" }))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.open_dialog(dialog.clone());
                 cx.notify();
-            }))))
+            }))
             .into_any_element()
+    }
+
+    /// Infos du moment d'un service intégré (sans secret).
+    fn service_info(&self, id: &str) -> Vec<String> {
+        let s = &self.draft;
+        let has = |n: &str| self.secrets.contains(n);
+        match id {
+            "gmail" => vec![if s.mail.gmail_address.is_empty() { "Aucune adresse".into() } else { s.mail.gmail_address.clone() }],
+            "agenda" => vec![match s.calendar.source {
+                CalendarSource::Mac => "Agendas du Mac".into(),
+                CalendarSource::Ics => "Adresse iCal".into(),
+                CalendarSource::Auto if has(names::CALENDAR_ICS_URL) => "Automatique · adresse iCal".into(),
+                CalendarSource::Auto => "Automatique · agendas du Mac s'ils sont autorisés".into(),
+            }],
+            "banque" => vec![format!("{} compte(s) · alerte sous {:.0} €", s.bank.account_ids.len(), s.finance.treasury_threshold)],
+            "internet" => {
+                let e: Vec<String> = self.engines_view().into_iter().filter(|e| e.enabled).map(|e| e.label).collect();
+                vec![if e.is_empty() { "Lecture de pages seulement".into() } else { format!("Moteurs : {}", e.join(" › ")) }]
+            }
+            "marches" => vec![if s.markets.watchlist.is_empty() { "Aucune valeur suivie".into() } else { format!("{} · alerte à {} %", s.markets.watchlist.iter().take(4).cloned().collect::<Vec<_>>().join(", "), s.markets.alert_pct) }],
+            "github" => vec![if s.github.login.is_empty() { "Aucun compte".into() } else { format!("@{}", s.github.login) }],
+            _ => Vec::new(),
+        }
     }
 
     fn toggle_row(&self, id: &str, title: &str, caption: &str, on: bool, write: fn(&mut Settings, bool), cx: &mut Context<Self>) -> AnyElement {
@@ -1134,6 +1167,7 @@ impl SettingsWindow {
             .into_any_element();
         let vigile = vec![self.text_row("vigile", "Modèle du Vigile", "Modèle Ollama du noyau ; toujours local : il lit vos mails et votre banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)];
         let mut out = vec![to_models, self.advanced("vigile", vigile, cx)];
+        let mut cards = Vec::new();
         for (i, p) in s.providers.iter().enumerate() {
             let kind = match p.kind {
                 ProviderKind::ClaudeCli => "Abonnement Claude",
@@ -1146,8 +1180,9 @@ impl SettingsWindow {
                 _ => true,
             };
             let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", rgb(0x30d158), String::new()) } else { ("Clé manquante", rgb(0xff9f0a), String::new()) };
-            out.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, &format!("{kind} · {}", p.model), st, Dialog::Provider(i), cx));
+            cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), cx));
         }
+        out.extend(tiles(cards));
         out.push(
             div()
                 .flex()
@@ -1241,15 +1276,18 @@ impl SettingsWindow {
         if servers.is_empty() {
             out.push(group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun serveur. Un serveur MCP donne de nouveaux outils à Alfred (Notion, agenda d'équipe, domotique…).").into_any_element()], None));
         }
+        let mut cards = Vec::new();
         for (i, m) in servers.iter().enumerate() {
             let target = match &m.transport {
                 McpTransport::Http { url, .. } => url.clone(),
                 McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
             };
             let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
-            let st = if st.2.is_empty() || st.2.starts_with("activé") { (st.0, st.1, target) } else { st };
-            out.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, "", st, Dialog::Mcp(i), cx));
+            let st = if st.2.starts_with("activé") { (st.0, st.1, String::new()) } else { st };
+            let kind = if matches!(m.transport, McpTransport::Http { .. }) { "Serveur distant" } else { "Programme local" };
+            cards.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, kind, vec![target], st, Dialog::Mcp(i), cx));
         }
+        out.extend(tiles(cards));
         let add = |http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
@@ -1384,11 +1422,14 @@ impl SettingsWindow {
         if self.medic.is_none() {
             self.send(Request::Medic); // états des services
         }
-        let mut out = Vec::new();
+        let mut cards = Vec::new();
         for (id, title, glyph, tint, purpose, medic, _) in SERVICES {
             let st = self.service_state(medic, self.service_configured(id));
-            out.push(self.connection_card(id, glyph, rgb(tint), title, purpose, st, Dialog::Service(id), cx));
+            let info = self.service_info(id);
+            cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
         }
+        let mut out = vec![div().px(px(4.0)).text_size(px(12.0)).text_color(c_muted()).child("Cliquez sur un service pour le régler : chacun s'enregistre à part.").into_any_element()];
+        out.extend(tiles(cards));
         out.push(
             div()
                 .flex()
@@ -2184,6 +2225,17 @@ impl SettingsWindow {
                 .into_any_element(),
         ]
     }
+}
+
+/// Fiches deux par ligne.
+fn tiles(cards: Vec<AnyElement>) -> Vec<AnyElement> {
+    let mut out = Vec::new();
+    let mut it = cards.into_iter();
+    while let Some(a) = it.next() {
+        let b = it.next().unwrap_or_else(|| div().flex_1().into_any_element());
+        out.push(div().w_full().flex().gap(px(12.0)).child(a).child(b).into_any_element());
+    }
+    out
 }
 
 /// Pastille d'état (« Connecté », « À configurer »…).
