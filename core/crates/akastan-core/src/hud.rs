@@ -402,22 +402,31 @@ pub fn demo_cards() -> Vec<Card> {
 pub fn demo_surfaces() -> Vec<UiMessage> {
     let in_10 = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
     let msgs = serde_json::json!([
-        {"version": "1.0", "createSurface": {"surfaceId": "trajet", "hud": {"zone": "centre", "largeur": 620, "importance": "important"},
+        {"version": "1.0", "createSurface": {"surfaceId": "trajet", "hud": {"zone": "centre", "largeur": 640, "importance": "important"},
+            "dataModel": {"trace": [[45.7578, 4.8320], [45.7590, 4.8352], [45.7604, 4.8386], [45.7611, 4.8431], [45.7617, 4.8490], [45.7609, 4.8540], [45.7604, 4.8592]]},
             "components": [
-                {"id": "root", "component": "Column", "children": ["titre", "toile", "legende"]},
-                {"id": "titre", "component": "Text", "text": "Votre trajet de demain", "variant": "h2"},
-                {"id": "toile", "component": "Canvas", "height": 200, "animate": true, "shapes": [
-                    {"type": "circle", "center": [10, 60], "radius": 3, "fill": "accent", "color": "accent"},
-                    {"type": "text", "at": [10, 85], "text": "Maison", "align": "center", "color": "muted"},
-                    {"type": "arrow", "from": [14, 60], "to": [46, 30], "color": "accent", "width": 2},
-                    {"type": "circle", "center": [50, 30], "radius": 3, "fill": "orange", "color": "orange"},
-                    {"type": "text", "at": [50, 10], "text": "Part-Dieu · 8 h 12", "align": "center", "color": "orange"},
-                    {"type": "arrow", "from": [54, 30], "to": [86, 60], "color": "accent", "width": 2},
-                    {"type": "rect", "at": [86, 52], "size": [8, 16], "color": "green", "fill": "green", "radius": 3},
-                    {"type": "text", "at": [90, 85], "text": "Bureau · 8 h 40", "align": "center", "color": "green"},
-                    {"type": "line", "from": [5, 95], "to": [95, 95], "color": "muted", "width": 1, "dashed": true}
+                {"id": "root", "component": "Column", "children": ["entete", "carte", "pied"]},
+                {"id": "entete", "component": "Row", "justify": "spaceBetween", "children": ["titre", "duree"]},
+                {"id": "titre", "component": "Text", "text": "Trajet à vélo", "variant": "label"},
+                {"id": "duree", "component": "Badge", "text": "15 min · 2,6 km", "tone": "accent"},
+                {"id": "carte", "component": "Map", "height": 340, "route": {"@path": "/trace"}, "markers": [
+                    {"at": [45.7578, 4.8320], "label": "Bellecour", "color": "accent"},
+                    {"at": [45.7604, 4.8592], "label": "Part-Dieu", "color": "green"}
                 ]},
-                {"id": "legende", "component": "Text", "text": "Partez à 7 h 55 : le TER de 8 h 12 est à l'heure.", "variant": "caption"}
+                {"id": "pied", "component": "Text", "text": "Place Bellecour → Gare Part-Dieu", "variant": "caption"}
+            ]}},
+        {"version": "1.0", "createSurface": {"surfaceId": "schema", "hud": {"zone": "bas_droite", "largeur": 340},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["t", "toile"]},
+                {"id": "t", "component": "Text", "text": "Budget du mois", "variant": "label"},
+                {"id": "toile", "component": "Canvas", "height": 130, "animate": true, "shapes": [
+                    {"type": "rect", "at": [5, 20], "size": [55, 22], "fill": "accent", "radius": 4},
+                    {"type": "text", "at": [8, 31], "text": "Dépensé 1 240 €", "size": 12},
+                    {"type": "rect", "at": [5, 58], "size": [90, 22], "color": "muted", "radius": 4},
+                    {"type": "text", "at": [8, 69], "text": "Budget 2 000 €", "size": 12, "color": "muted"},
+                    {"type": "arrow", "from": [62, 31], "to": [92, 31], "color": "green"},
+                    {"type": "text", "at": [80, 12], "text": "760 € restants", "size": 11, "color": "green", "align": "center"}
+                ]}
             ]}},
         {"version": "1.0", "createSurface": {"surfaceId": "cac", "hud": {"zone": "gauche"},
             "dataModel": {"cours": 7432.18, "pts": [7390, 7402, 7380, 7415, 7428, 7420, 7432]},
@@ -502,7 +511,7 @@ mod tests {
     #[test]
     fn demo_surfaces_parse() {
         let d = demo_surfaces();
-        assert_eq!(d.len(), 4);
+        assert_eq!(d.len(), 5);
         for m in d {
             let UiMessage::Create { surface } = m else { panic!() };
             assert!(surface.component("root").is_some());

@@ -868,6 +868,7 @@ impl SettingsWindow {
             group(Some("Identité"), vec![
                 self.text_row("name", "Surnom", "Comment Alfred s'adresse à vous, avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
                 self.text_row("city", "Ville", "Pour la météo : seule la ville est envoyée.", s.general.home_city.clone(), |s, v| s.general.home_city = v, window, cx),
+                self.text_row("address", "Adresse", "Départ des trajets : envoyée à OpenStreetMap seulement quand vous demandez un trajet.", s.general.home_address.clone(), |s, v| s.general.home_address = v, window, cx),
                 self.text_row("tz", "Fuseau horaire", "Exemple : Europe/Paris.", s.general.timezone.clone(), |s, v| s.general.timezone = v, window, cx),
             ], None),
             group(Some("Rythme de la journée"), vec![

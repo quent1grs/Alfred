@@ -232,6 +232,60 @@ pub async fn reminders_card(r: &Reminders, tz: chrono_tz::Tz) -> Option<Card> {
     Some(Card::new("rappels", CardKind::Task, "Rappels et alarmes").meta(format!("{}", list.len())).rows(rows))
 }
 
+/// Surface « trajet » : la carte réelle, le tracé, le départ et l'arrivée, durée et distance.
+pub fn route_surface(r: &akastan_connectors::route::Route) -> Option<akastan_core::ui::UiMessage> {
+    use akastan_connectors::route::duration_fr;
+    let km = r.meters / 1000.0;
+    let dist = if km >= 10.0 { format!("{km:.0} km") } else { format!("{km:.1} km").replace('.', ",") };
+    let msg = json!({"version": "1.0", "createSurface": {"surfaceId": "trajet", "hud": {"zone": "centre", "largeur": 640, "importance": "important"},
+        "dataModel": {"trace": r.path},
+        "components": [
+            {"id": "root", "component": "Column", "children": ["entete", "carte", "pied"]},
+            {"id": "entete", "component": "Row", "justify": "spaceBetween", "children": ["titre", "duree"]},
+            {"id": "titre", "component": "Text", "text": format!("Trajet {}", r.mode.label()), "variant": "label"},
+            {"id": "duree", "component": "Badge", "text": format!("{} · {dist}", duration_fr(r.seconds)), "tone": "accent"},
+            {"id": "carte", "component": "Map", "height": 340, "route": {"@path": "/trace"}, "markers": [
+                {"at": r.from.at, "label": r.from.name.split(", ").next().unwrap_or_default(), "color": "accent"},
+                {"at": r.to.at, "label": r.to.name.split(", ").next().unwrap_or_default(), "color": "green"}
+            ]},
+            {"id": "pied", "component": "Text", "text": format!("{} → {}", r.from.name, r.to.name), "variant": "caption"}
+        ]}});
+    akastan_core::ui::UiMessage::from_a2ui(&msg).ok()
+}
+
+fn route_action(http: reqwest::Client, settings: Arc<RwLock<Settings>>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
+    let router = Arc::new(akastan_connectors::route::Router::new(http));
+    ActionSpec::new(
+        "trajet.afficher",
+        "Calcule un trajet (voiture, vélo ou à pied ; pas les transports en commun) et l'affiche sur le HUD avec une vraie carte. Sans départ : de chez Monsieur. Renvoie durée et distance à annoncer.",
+        json!({"type": "object", "required": ["arrivee"], "properties": {
+            "arrivee": {"type": "string", "description": "adresse ou lieu, avec la ville"},
+            "depart": {"type": "string", "description": "facultatif"},
+            "mode": {"type": "string", "enum": ["voiture", "velo", "pied"]}
+        }}),
+        move |p: Value| {
+            let (router, settings, hud) = (router.clone(), settings.clone(), hud.clone());
+            async move {
+                let home = {
+                    let s = settings.read().await;
+                    if s.general.home_address.trim().is_empty() { s.general.home_city.clone() } else { s.general.home_address.clone() }
+                };
+                let from = p["depart"].as_str().filter(|d| !d.trim().is_empty()).map(String::from).unwrap_or(home);
+                if from.trim().is_empty() {
+                    return Err(akastan_core::error::Error::InvalidParams("point de départ inconnu : demandez-le à Monsieur, ou il peut renseigner son adresse dans Réglages > Vous".into()));
+                }
+                let mode = akastan_connectors::route::Mode::parse(p["mode"].as_str().unwrap_or("voiture"));
+                let r = router.route(&from, p["arrivee"].as_str().unwrap_or_default(), mode).await.map_err(|e| akastan_core::error::Error::InvalidParams(e.to_string()))?;
+                if let Some(m) = route_surface(&r) {
+                    let _ = hud.send(HudCommand::Ui(m));
+                }
+                Ok(json!({"ok": true, "duree": akastan_connectors::route::duration_fr(r.seconds), "distance_km": (r.meters / 100.0).round() / 10.0, "depart": r.from.name, "arrivee": r.to.name, "mode": r.mode.label(), "affiche": "carte au centre du HUD (surface « trajet »)"}))
+            }
+        },
+    )
+    .read_only()
+}
+
 fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>>, hud: &mpsc::UnboundedSender<HudCommand>) -> Vec<ActionSpec> {
     let (d1, d2, d3, r) = (db.clone(), db.clone(), db.clone(), reminders.clone());
     let (r2, r3, r4) = (reminders.clone(), reminders.clone(), reminders.clone());
@@ -440,6 +494,7 @@ impl Engine {
         for a in tasks_actions(&db, &reminders, &settings, &hud) {
             registry.register(a)?;
         }
+        registry.register(route_action(http.clone(), settings.clone(), hud.clone()))?;
         let notes = Notes::new(db.clone());
         let journal = Journal::new(db.clone());
         for a in notes.actions() {

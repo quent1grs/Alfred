@@ -45,6 +45,8 @@ struct R<'a> {
     s: &'a Surface,
     events: Option<UnboundedSender<HudEvent>>,
     nodes: Cell<usize>,
+    /// Largeur intérieure du cadre (cartes).
+    width: f32,
 }
 
 fn key(s: &Surface, id: &str, base: &str, what: &str) -> SharedString {
@@ -257,9 +259,118 @@ impl R<'_> {
                     .into_any_element()
             }
             Kind::Canvas { height, shapes, animate } => canvas_el(Arc::new(shapes.clone()), height.unwrap_or(220.0), *animate, key(self.s, id, base, "canvas")),
+            Kind::Map { center, zoom, markers, route, height } => {
+                let path = ui::geo_path(route, sc);
+                let marks: Vec<(f64, f64, Rgba, String)> = markers.iter().map(|m| (m.at[0], m.at[1], color(m.color.as_deref().or(Some("accent"))), m.label.clone())).collect();
+                map_el(*center, *zoom, &path, &marks, self.width as f64, height.unwrap_or(300.0) as f64)
+            }
             Kind::Unsupported => div().into_any_element(),
         }
     }
+}
+
+/// Carte réelle : tuiles, tracé, repères et leurs noms, attribution.
+fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: &[(f64, f64, Rgba, String)], w: f64, h: f64) -> AnyElement {
+    use crate::tiles;
+    let mut pts: Vec<[f64; 2]> = path.to_vec();
+    pts.extend(marks.iter().map(|m| [m.0, m.1]));
+    let (z, c) = match (center, zoom) {
+        (Some(c), z) => {
+            let z = z.unwrap_or(14);
+            (z, tiles::project(c[0], c[1], z))
+        }
+        (None, Some(z)) if !pts.is_empty() => {
+            let lat = pts.iter().map(|p| p[0]).sum::<f64>() / pts.len() as f64;
+            let lon = pts.iter().map(|p| p[1]).sum::<f64>() / pts.len() as f64;
+            (z, tiles::project(lat, lon, z))
+        }
+        _ => tiles::fit(&pts, w, h),
+    };
+    let (left, top) = (c.0 - w / 2.0, c.1 - h / 2.0);
+    let n = 2u32.pow(z as u32) as i64;
+    let mut layer = div().absolute().inset_0();
+    let (tx0, tx1) = ((left / tiles::SIZE).floor() as i64, ((left + w) / tiles::SIZE).floor() as i64);
+    let (ty0, ty1) = ((top / tiles::SIZE).floor() as i64, ((top + h) / tiles::SIZE).floor() as i64);
+    for ty in ty0.max(0)..=ty1.min(n - 1) {
+        for tx in tx0..=tx1 {
+            let x = tx.rem_euclid(n) as u32;
+            if let Some(image) = tiles::get(z, x, ty as u32) {
+                layer = layer.child(
+                    gpui_kit::img(image)
+                        .absolute()
+                        .left(px((tx as f64 * tiles::SIZE - left) as f32))
+                        .top(px((ty as f64 * tiles::SIZE - top) as f32))
+                        .w(px(tiles::SIZE as f32))
+                        .h(px(tiles::SIZE as f32)),
+                );
+            }
+        }
+    }
+    let to_local = |lat: f64, lon: f64| {
+        let (x, y) = tiles::project(lat, lon, z);
+        ((x - left) as f32, (y - top) as f32)
+    };
+    let line: Vec<(f32, f32)> = path.iter().map(|p| to_local(p[0], p[1])).collect();
+    let dots: Vec<(f32, f32, Rgba)> = marks.iter().map(|m| {
+        let (x, y) = to_local(m.0, m.1);
+        (x, y, m.2)
+    }).collect();
+    let overlay = canvas(move |_, _, _| (), move |b: Bounds<Pixels>, _, window, _| {
+        let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
+        let p = |q: (f32, f32)| point(px(ox + q.0), px(oy + q.1));
+        if line.len() >= 2 {
+            for (wd, col) in [(7.0, rgba(0x000000a0)), (4.0, theme::accent())] {
+                let mut pb = PathBuilder::stroke(px(wd));
+                pb.move_to(p(line[0]));
+                line[1..].iter().for_each(|q| pb.line_to(p(*q)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, col);
+                }
+            }
+        }
+        for (x, y, col) in &dots {
+            let ctr = p((*x, *y));
+            for (r, fill) in [(8.0f32, rgba(0xffffffff)), (5.5, *col)] {
+                let mut pb = PathBuilder::fill();
+                pb.move_to(point(ctr.x - px(r), ctr.y));
+                pb.arc_to(point(px(r), px(r)), px(0.0), false, true, point(ctr.x + px(r), ctr.y));
+                pb.arc_to(point(px(r), px(r)), px(0.0), false, true, point(ctr.x - px(r), ctr.y));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, fill);
+                }
+            }
+        }
+    })
+    .absolute()
+    .inset_0();
+    let labels = marks.iter().filter(|m| !m.3.is_empty()).map(|m| {
+        let (x, y) = to_local(m.0, m.1);
+        div()
+            .absolute()
+            .left(px(x + 11.0))
+            .top(px(y - 10.0))
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .bg(rgba(0x1c1c20e0))
+            .border(px(0.5))
+            .border_color(theme::border())
+            .text_size(px(11.0))
+            .whitespace_nowrap()
+            .child(m.3.clone())
+    });
+    div()
+        .relative()
+        .w(px(w as f32))
+        .h(px(h as f32))
+        .overflow_hidden()
+        .rounded(px(theme::RADIUS))
+        .bg(rgba(0x1b1c1fff))
+        .child(layer)
+        .child(overlay)
+        .children(labels.collect::<Vec<_>>())
+        .child(div().absolute().bottom(px(3.0)).right(px(6.0)).text_size(px(9.0)).text_color(theme::faint()).child(tiles::ATTRIBUTION))
+        .into_any_element()
 }
 
 fn justify_row(d: gpui_kit::Div, j: Option<&str>) -> gpui_kit::Div {
@@ -465,7 +576,7 @@ const RED: u32 = 0xff453aff;
 
 /// Une surface dans son cadre (verre, liseré selon l'importance).
 pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0) };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 32.0 };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let content = r.node(root, "", 0);
     let frame = hud_view::glass()
@@ -537,6 +648,7 @@ pub fn estimate_height(s: &Surface) -> f32 {
             Kind::Progress { .. } => 26.0,
             Kind::Countdown { .. } => 60.0,
             Kind::Canvas { height, .. } => height.unwrap_or(220.0),
+            Kind::Map { height, .. } => height.unwrap_or(300.0),
             Kind::Unsupported => 0.0,
         }
     }
@@ -585,7 +697,7 @@ impl Render for SurfaceWindow {
 
 /// Le cadre remplit la fenêtre (surface cliquable).
 fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0) };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 32.0 };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let border = match s.place.importance {
         Importance::Info => theme::border(),

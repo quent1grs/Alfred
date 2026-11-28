@@ -246,6 +246,28 @@ impl Shape {
     }
 }
 
+/// Repère d'une carte.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Marker {
+    pub at: [f64; 2],
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+fn valid_geo(p: &[f64; 2]) -> bool {
+    p[0].is_finite() && p[1].is_finite() && p[0].abs() <= 85.0 && p[1].abs() <= 180.0
+}
+
+/// Tracé d'une carte : points `[lat, lon]` valides, 400 au plus.
+pub fn geo_path(v: &Value, s: Scope) -> Vec<[f64; 2]> {
+    resolve(v, s)
+        .as_array()
+        .map(|a| a.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?])).filter(valid_geo).take(400).collect())
+        .unwrap_or_default()
+}
+
 /// Types de composants : catalogue de base d'A2UI (sous-ensemble) et catalogue du HUD.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "component")]
@@ -348,6 +370,21 @@ pub enum Kind {
         #[serde(default)]
         animate: bool,
     },
+    /// Carte réelle (tuiles OpenStreetMap) : centre et zoom, ou cadrage automatique sur les marqueurs et le tracé.
+    /// Coordonnées `[latitude, longitude]`.
+    Map {
+        #[serde(default)]
+        center: Option<[f64; 2]>,
+        #[serde(default)]
+        zoom: Option<u8>,
+        #[serde(default)]
+        markers: Vec<Marker>,
+        /// Tracé : liste de `[lat, lon]`, ou liaison au modèle.
+        #[serde(default)]
+        route: Value,
+        #[serde(default)]
+        height: Option<f32>,
+    },
     /// Composant inconnu ou d'un autre catalogue : ignoré à l'affichage.
     #[serde(other)]
     Unsupported,
@@ -402,6 +439,15 @@ impl Component {
                 *height = height.filter(|h| h.is_finite()).map(|h| h.clamp(40.0, 900.0));
                 shapes.truncate(MAX_SHAPES);
                 shapes.iter_mut().for_each(Shape::sanitize);
+            }
+            Kind::Map { center, zoom, markers, route, height } => {
+                *center = center.filter(valid_geo);
+                *zoom = zoom.map(|z| z.clamp(2, 18));
+                markers.truncate(24);
+                markers.retain(|m| valid_geo(&m.at));
+                markers.iter_mut().for_each(|m| m.label = clip(&m.label, 60));
+                clip_value(route, 0);
+                *height = height.filter(|h| h.is_finite()).map(|h| h.clamp(120.0, 900.0));
             }
             Kind::Card { .. } | Kind::Divider { .. } | Kind::Unsupported => {}
         }

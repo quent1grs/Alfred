@@ -77,6 +77,8 @@ pub struct General {
     pub timezone: String,
     /// Ville pour la météo (seule la ville est envoyée à Open-Meteo).
     pub home_city: String,
+    /// Point de départ des trajets (envoyé à OpenStreetMap seulement au calcul d'un trajet ; vide = la ville).
+    pub home_address: String,
     /// Heures calmes : seules les alertes d'appel passent.
     pub quiet_start: u8,
     pub quiet_end: u8,
@@ -94,6 +96,7 @@ impl Default for General {
             user_name: "Monsieur".into(),
             timezone: "Europe/Paris".into(),
             home_city: String::new(),
+            home_address: String::new(),
             quiet_start: 23,
             quiet_end: 7,
             briefing_time: "07:30".into(),

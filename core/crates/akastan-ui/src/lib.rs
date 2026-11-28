@@ -13,6 +13,7 @@ mod native;
 mod onboarding;
 pub mod settings_view;
 mod surface_view;
+mod tiles;
 mod theme;
 mod tray;
 
@@ -169,6 +170,12 @@ impl Ui {
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
     fn tick(&mut self, cx: &mut App) {
+        if tiles::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            self.hud_view.update(cx, |_, cx| cx.notify());
+            for (w, _) in self.surface_windows.values() {
+                let _ = w.update(cx, |_, _, cx| cx.notify());
+            }
+        }
         let before = self.hud_view.read(cx).state.surfaces.len();
         let changed = self.hud_view.update(cx, |v, cx| {
             let c = v.state.tick(std::time::Instant::now());
