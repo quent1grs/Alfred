@@ -239,3 +239,27 @@ Reste : essais avec Monsieur (interface, conversation complète, présence, mém
   publique sans clé, non officielle).
 - Pas d'onglet « API » : tout autre service passe par un connecteur MCP (distant de préférence).
 - Correctif : après « terminer », plus aucun texte du cerveau n'est dit (Alfred répétait son adieu).
+
+
+## 17. HUD composé par Alfred, alarmes en main (28/11/2026)
+
+- **A2UI 1.0 natif** (`akastan-core::ui`, rendu `akastan-ui::surface_view`) : Alfred décrit des surfaces en JSON
+  (liste plate de composants, racine `root`, modèle lié par `{"@path"}`, mises à jour en direct), dessinées par
+  GPUI avec un catalogue fermé (texte, lignes, colonnes, listes, cartes, pastilles, chiffre, courbe, progression,
+  compte à rebours, image, **carte réelle**, boutons, cases) ; placement (zone, largeur, importance, durée,
+  garder). Rien n'est exécuté ; tailles bornées. Outil `hud_composer`.
+- **Ce qu'il trouve s'affiche de soi-même** (`akastand::shown`) : résultats de recherche avec « Ouvrir » (navigateur
+  de Monsieur), page lue avec son image, cours et courbes ; `trajet.afficher` et `lieu.afficher` sur une vraie carte.
+- **Cartes** : tuiles OpenStreetMap (style sombre CARTO), cache disque 30 jours ; adresses envoyées à Nominatim /
+  OSRM seulement pour un trajet ou un lieu demandé. Transports en commun : API à clé (SNCF / Navitia), à faire.
+- **Images** : HTTPS, jamais le réseau local (adresse vérifiée puis épinglée), 4 Mo au plus ; l'hébergeur voit
+  l'adresse IP de l'appareil.
+- **Surfaces cliquables** : une petite fenêtre flottante chacune (le HUD laisse passer les clics) ; le clic revient
+  à Alfred comme un geste de Monsieur ; « ouvrir » et « basculer » sont traités sur l'appareil.
+- **Alarmes** (`akastand::alarms`) : interrupteur général, « Ne pas déranger jusqu'à… », alarme activée / désactivée /
+  sautée, report, vraie sonnerie (carillon et voix chaque minute, carte urgente Arrêter / Reporter, appel sans
+  réponse, arrêt quand Monsieur parle) ; page Réglages > Rappels et alarmes ; copie optionnelle dans Rappels
+  d'Apple (EventKit). La boucle des échéances se recale à chaque ajout.
+- **Annulation d'écho sobre** : le traitement d'Apple (≈ 20 % d'un cœur) ne tourne que pendant une conversation ;
+  client au repos ≈ 5 % (≈ 1,5 % sans annulation d'écho).
+- **Liaison** : la fin de l'ancienne liaison d'un client relancé ne retire plus la nouvelle.

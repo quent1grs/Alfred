@@ -35,7 +35,7 @@ Pas de serveur web, pas de webview.
 | `akastan pair <code> [--core hôte:port] [--new surnom]` | appairage en ligne de commande |
 | `akastan medic` | Alfred Medic dans le terminal (état et latences de chaque service) |
 | `akastan selftest voice fichier.wav` | chaîne d'écoute sur un enregistrement 16 kHz, sans micro |
-| `akastan --demo` / `--settings` | démonstration du HUD ; réglages ouverts au lancement |
+| `akastan --demo` / `--settings` | démonstration du HUD (cartes, carte réelle, recherche, compte à rebours, boutons ; sans liaison ni écoute) ; réglages ouverts au lancement |
 
 ### Construction
 
@@ -55,10 +55,10 @@ bureau), `AKASTAN_LISTEN`, `AKASTAN_CLIENT_DIR` (dossier d'une instance du clien
 |---|---|
 | `akastan-core` | domaine, réglages (un modèle par besoin, préréglages), profils, coffre (trousseau ou fichier chiffré), base SQLCipher, mémoire (notes datées, journal des conversations), Vigile, pipeline, actions et validation, rappels, finance, HUD |
 | `akastan-brain` | fournisseurs (`claude`, compatible OpenAI, Ollama), outils et contamination, client MCP, pont MCP interne, personnalité |
-| `akastan-connectors` | Gmail (IMAP IDLE + SMTP), agenda (EventKit, iCal), GoCardless, GitHub, météo |
+| `akastan-connectors` | Gmail (IMAP IDLE + SMTP), agenda (EventKit, iCal), GoCardless, GitHub, météo, Internet (Staan, Brave, lecture de page), bourse, trajets (Nominatim + OSRM), copie dans Rappels d'Apple |
 | `akastan-voice` | micro et haut-parleur, Silero + Whisper (whisper.cpp), Smart Turn (`tract`), ElevenLabs (flux WebSocket) et Scribe, écoute de l'appareil, SIP (rsipstack), RTP/SRTP/Opus |
 | `akastan-link` | protocole noyau ↔ clients, QUIC, identités et appairage, mises à jour signées |
-| `akastan-ui` | GPUI : HUD, confirmation, assistant, réglages (Modèles, Connexions, Appareils, Alfred Medic, Mémoire), barre de menu, ⌥ Espace, présence |
+| `akastan-ui` | GPUI : HUD composé par Alfred (A2UI 1.0 natif : surfaces, cartes réelles, images, courbes, boutons), confirmation, assistant, réglages (Modèles, Connexions, Appareils, Alfred Medic, Mémoire, Rappels et alarmes), barre de menu, ⌥ Espace, présence |
 | `akastand` | le noyau : moteur par profil, conversation à distance, téléphonie, Alfred Medic, services |
 | `akastan` | le client : liaison, écoute, voix, présence |
 
