@@ -21,6 +21,7 @@ mod remote_home;
 mod server;
 mod service;
 mod shown;
+mod watches;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

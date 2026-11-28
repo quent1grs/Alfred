@@ -94,6 +94,9 @@ pub struct Engine {
     pub reminders: Reminders,
     /// Sonnerie, report, suspension des alarmes.
     pub alarms: Arc<crate::alarms::Alarms>,
+    /// Veilles (tâches de fond) et leur réveil.
+    pub watches: crate::watches::Watches,
+    pub watch_changed: Arc<tokio::sync::Notify>,
     pub mcp: Arc<McpHub>,
     pub mcp_catalog: McpCatalog,
     pub phone: Arc<crate::phone::Phone>,
@@ -439,6 +442,70 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
     ]
 }
 
+fn watch_actions(watches: &crate::watches::Watches, settings: &Arc<RwLock<Settings>>, changed: &Arc<tokio::sync::Notify>) -> Vec<ActionSpec> {
+    use crate::watches::Schedule;
+    let (w1, w2, w3, w4) = (watches.clone(), watches.clone(), watches.clone(), watches.clone());
+    let (s1, s2, s4) = (settings.clone(), settings.clone(), settings.clone());
+    let (c1, c3, c4) = (changed.clone(), changed.clone(), changed.clone());
+    vec![
+        ActionSpec::new(
+            "veille.ajouter",
+            "Créer une veille : une consigne qu'Alfred exécutera seul (recherche, lecture, bourse, météo, agenda), à intervalle (30 min au moins) ou à heure fixe, en ne prévenant Monsieur que si c'est nouveau ou important. Chaque passage coûte un tour du cerveau : choisis une fréquence raisonnable.",
+            json!({"type": "object", "required": ["consigne", "frequence"], "properties": {
+                "consigne": {"type": "string", "description": "ce qu'il faut vérifier et quand prévenir, en une phrase autonome"},
+                "frequence": {"type": "string", "enum": ["intervalle", "quotidienne", "hebdomadaire", "une_fois"]},
+                "minutes": {"type": "integer", "description": "intervalle : 30 au moins"},
+                "heure": {"type": "string", "description": "HH:MM (quotidienne, hebdomadaire)"},
+                "jour": {"type": "string", "description": "lundi… (hebdomadaire)"},
+                "quand": {"type": "string", "description": "une_fois : ISO 8601 ou HH:MM"},
+                "urgent": {"type": "boolean", "description": "prévenir même hors de la maison"}
+            }}),
+            move |p: Value| {
+                let (w, s, c) = (w1.clone(), s1.clone(), c1.clone());
+                async move {
+                    let tz = s.read().await.tz();
+                    let sched = Schedule::from_params(&p, tz)?;
+                    let label = sched.label(tz);
+                    let watch = w.add(p["consigne"].as_str().unwrap_or_default(), sched, p["urgent"].as_bool().unwrap_or(false), tz).await?;
+                    c.notify_one();
+                    Ok(json!({"ok": true, "id": &watch.id[..8], "frequence": label, "premier_passage": watch.next_at.with_timezone(&tz).format("%d/%m %H:%M").to_string()}))
+                }
+            },
+        )
+        .autonomous()
+        .taint_safe(),
+        ActionSpec::new("veille.lister", "Veilles en place, avec leur dernier compte rendu.", json!({"type": "object", "properties": {}}), move |_| {
+            let (w, s) = (w2.clone(), s2.clone());
+            async move {
+                let tz = s.read().await.tz();
+                Ok(json!(w.list().await?.iter().map(|x| json!({"id": &x.id[..8], "consigne": x.instruction, "frequence": x.schedule.label(tz), "active": x.active, "dernier_compte_rendu": x.last_said, "prochain": x.next_at.with_timezone(&tz).format("%d/%m %H:%M").to_string()})).collect::<Vec<_>>()))
+            }
+        })
+        .read_only(),
+        ActionSpec::new("veille.supprimer", "Supprimer une veille (identifiant donné par veille__lister).", json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}), move |p: Value| {
+            let (w, c) = (w3.clone(), c3.clone());
+            async move {
+                let ok = w.remove(p["id"].as_str().unwrap_or_default()).await?;
+                c.notify_one();
+                Ok(json!({"ok": ok}))
+            }
+        })
+        .autonomous()
+        .taint_safe(),
+        ActionSpec::new("veille.activer", "Suspendre ou reprendre une veille.", json!({"type": "object", "required": ["id", "active"], "properties": {"id": {"type": "string"}, "active": {"type": "boolean"}}}), move |p: Value| {
+            let (w, s, c) = (w4.clone(), s4.clone(), c4.clone());
+            async move {
+                let tz = s.read().await.tz();
+                let ok = w.set_active(p["id"].as_str().unwrap_or_default(), p["active"].as_bool().unwrap_or(true), tz).await?;
+                c.notify_one();
+                Ok(json!({"ok": ok}))
+            }
+        })
+        .autonomous()
+        .taint_safe(),
+    ]
+}
+
 type AlarmFn = fn(Arc<crate::alarms::Alarms>, Arc<RwLock<Settings>>, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = akastan_core::error::Result<Value>> + Send>>;
 
 fn alarm_actions(alarms: &Arc<crate::alarms::Alarms>, settings: &Arc<RwLock<Settings>>) -> Vec<ActionSpec> {
@@ -588,6 +655,11 @@ impl Engine {
         for a in alarm_actions(&alarms, &settings) {
             registry.register(a)?;
         }
+        let watches = crate::watches::Watches::new(db.clone()).await?;
+        let watch_changed = Arc::new(tokio::sync::Notify::new());
+        for a in watch_actions(&watches, &settings, &watch_changed) {
+            registry.register(a)?;
+        }
         let router = Arc::new(akastan_connectors::route::Router::new(http.clone()));
         registry.register(route_action(router.clone(), settings.clone(), hud.clone()))?;
         registry.register(place_action(router, hud.clone()))?;
@@ -628,6 +700,8 @@ impl Engine {
             weather,
             reminders,
             alarms,
+            watches,
+            watch_changed,
             mcp,
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
             phone,
@@ -718,6 +792,8 @@ impl Engine {
         // rappels (en base : survivent à un redémarrage)
         let me = self.clone();
         tokio::spawn(async move { me.reminder_loop().await });
+        let me = self.clone();
+        tokio::spawn(async move { me.watch_loop().await });
         // briefing du matin
         let me = self.clone();
         tokio::spawn(async move { me.briefing_loop().await });
@@ -828,6 +904,93 @@ impl Engine {
             if fired {
                 push_reminders_card(&self.reminders, &self.hud, tz).await; // la carte suit (rappel échu retiré)
             }
+        }
+    }
+
+    /// Boucle des veilles : dort jusqu'au prochain passage (recalée à chaque ajout), un passage à la fois.
+    async fn watch_loop(self: Arc<Self>) {
+        loop {
+            let next = self.watches.next_due().await.ok().flatten();
+            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.watch_changed.notified() => continue,
+            }
+            for w in self.watches.due(Utc::now()).await.unwrap_or_default() {
+                self.clone().run_watch(w).await;
+            }
+        }
+    }
+
+    /// Un passage de veille : un tour du cerveau en tâche de fond, outils en lecture seule ; compte rendu seulement
+    /// si c'est nouveau.
+    async fn run_watch(self: Arc<Self>, w: crate::watches::Watch) {
+        let s = self.settings.read().await.clone();
+        let tz = s.tz();
+        if !self.watches.take_run(tz).await.unwrap_or(false) {
+            tracing::warn!("veilles : {} passages aujourd'hui, les suivants attendent demain", crate::watches::MAX_RUNS_PER_DAY);
+            let _ = self.watches.done(&w, None, tz).await;
+            return;
+        }
+        let Some(provider) = s.provider(&s.brain.voice_provider).cloned() else { return };
+        let tools = alfred::background_toolbox(self.actions.clone(), self.weather.clone());
+        let system = persona::watcher(Utc::now(), tz);
+        let last = match (&w.last_at, w.last_said.is_empty()) {
+            (Some(t), false) => format!("Ton dernier compte rendu ({}) : {}", t.with_timezone(&tz).format("%d/%m %H:%M"), w.last_said),
+            _ => "Premier passage : pas de compte rendu précédent.".to_string(),
+        };
+        let prompt = format!("Consigne de veille de Monsieur : {}\n{last}", w.instruction);
+        let said = async {
+            let mut session = akastan_brain::open(&provider, &self.vault, system, tools).await.map_err(|e| e.to_string())?;
+            let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let run = tokio::time::timeout(Duration::from_secs(180), session.say(&prompt, tx, cancel.clone())).await;
+            session.close().await;
+            let mut text = String::new();
+            while let Ok(t) = rx.try_recv() {
+                text.push_str(&t);
+            }
+            match run {
+                Ok(Ok(())) => Ok(text),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(_) => {
+                    cancel.cancel();
+                    Err("trop long (3 min)".into())
+                }
+            }
+        }
+        .await;
+        match said {
+            Ok(text) if crate::watches::nothing(&text) => {
+                tracing::info!(veille = %&w.id[..8], "veille : rien de nouveau");
+                let _ = self.watches.done(&w, None, tz).await;
+            }
+            Ok(text) => {
+                let text = text.trim().to_string();
+                tracing::info!(veille = %&w.id[..8], "veille : compte rendu");
+                let _ = self.watches.done(&w, Some(&text), tz).await;
+                self.deliver_watch(&w, &text).await;
+            }
+            Err(e) => {
+                tracing::warn!(veille = %&w.id[..8], erreur = %e, "veille");
+                let _ = self.watches.done(&w, None, tz).await;
+            }
+        }
+    }
+
+    async fn deliver_watch(&self, w: &crate::watches::Watch, text: &str) {
+        let short: String = w.instruction.chars().take(60).collect();
+        let quiet = self.settings.read().await.alarms.silenced(Utc::now());
+        if self.presence.is_home() && self.devices_online.load(std::sync::atomic::Ordering::Relaxed) > 0 && !quiet {
+            let _ = self.hud.send(HudCommand::Show(Card::new(format!("veille-{}", &w.id[..8]), CardKind::Info, "Veille").meta(short.clone()).rows(vec![Row::text(text.to_string())])));
+            if let Some(h) = self.home.lock().await.as_ref() {
+                let _ = h.send(HomeCommand::Announce { text: text.to_string(), context: format!("[Note d'Akastan] Compte rendu de ta veille « {} » : {text}", w.instruction) });
+            }
+        } else {
+            let level = if w.urgent { Level::Notify } else { Level::Dashboard };
+            let mut a = Alert::new(format!("veille:{}", w.id), level, "veille", format!("Veille : {short}"), text);
+            a.public_title = Some("une veille a du nouveau".into());
+            let _ = self.pipeline.emit(a, None).await;
         }
     }
 

@@ -182,3 +182,25 @@ impl Session for ClaudeSession {
         let _ = self.child.wait().await;
     }
 }
+
+#[cfg(test)]
+mod live {
+    use super::*;
+    use crate::Session;
+
+    /// Tour de fond réel (abonnement) : le texte revient entier par le canal. `cargo test -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn background_turn_collects_text() {
+        let mut s = ClaudeSession::start("claude-haiku-5-5", &crate::persona::watcher(chrono::Utc::now(), chrono_tz::Europe::Paris), ToolBox::new(vec![]), None).await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        s.say("Consigne de veille de Monsieur : dis-moi seulement si 2 + 2 ne fait plus 4.\nTon dernier compte rendu : aucun.", tx, tokio_util::sync::CancellationToken::new()).await.unwrap();
+        s.close().await;
+        let mut t = String::new();
+        while let Ok(x) = rx.try_recv() {
+            t.push_str(&x);
+        }
+        eprintln!("réponse : {t:?}");
+        assert!(!t.trim().is_empty());
+    }
+}

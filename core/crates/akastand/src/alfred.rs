@@ -123,6 +123,42 @@ async fn prepare_connector(settings: &tokio::sync::RwLock<Settings>, path: &std:
     Ok(name)
 }
 
+/// Outils d'une veille (tâche de fond) : lecture seule, sans HUD ni réglages ; MCP exclus (lecture ou écriture,
+/// on ne sait pas) ; ce qui affiche d'office sur le HUD (trajet, lieu, liste des rappels) aussi.
+pub fn background_toolbox(actions: ActionService, weather: Option<Arc<Weather>>) -> ToolBox {
+    let mut tools = Vec::new();
+    if let Some(w) = weather {
+        tools.push(Tool::new("meteo", "Prévision météo de la ville de Monsieur.", json!({"type": "object", "properties": {"jour": {"type": "integer"}}}), move |v, _| {
+            let w = w.clone();
+            async move { w.forecast(v["jour"].as_i64().unwrap_or(0)).await.unwrap_or_else(|e| json!({"erreur": e.to_string()})) }
+        }));
+    }
+    for spec in actions.registry().tools() {
+        let name = akastan_core::actions::Registry::decode_tool_name(&spec.name);
+        let read_only = actions.registry().get(&name).is_ok_and(|a| a.read_only);
+        if !read_only || name == "mcp.call" || name.starts_with("trajet.") || name.starts_with("lieu.") || name == "rappels.lister" {
+            continue;
+        }
+        let a = actions.clone();
+        let n = name.clone();
+        tools.push(
+            Tool::new(&spec.name, &spec.description, spec.parameters.clone(), move |v, ctx| {
+                let (a, n) = (a.clone(), n.clone());
+                async move {
+                    match a.request(&n, v, "veille", ctx.tainted).await {
+                        Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
+                        Err(e) => json!({"erreur": e.to_string()}),
+                    }
+                }
+            })
+            .tainting(),
+        );
+    }
+    let tb = ToolBox::new(tools);
+    tb.taint(); // une veille lit le monde extérieur : rien de sensible ne se fait sans Monsieur
+    tb
+}
+
 pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: Vec<(String, String, String, Value)>, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
     // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur

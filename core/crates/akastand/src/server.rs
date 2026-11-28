@@ -285,6 +285,27 @@ impl Core {
                 crate::engine::refresh_reminders_card(e).await;
                 Response::Done
             }
+            Request::Watches => {
+                let tz = e.settings.read().await.tz();
+                let list = e.watches.list().await.map_err(|x| err(&x))?;
+                Response::Watches {
+                    items: list
+                        .into_iter()
+                        .map(|w| akastan_link::proto::WatchInfo { schedule: w.schedule.label(tz), next: w.next_at.timestamp_millis(), last: w.last_said, active: w.active, instruction: w.instruction, id: w.id })
+                        .collect(),
+                }
+            }
+            Request::SetWatchActive { id, active } => {
+                let tz = e.settings.read().await.tz();
+                e.watches.set_active(&id, active, tz).await.map_err(|x| err(&x))?;
+                e.watch_changed.notify_one();
+                Response::Done
+            }
+            Request::DeleteWatch { id } => {
+                e.watches.remove(&id).await.map_err(|x| err(&x))?;
+                e.watch_changed.notify_one();
+                Response::Done
+            }
             Request::PauseAlarms { minutes } => {
                 match minutes {
                     None => e.alarms.resume().await?,

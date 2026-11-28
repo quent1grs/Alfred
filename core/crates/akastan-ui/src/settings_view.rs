@@ -123,7 +123,7 @@ impl Page {
             Page::Voice => "Voix",
             Page::Phone => "Téléphone",
             Page::Memory => "Mémoire d'Alfred",
-            Page::Reminders => "Rappels et alarmes",
+            Page::Reminders => "Rappels, alarmes, veilles",
             Page::Privacy => "Confidentialité",
             Page::Models => "Modèles par besoin",
             Page::Map => "Connexions",
@@ -178,7 +178,7 @@ impl Page {
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
-            Page::Reminders => "rappel alarme réveil sonnerie ne pas déranger pause suspendre reporter sauter",
+            Page::Reminders => "rappel alarme réveil sonnerie ne pas déranger pause suspendre reporter sauter veille surveiller tâche programmée",
             Page::Models => "modèle besoin préréglage local qualité transcription fin de parole nuit téléphone",
             Page::Map => "carte connexions schéma cloud local",
             Page::Devices => "appareil appairage code mac windows linux retirer",
@@ -244,6 +244,7 @@ pub struct SettingsWindow {
     toast: Option<(String, bool)>,
     notes_cache: Option<(Vec<Note>, Vec<Episode>)>,
     reminders_cache: Option<Vec<akastan_link::proto::ReminderInfo>>,
+    watches_cache: Option<Vec<akastan_link::proto::WatchInfo>>,
     devices: Option<Vec<DeviceInfo>>,
     pair_code: Option<String>,
     medic: Option<MedicReport>,
@@ -310,6 +311,7 @@ impl SettingsWindow {
             toast: None,
             notes_cache: None,
             reminders_cache: None,
+            watches_cache: None,
             devices: None,
             pair_code: None,
             medic: None,
@@ -348,6 +350,7 @@ impl SettingsWindow {
             }
             Ok(Response::Memory { notes, episodes }) => self.notes_cache = Some((notes, episodes)),
             Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
+            Ok(Response::Watches { items }) => self.watches_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
             Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
             Ok(Response::Medic { report }) => self.medic = Some(report),
@@ -368,6 +371,7 @@ impl SettingsWindow {
         self.focus = focus.to_string();
         self.notes_cache = None;
         self.reminders_cache = None;
+        self.watches_cache = None;
         if !focus.is_empty() {
             self.toast = Some((format!("Alfred a préparé « {focus} » : renseignez l'adresse ou la commande et la clé, puis activez-le."), false));
         }
@@ -1485,6 +1489,55 @@ impl SettingsWindow {
             rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun rappel. Dites « Alfred, mets une alarme à 7 h 30 » ou « rappelle-moi dans 10 minutes de… ».").into_any_element());
         }
         out.push(group(Some("À venir"), rows, None));
+        // veilles : consignes qu'Alfred exécute seul
+        let Some(watches) = self.watches_cache.clone() else {
+            self.send(Request::Watches);
+            return out;
+        };
+        let mut rows: Vec<AnyElement> = watches
+            .iter()
+            .map(|w| {
+                let (id1, id2, active) = (w.id.clone(), w.id.clone(), w.active);
+                let next = akastan_core::store::from_ms(w.next).with_timezone(&chrono::Local).format("%d/%m %H:%M").to_string();
+                let caption = if !active {
+                    format!("{} · suspendue", w.schedule)
+                } else if w.last.is_empty() {
+                    format!("{} · prochain passage {next}", w.schedule)
+                } else {
+                    format!("{} · dernier : {}", w.schedule, w.last.chars().take(90).collect::<String>())
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).child(w.instruction.clone())).child(div().text_size(px(11.0)).text_color(c_muted()).child(caption)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .gap(px(6.0))
+                            .child(small_button(SharedString::from(format!("wact-{}", w.id)), if active { "Suspendre" } else { "Reprendre" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.send(Request::SetWatchActive { id: id1.clone(), active: !active });
+                                this.watches_cache = None;
+                                cx.notify();
+                            })))
+                            .child(small_button(SharedString::from(format!("wdel-{}", w.id)), "Supprimer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.send(Request::DeleteWatch { id: id2.clone() });
+                                if let Some(l) = this.watches_cache.as_mut() {
+                                    l.retain(|x| x.id != id2);
+                                }
+                                cx.notify();
+                            }))),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucune veille. Dites « Alfred, préviens-moi si… » ou « chaque lundi à 8 h, dis-moi… ».").into_any_element());
+        }
+        out.push(group(Some("Veilles"), rows, Some("Alfred les exécute seul, en lecture seule, et ne vous prévient que si c'est nouveau. Chaque passage est un tour du cerveau : 30 minutes au moins entre deux, 48 passages par jour au plus.")));
         out
     }
 

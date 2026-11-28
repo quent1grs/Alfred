@@ -89,6 +89,10 @@ pub enum Request {
     DeleteReminder { id: String },
     /// Suspendre (minutes ; 0 = jusqu'à nouvel ordre) ou reprendre (`None`) alarmes et rappels.
     PauseAlarms { minutes: Option<u32> },
+    /// Veilles d'Alfred.
+    Watches,
+    SetWatchActive { id: String, active: bool },
+    DeleteWatch { id: String },
 }
 
 /// Noyau → client.
@@ -117,6 +121,19 @@ pub enum Response {
     Medic { report: MedicReport },
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
+    Watches { items: Vec<WatchInfo> },
+}
+
+/// Une veille, pour la page des réglages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WatchInfo {
+    pub id: String,
+    pub instruction: String,
+    /// « chaque lundi à 08:00 »…
+    pub schedule: String,
+    pub next: i64,
+    pub last: String,
+    pub active: bool,
 }
 
 /// Un rappel ou une alarme, pour la page des réglages.
