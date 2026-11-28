@@ -16,6 +16,29 @@ pub fn make_floating(window: &Window) {
     apply(window, handle.as_raw(), false);
 }
 
+/// Le HUD ne capte la souris que lorsqu'elle survole une carte (`rects`, en coordonnées de la fenêtre) ou pendant
+/// un glissé (`hold`) ; partout ailleurs les clics vont aux apps dessous. Appelé ~20 fois par seconde, sans
+/// permission : la position de la souris est publique pour toute app.
+#[cfg(target_os = "macos")]
+pub fn track(window: &Window, rects: &[gpui_kit::Bounds<gpui_kit::Pixels>], hold: bool) {
+    use objc2_app_kit::{NSEvent, NSView};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY : fenêtre GPUI vivante, fil principal.
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let Some(win) = view.window() else { return };
+    let m = NSEvent::mouseLocation();
+    let f = win.frame();
+    let p = gpui_kit::point(gpui_kit::px((m.x - f.origin.x) as f32), gpui_kit::px((f.size.height - (m.y - f.origin.y)) as f32));
+    let inside = hold || rects.iter().any(|b| b.contains(&p));
+    if win.ignoresMouseEvents() == inside {
+        win.setIgnoresMouseEvents(!inside);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn track(_: &Window, _: &[gpui_kit::Bounds<gpui_kit::Pixels>], _: bool) {}
+
 #[cfg(target_os = "macos")]
 fn apply(_: &Window, raw: RawWindowHandle, click_through: bool) {
     use objc2_app_kit::{NSStatusWindowLevel, NSView, NSWindowCollectionBehavior};

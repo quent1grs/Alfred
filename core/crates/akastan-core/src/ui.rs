@@ -16,6 +16,8 @@ pub const BASIC_CATALOG: &str = "https://a2ui.org/specification/v1_0/catalogs/ba
 pub const HUD_CATALOG: &str = "akastan:hud/v1";
 
 pub const MAX_SURFACES: usize = 8;
+/// Cartes passagères à l'écran en même temps (au-delà, la plus ancienne part) ; épinglées et plein écran à part.
+pub const MAX_TRANSIENT: usize = 3;
 pub const MAX_COMPONENTS: usize = 120;
 pub const MAX_TEXT: usize = 600;
 pub const MAX_SHAPES: usize = 200;

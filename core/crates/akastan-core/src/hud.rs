@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ui::{MAX_SURFACES, Surface, UiMessage};
+use crate::ui::{MAX_SURFACES, MAX_TRANSIENT, Surface, UiMessage, Zone};
 
 /// État d'Alfred, affiché par la pastille en haut de l'écran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -214,6 +214,9 @@ pub enum HudCommand {
 pub enum HudEvent {
     Decide { action_id: String, approve: bool },
     Dismiss(String),
+    /// Geste sur une carte du HUD : `dismiss` (glissée), `pin` (épinglée), `hover` (regardée) ; noté pour
+    /// qu'Alfred apprenne ce qui sert.
+    Gesture { surface: String, gesture: String },
     /// Clic sur un bouton (ou une case) d'une surface composée par Alfred : contexte résolu par le HUD.
     Action { surface: String, component: String, name: String, context: serde_json::Value },
     /// Raccourci ⌥ Espace ou entrée de menu « Parler à Alfred ».
@@ -241,6 +244,8 @@ pub struct HudState {
     pub surfaces: Vec<Surface>,
     /// Échéances des surfaces à durée limitée.
     pub expires: Vec<(String, std::time::Instant)>,
+    /// Carte sous la souris : elle ne disparaît pas tant qu'on la regarde.
+    pub hovered: Option<String>,
 }
 
 impl HudState {
@@ -319,6 +324,13 @@ impl HudState {
                         let old = self.surfaces.remove(0);
                         self.expires.retain(|(i, _)| *i != old.id);
                     }
+                    // peu de choses à la fois : au-delà de 3 cartes passagères, la plus ancienne laisse sa place
+                    let transient = |s: &Surface| !s.place.keep && s.place.zone != Zone::Full;
+                    while self.surfaces.iter().filter(|s| transient(s)).count() > MAX_TRANSIENT {
+                        let Some(i) = self.surfaces.iter().position(&transient) else { break };
+                        let old = self.surfaces.remove(i);
+                        self.expires.retain(|(x, _)| *x != old.id);
+                    }
                 }
                 true
             }
@@ -360,9 +372,38 @@ impl HudState {
         }
     }
 
+    /// Carte congédiée d'un geste (surface ou carte d'information).
+    pub fn dismiss(&mut self, id: &str) -> bool {
+        let n = self.surfaces.len() + self.cards.len();
+        self.surfaces.retain(|s| s.id != id);
+        self.cards.retain(|c| c.id != id);
+        self.expires.retain(|(i, _)| i != id);
+        if self.hovered.as_deref() == Some(id) {
+            self.hovered = None;
+        }
+        n != self.surfaces.len() + self.cards.len()
+    }
+
+    /// Carte épinglée : elle reste jusqu'à ce qu'on la congédie.
+    pub fn pin(&mut self, id: &str) -> bool {
+        let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) else { return false };
+        s.place.keep = true;
+        s.place.ttl = None;
+        self.expires.retain(|(i, _)| i != id);
+        true
+    }
+
     /// Chaque seconde : retire les surfaces échues ; `true` s'il faut redessiner (surface retirée, ou compte à
     /// rebours affiché).
     pub fn tick(&mut self, now: std::time::Instant) -> bool {
+        // la carte regardée attend : son échéance est repoussée de quelques secondes
+        if let Some(h) = &self.hovered {
+            for (i, t) in self.expires.iter_mut() {
+                if i == h && *t < now + std::time::Duration::from_secs(5) {
+                    *t = now + std::time::Duration::from_secs(5);
+                }
+            }
+        }
         let gone: Vec<String> = self.expires.iter().filter(|(_, t)| *t <= now).map(|(i, _)| i.clone()).collect();
         for id in &gone {
             self.surfaces.retain(|s| &s.id != id);
@@ -533,9 +574,18 @@ mod tests {
         assert!(s.cards.is_empty() && s.surfaces.len() == 1 && s.surfaces[0].id == "b");
         assert!(s.apply(HudCommand::Ui(UiMessage::Delete { surface_id: "b".into() })));
         assert!(!s.visible());
+        // 3 cartes passagères au plus ; les épinglées restent, dans la limite totale
         for i in 0..20 {
             s.apply(HudCommand::Ui(UiMessage::Create { surface: simple(&format!("s{i}"), "x", &[], Placement::default()) }));
         }
+        assert_eq!(s.surfaces.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["s17", "s18", "s19"]);
+        for i in 0..20 {
+            s.apply(HudCommand::Ui(UiMessage::Create { surface: simple(&format!("p{i}"), "x", &[], Placement { keep: true, ..Default::default() }) }));
+        }
         assert_eq!(s.surfaces.len(), MAX_SURFACES);
+        // gestes : épingler puis congédier
+        s.apply(HudCommand::Ui(UiMessage::Create { surface: simple("g", "x", &[], Placement { ttl: Some(5), ..Default::default() }) }));
+        assert!(s.pin("g") && s.expires.iter().all(|(i, _)| i != "g"));
+        assert!(s.dismiss("g") && !s.dismiss("g"));
     }
 }

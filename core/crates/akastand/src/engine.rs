@@ -111,6 +111,8 @@ pub struct Engine {
     pub journal: Journal,
     /// Session de la maison prête d'avance (option).
     warm: Mutex<Option<Warm>>,
+    /// Inactivité de Monsieur sur l'appareil le plus récemment utilisé (secondes ; `u32::MAX` : inconnue).
+    pub user_idle: std::sync::atomic::AtomicU32,
     /// Appareils connectés (une alarme sonne sur l'un d'eux ; sinon Alfred appelle).
     pub devices_online: std::sync::atomic::AtomicUsize,
     pub profile: String,
@@ -725,6 +727,7 @@ impl Engine {
             journal,
             warm: Mutex::new(None),
             devices_online: std::sync::atomic::AtomicUsize::new(0),
+            user_idle: std::sync::atomic::AtomicU32::new(u32::MAX),
             profile: profile.to_string(),
             settings_path,
             status: Mutex::new(Default::default()),
@@ -1015,7 +1018,23 @@ impl Engine {
         }
     }
 
+    /// Attend une pause de Monsieur (30 s sans toucher au clavier ni à la souris) avant une nouvelle non urgente :
+    /// on ne le coupe pas en pleine tâche. Au plus `max` ; rend tout de suite s'il n'est pas devant un appareil.
+    async fn await_break(&self, max: Duration) {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < max {
+            let idle = self.user_idle.load(std::sync::atomic::Ordering::Relaxed);
+            if idle >= 30 || !self.presence.is_home() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    }
+
     async fn deliver_watch(&self, w: &crate::watches::Watch, text: &str) {
+        if !w.urgent {
+            self.await_break(Duration::from_secs(45 * 60)).await;
+        }
         let short: String = w.instruction.chars().take(60).collect();
         let quiet = self.settings.read().await.alarms.silenced(Utc::now());
         if self.presence.is_home() && self.devices_online.load(std::sync::atomic::Ordering::Relaxed) > 0 && !quiet {
@@ -1408,6 +1427,21 @@ impl Engine {
                 }
             }
             HudEvent::Action { name, context, .. } => self.system_action(&name, &context).await,
+            HudEvent::Gesture { surface, gesture } => {
+                // gestes sur les cartes : matière de l'apprentissage (cartes utiles ou congédiées) ; rien d'autre ne part
+                if gesture != "hover" {
+                    tracing::info!(carte = %surface, geste = %gesture, "HUD");
+                }
+                let (s, g) = (surface.chars().take(80).collect::<String>(), gesture.chars().take(16).collect::<String>());
+                let _ = self
+                    .db
+                    .call(move |c| {
+                        c.execute_batch("CREATE TABLE IF NOT EXISTS hud_feedback (at INTEGER NOT NULL, surface TEXT NOT NULL, gesture TEXT NOT NULL)")?;
+                        c.execute("INSERT INTO hud_feedback (at, surface, gesture) VALUES (?1, ?2, ?3)", rusqlite::params![akastan_core::store::now_ms(), s, g])?;
+                        Ok(())
+                    })
+                    .await;
+            }
             HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
         }
     }

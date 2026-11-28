@@ -78,6 +78,8 @@ struct Ui {
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
     wizard: Option<gpui_kit::AnyWindowHandle>,
     events: UnboundedSender<HudEvent>,
+    /// Le HUD avait des cartes au dernier passage (souris suivie).
+    tracking: bool,
     remote: Remote,
     state: watch::Receiver<LinkState>,
     pair: UnboundedSender<PairRequest>,
@@ -166,6 +168,17 @@ impl Ui {
                 self.surface_windows.insert(id, (w, b));
             }
         }
+    }
+
+    /// Le HUD capte la souris au-dessus de ses cartes, et seulement là.
+    fn track_mouse(&mut self, cx: &mut App) {
+        let v = self.hud_view.read(cx);
+        let (hits, hold) = (v.hits.clone(), v.drag.is_some());
+        if hits.borrow().is_empty() && !self.tracking {
+            return;
+        }
+        self.tracking = !hits.borrow().is_empty();
+        let _ = self._hud.update(cx, |_, window, _| native::track(window, &hits.borrow(), hold));
     }
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
@@ -294,13 +307,24 @@ pub fn run(cfg: UiConfig) {
             }
         };
 
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, remote, state: state.clone(), pair, local });
+        hud_view.update(cx, |v, _| v.events = Some(ui_tx.clone()));
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }
         if open_settings {
             ui.update(cx, |ui, cx| ui.open_settings(cx));
         }
+
+        // souris : le HUD ne la capte qu'au-dessus d'une carte (20 fois par seconde, seulement s'il y en a)
+        let ui_hit = ui.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
+                cx.update(|cx| ui_hit.update(cx, |ui, cx| ui.track_mouse(cx)));
+            }
+        })
+        .detach();
 
         // assistant de démarrage : appareil pas encore appairé, ou profil pas encore réglé
         let ui_tick = ui.clone();

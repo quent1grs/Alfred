@@ -153,10 +153,14 @@ impl Hub {
     }
 
     pub fn activity(&self, id: &str, idle: Option<u32>) {
-        if let Some(c) = self.clients.lock().unwrap().get_mut(id) {
+        let mut clients = self.clients.lock().unwrap();
+        if let Some(c) = clients.get_mut(id) {
             c.idle = idle;
             c.reported = Instant::now();
         }
+        // la pause de Monsieur : l'appareil le plus récemment touché
+        let min = clients.values().filter_map(|c| c.idle_now()).min().unwrap_or(u32::MAX);
+        self.engine.user_idle.store(min, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn take_floor(&self, id: &str) {
