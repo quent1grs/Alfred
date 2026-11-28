@@ -102,6 +102,8 @@ pub struct Engine {
     pub phone: Arc<crate::phone::Phone>,
     pub ollama: crate::ollama::OnDemand,
     pub notes: Notes,
+    /// Mémoire de travail en blocs (tenue par Alfred, rangée la nuit).
+    pub blocks: akastan_core::blocks::Blocks,
     pub journal: Journal,
     /// Session de la maison prête d'avance (option).
     warm: Mutex<Option<Warm>>,
@@ -668,6 +670,11 @@ impl Engine {
         for a in notes.actions() {
             registry.register(a)?;
         }
+        let blocks = akastan_core::blocks::Blocks::new(db.clone()).await?;
+        for a in blocks.actions() {
+            registry.register(a)?;
+        }
+        registry.register(akastan_core::blocks::search_action(db.clone()))?;
         let autonomous = settings.read().await.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect();
         registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone(), autonomous))?;
         let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
@@ -707,6 +714,7 @@ impl Engine {
             phone,
             ollama: crate::ollama::OnDemand::new(&local.base_url),
             notes,
+            blocks,
             journal,
             warm: Mutex::new(None),
             devices_online: std::sync::atomic::AtomicUsize::new(0),
@@ -1146,7 +1154,7 @@ impl Engine {
     pub async fn knowledge_stable(&self) -> String {
         let tz = self.settings.read().await.tz();
         let history = self.journal.prompt(3, tz).await;
-        persona::knowledge(&self.notes.prompt().await, &history, &self.journal.questions().await, "(donnée au début de chaque conversation)")
+        persona::knowledge(&self.blocks.prompt().await, &self.notes.prompt().await, &history, &self.journal.questions().await, "(donnée au début de chaque conversation)")
     }
 
     /// Situation du moment, à joindre à la conversation qui commence ; `true` si elle contient du texte venu de
@@ -1207,7 +1215,7 @@ impl Engine {
         let tz = self.settings.read().await.tz();
         let moment = format!("Nous sommes le {}.\n{moment}", persona::now_fr(Utc::now(), tz));
         let history = self.journal.prompt(3, tz).await;
-        (persona::knowledge(&self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
+        (persona::knowledge(&self.blocks.prompt().await, &self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
     }
 
     /// Chaque nuit (à partir de 3 h, ou au premier réveil du Mac après), avec le modèle local : résumés des
@@ -1244,7 +1252,8 @@ impl Engine {
                     match llm {
                         Some(llm) => {
                             let r = self.journal.consolidate(&self.notes, llm.as_ref()).await;
-                            tracing::info!(resumes = r.summarized, fusions = r.merged, expires = r.expired, questions = r.questions, "mémoire consolidée");
+                            let reorganized = akastan_core::blocks::reorganize(&self.blocks, &self.notes, llm.as_ref()).await;
+                            tracing::info!(resumes = r.summarized, fusions = r.merged, expires = r.expired, questions = r.questions, blocs = reorganized, "mémoire consolidée");
                         }
                         None => tracing::warn!("consolidation de la nuit : modèle indisponible (Ollama ou fournisseur compatible OpenAI requis)"),
                     }

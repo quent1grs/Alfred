@@ -29,3 +29,4 @@ zeroize = "1.9.2"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["macros", "rt", "test-util"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }

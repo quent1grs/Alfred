@@ -14,6 +14,8 @@ use crate::store::{Db, now_ms};
 
 /// Longueur maximale d'une note.
 pub const MAX_LEN: usize = 300;
+/// Notes données au cerveau à chaque conversation (les plus récentes).
+pub const PROMPT_NOTES: usize = 80;
 /// Nombre maximal de notes (au-delà, Alfred doit en oublier une).
 pub const MAX_NOTES: usize = 300;
 
@@ -157,8 +159,14 @@ impl Notes {
     /// temporaires dépassés n'y sont plus.
     pub async fn prompt(&self) -> String {
         let now = now_ms();
-        let notes = self.list().await.unwrap_or_default();
-        notes.iter().filter(|n| n.valid_until.is_none_or(|u| u >= now)).map(Note::line).collect::<Vec<_>>().join("\n")
+        let notes: Vec<Note> = self.list().await.unwrap_or_default().into_iter().filter(|n| n.valid_until.is_none_or(|u| u >= now)).collect();
+        // les plus récentes sous les yeux ; les plus anciennes restent dans les archives (memoire.chercher)
+        let skip = notes.len().saturating_sub(PROMPT_NOTES);
+        let mut out: Vec<String> = notes.iter().skip(skip).map(Note::line).collect();
+        if skip > 0 {
+            out.insert(0, format!("({skip} notes plus anciennes dans tes archives : memoire__chercher)"));
+        }
+        out.join("\n")
     }
 
     /// Actions `memoire.noter` et `memoire.oublier`, sans validation sauf contexte contaminé.

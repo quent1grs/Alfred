@@ -56,7 +56,7 @@ Seulement quand Monsieur prend congé explicitement (« merci Alfred, ce sera to
 /// Ce qu'Alfred sait de Monsieur (ses notes) et la situation du moment. Du plus stable au plus changeant (la
 /// situation du moment en dernier) : le cache du fournisseur sert davantage. À la maison, dans les consignes ; au
 /// téléphone, seulement après la phrase secrète.
-pub fn knowledge(notes: &str, history: &str, questions: &[String], moment: &str) -> String {
+pub fn knowledge(blocks: &str, notes: &str, history: &str, questions: &[String], moment: &str) -> String {
     let history = if history.trim().is_empty() { String::new() } else {
         format!("\n\nVOS DERNIÈRES CONVERSATIONS (résumés, du plus ancien au plus récent ; sers-t'en pour la continuité, « comme convenu hier… », sans les réciter) :\n{history}")
     };
@@ -64,7 +64,8 @@ pub fn knowledge(notes: &str, history: &str, questions: &[String], moment: &str)
         format!("\n\nÀ ÉCLAIRCIR AVEC MONSIEUR (tes notes se contredisent) : quand l'occasion s'y prête, pose-lui une de ces questions, puis corrige tes notes :\n- {}", questions.join("\n- "))
     };
     format!(
-        "\n\nCE QUE TU SAIS DE MONSIEUR (tes notes, chacune avec son identifiant et sa date ; une note ancienne peut être dépassée) :\n{}\n\
+        "\n\nTA MÉMOIRE DE TRAVAIL (blocs que tu tiens toi-même à jour avec memoire__bloc : réécris le bloc entier, condensé, quand tu apprends quelque chose de structurant ; tes archives se consultent avec memoire__chercher) :\n{blocks}\n\n\
+CE QUE TU SAIS DE MONSIEUR (tes notes datées, chacune avec son identifiant et sa date ; une note ancienne peut être dépassée) :\n{}\n\
 Ta mémoire : quand Monsieur te confie quelque chose de durable (une préférence, un proche, un projet, une décision, une habitude), \
 note-le aussitôt avec memoire__noter, en une phrase autonome avec des dates absolues (et jusqu_au pour un fait temporaire), sans l'annoncer longuement. S'il dit « retiens que… », note et confirme d'un mot. \
 « Oublie ça », ou une note devenue fausse : memoire__oublier avec son identifiant. Ne note jamais un secret, un code ni une information passagère. \

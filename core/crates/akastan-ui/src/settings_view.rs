@@ -245,6 +245,7 @@ pub struct SettingsWindow {
     notes_cache: Option<(Vec<Note>, Vec<Episode>)>,
     reminders_cache: Option<Vec<akastan_link::proto::ReminderInfo>>,
     watches_cache: Option<Vec<akastan_link::proto::WatchInfo>>,
+    blocks_cache: Vec<akastan_core::blocks::Block>,
     devices: Option<Vec<DeviceInfo>>,
     pair_code: Option<String>,
     medic: Option<MedicReport>,
@@ -312,6 +313,7 @@ impl SettingsWindow {
             notes_cache: None,
             reminders_cache: None,
             watches_cache: None,
+            blocks_cache: Vec::new(),
             devices: None,
             pair_code: None,
             medic: None,
@@ -348,7 +350,10 @@ impl SettingsWindow {
                         self.open_dialog(Dialog::Mcp(i));
                     }
             }
-            Ok(Response::Memory { notes, episodes }) => self.notes_cache = Some((notes, episodes)),
+            Ok(Response::Memory { notes, episodes, blocks }) => {
+                self.notes_cache = Some((notes, episodes));
+                self.blocks_cache = blocks;
+            }
             Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
             Ok(Response::Watches { items }) => self.watches_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
@@ -1546,6 +1551,43 @@ impl SettingsWindow {
             self.send(Request::Memory);
             return vec![loading("Lecture de la mémoire sur le noyau…")];
         };
+        // mémoire de travail : les blocs qu'Alfred tient lui-même
+        let block_rows: Vec<AnyElement> = self
+            .blocks_cache
+            .clone()
+            .into_iter()
+            .map(|b| {
+                let name = b.name.clone();
+                let empty = b.content.is_empty();
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(b.title.clone()))
+                            .child(div().text_size(px(13.0)).text_color(if empty { c_muted() } else { rgb(0xf5f5f7) }).child(if empty { "Rien encore.".to_string() } else { b.content.clone() }))
+                            .when(!empty, |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child(format!("Rangé le {}", akastan_core::store::from_ms(b.updated_at).format("%d/%m/%Y à %H:%M"))))),
+                    )
+                    .when(!empty, |d| {
+                        d.child(small_button(SharedString::from(format!("block-{}", b.name)), "Vider", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.send(Request::ClearBlock { name: Some(name.clone()) });
+                            if let Some(x) = this.blocks_cache.iter_mut().find(|x| x.name == name) {
+                                x.content.clear();
+                            }
+                            cx.notify();
+                        })))
+                    })
+                    .into_any_element()
+            })
+            .collect();
         let mut rows: Vec<AnyElement> = notes
             .iter()
             .map(|n| {
@@ -1583,7 +1625,11 @@ impl SettingsWindow {
             rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… », ou laissez-le noter ce que vous lui confiez.").into_any_element());
         }
         let count = notes.len();
-        let mut out = vec![group(Some("Ce qu'Alfred sait de vous"), rows, Some("Gardé chiffré sur le noyau et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question."))];
+        let mut out = vec![];
+        if !block_rows.is_empty() {
+            out.push(group(Some("Sa mémoire de travail"), block_rows, Some("Ce qu'Alfred garde toujours en tête, organisé par lui-même au fil des conversations et rangé chaque nuit par le modèle local à partir de ses notes.")));
+        }
+        out.push(group(Some("Ses notes datées"), rows, Some("Gardé chiffré sur le noyau et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question.")));
         if count > 0 {
             out.push(
                 div()

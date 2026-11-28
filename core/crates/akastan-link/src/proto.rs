@@ -67,6 +67,8 @@ pub enum Request {
     Memory,
     ForgetNote { id: String },
     ClearNotes,
+    /// Vider un bloc de la mémoire de travail (`None` : tous).
+    ClearBlock { name: Option<String> },
     ForgetEpisode { id: String },
     ClearHistory,
     /// Nouveau code d'appairage (pour ajouter un appareil).
@@ -115,7 +117,12 @@ pub enum ToClient {
 pub enum Response {
     Done,
     Settings { settings: Box<Settings>, secrets: Vec<String> },
-    Memory { notes: Vec<Note>, episodes: Vec<Episode> },
+    Memory {
+        notes: Vec<Note>,
+        episodes: Vec<Episode>,
+        #[serde(default)]
+        blocks: Vec<akastan_core::blocks::Block>,
+    },
     PairCode { code: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },
     Medic { report: MedicReport },

@@ -3,6 +3,7 @@
 
 pub mod actions;
 pub mod anonymizer;
+pub mod blocks;
 pub mod domain;
 pub mod error;
 pub mod finance;

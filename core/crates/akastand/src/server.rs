@@ -211,7 +211,17 @@ impl Core {
                 e.vault.delete_prefix(&prefix).map_err(|x| err(&x))?;
                 Response::Done
             }
-            Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))? },
+            Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))?, blocks: e.blocks.list().await.map_err(|x| err(&x))? },
+            Request::ClearBlock { name } => {
+                match name {
+                    Some(n) => e.blocks.set(&n, "").await.map_err(|x| err(&x))?,
+                    None => {
+                        e.blocks.clear().await.map_err(|x| err(&x))?;
+                    }
+                }
+                e.refill_warm();
+                Response::Done
+            }
             Request::ForgetNote { id } => {
                 e.notes.forget(&id).await.map_err(|x| err(&x))?;
                 Response::Done
