@@ -206,6 +206,8 @@ pub enum HudCommand {
     /// Ouvre les réglages sur une page (`mcp`, `memoire`…), relus depuis le disque ; `focus` : élément à
     /// mettre en avant (nom d'un serveur MCP qu'Alfred vient de préparer).
     OpenSettingsAt { page: String, focus: String },
+    /// Aperçu d'un fichier de Monsieur sur l'appareil (Quick Look), en lecture seule.
+    Preview { path: String },
 }
 
 /// Retours de l'interface vers le moteur.
@@ -306,7 +308,7 @@ impl HudState {
                 *self = Self { surfaces: kept, expires, ..Self::default() };
                 true
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } => false,
         }
     }
 

@@ -15,6 +15,7 @@ mod code_mode;
 mod devices;
 mod engine;
 mod fastpath;
+mod files;
 mod hub;
 mod medic;
 mod ollama;

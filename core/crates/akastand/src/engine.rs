@@ -661,6 +661,9 @@ impl Engine {
         for a in tasks_actions(&db, &reminders, &settings, &hud, &alarms) {
             registry.register(a)?;
         }
+        for a in crate::files::actions(&hud) {
+            registry.register(a)?;
+        }
         for a in alarm_actions(&alarms, &settings) {
             registry.register(a)?;
         }

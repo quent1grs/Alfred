@@ -102,6 +102,23 @@ fn overlay_options(bounds: Bounds<gpui_kit::Pixels>, display: Option<gpui_kit::D
     }
 }
 
+/// Aperçu d'un fichier sur cet appareil, en lecture seule : Quick Look sur Mac. Seulement un fichier existant du
+/// dossier personnel (le noyau l'a déjà vérifié ; on revérifie ici, côté appareil).
+fn preview(path: &str) {
+    let ok = directories::BaseDirs::new().is_some_and(|d| std::path::Path::new(path).canonicalize().is_ok_and(|p| p.starts_with(d.home_dir()) && p.exists()));
+    if !ok {
+        eprintln!("akastan : aperçu refusé ({path})");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("/usr/bin/qlmanage").arg("-p").arg(path).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    #[cfg(not(target_os = "macos"))]
+    let r: std::io::Result<std::process::Child> = Err(std::io::Error::other("aperçu : sur Mac seulement pour l'instant"));
+    if let Err(e) = r {
+        eprintln!("akastan : aperçu impossible ({e})");
+    }
+}
+
 impl Ui {
     fn apply(&mut self, cmd: HudCommand, cx: &mut App) {
         match &cmd {
@@ -117,6 +134,7 @@ impl Ui {
                 return;
             }
             HudCommand::Confirm(c) => self.open_confirm(c.clone(), cx),
+            HudCommand::Preview { path } => return preview(path),
             HudCommand::ConfirmDone(id) => {
                 if self.confirm.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|v| &v.confirm.action_id == id)) {
                     self.close_confirm(cx);
