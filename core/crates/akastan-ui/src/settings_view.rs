@@ -278,7 +278,15 @@ impl SettingsWindow {
         let pump = cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
             while let Some(req) = rx.recv().await {
                 let try_need = if let Request::Try { need } = &req { Some(need.clone()) } else { None };
-                let r = remote.call(req).await;
+                // noyau pas encore joint (démarrage, reconnexion) : on réessaie un moment au lieu d'abandonner
+                let mut r = remote.call(req.clone()).await;
+                for _ in 0..30 {
+                    if !matches!(&r, Err(e) if e == "noyau injoignable") {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                    r = remote.call(req.clone()).await;
+                }
                 if this.update(cx, |w, cx| {
                     w.apply(r, try_need);
                     cx.notify();
