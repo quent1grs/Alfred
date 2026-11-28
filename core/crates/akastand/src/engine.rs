@@ -855,6 +855,16 @@ impl Engine {
         }
     }
 
+    /// Ce que le cerveau voit des serveurs MCP (outils, Code Mode, outils autonomes).
+    pub async fn mcp_view(&self) -> crate::code_mode::McpView {
+        let s = self.settings.read().await;
+        crate::code_mode::McpView {
+            tools: self.mcp_catalog.read().await.clone(),
+            code_mode: s.brain.mcp_code_mode,
+            autonomous: s.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect(),
+        }
+    }
+
     async fn refresh_mcp(&self) {
         let servers: Vec<_> = self.settings.read().await.mcp.iter().filter(|m| m.enabled).cloned().collect();
         let mut out = Vec::new();
@@ -1215,8 +1225,8 @@ impl Engine {
 
     async fn open_home_session(self: &Arc<Self>, s: &Settings) -> Result<(Box<dyn akastan_brain::Session>, akastan_brain::tools::ToolBox), String> {
         let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
-        let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_catalog.read().await.clone(), Some((self.settings.clone(), self.settings_path.clone())));
-        let system = persona::home(&s.general.home_city) + &self.knowledge_stable().await;
+        let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, Some((self.settings.clone(), self.settings_path.clone())));
+        let system = persona::home(&s.general.home_city) + self.knowledge_stable().await.as_str();
         let t0 = std::time::Instant::now();
         let inner = akastan_brain::open(&provider, &self.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
         self.latency.lock().await.insert("brain_open", t0.elapsed().as_millis() as u32);
@@ -1306,7 +1316,7 @@ impl Engine {
                 }
                 let id = s.phone_provider_id().to_string();
                 let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
-                let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_catalog.read().await.clone(), (!phone).then(|| (me.settings.clone(), me.settings_path.clone())));
+                let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_view().await, (!phone).then(|| (me.settings.clone(), me.settings_path.clone())));
                 // à la maison, Alfred sait tout de suite ; au téléphone, rien avant la phrase secrète (voir call.rs)
                 let system = if phone {
                     persona::phone(&greeting, Utc::now(), s.tz())
@@ -1315,7 +1325,7 @@ impl Engine {
                     if external {
                         tools.taint();
                     }
-                    persona::home(&s.general.home_city) + &known
+                    persona::home(&s.general.home_city) + known.as_str()
                 };
                 let t0 = std::time::Instant::now();
                 let inner = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;

@@ -11,6 +11,7 @@
 mod alarms;
 mod alfred;
 mod call;
+mod code_mode;
 mod devices;
 mod engine;
 mod fastpath;

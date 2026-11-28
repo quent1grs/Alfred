@@ -291,6 +291,8 @@ pub struct Brain {
     pub night_provider: String,
     /// Garder une session du cerveau prête d'avance (≈ 150 Mo en permanence ; ~1–3 s gagnées).
     pub warm_session: bool,
+    /// Code Mode MCP : le cerveau cherche les outils et les enchaîne par un court script, au lieu de les voir tous.
+    pub mcp_code_mode: bool,
 }
 
 impl Default for Brain {
@@ -304,6 +306,7 @@ impl Default for Brain {
             phone_provider: String::new(),
             night_provider: "local".into(),
             warm_session: false,
+            mcp_code_mode: true,
         }
     }
 }

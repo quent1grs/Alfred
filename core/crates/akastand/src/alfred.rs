@@ -159,7 +159,7 @@ pub fn background_toolbox(actions: ActionService, weather: Option<Arc<Weather>>)
     tb
 }
 
-pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: Vec<(String, String, String, Value)>, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
+pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: crate::code_mode::McpView, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
     // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur
     if let Some((st, path)) = settings {
@@ -273,23 +273,49 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         });
         tools.push(if taints(&name) { t.tainting() } else { t });
     }
-    // outils MCP : appelés au travers de l'action générique « mcp.call »
-    for (server, tool, description, schema) in mcp {
-        let a = actions.clone();
-        let (s2, t2) = (server.clone(), tool.clone());
-        let name: String = format!("{server}__{tool}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
+    // outils MCP : appelés au travers de l'action générique « mcp.call » (accord de Monsieur selon l'outil)
+    let call_mcp = |a: ActionService, server: String, tool: String, args: Value, tainted: bool| async move {
+        match a.request("mcp.call", json!({"server": server, "tool": tool, "args": args}), "alfred", tainted).await {
+            Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
+            Err(e) => json!({"erreur": e.to_string()}),
+        }
+    };
+    if mcp.code_mode && !mcp.tools.is_empty() {
+        use crate::code_mode::{CALL_DESC, EXEC_DESC, SEARCH_DESC};
+        let view = mcp.clone();
+        tools.push(Tool::new("mcp__chercher", SEARCH_DESC, json!({"type": "object", "properties": {"requete": {"type": "string", "description": "mots-clés ; vide : tous les outils"}}}), move |v, _| {
+            let r = crate::code_mode::search(&view, v["requete"].as_str().unwrap_or_default());
+            async move { r }
+        }));
+        let (a, view) = (actions.clone(), mcp.clone());
         tools.push(
-            Tool::new(&name, &format!("[{server}] {description}"), schema, move |v, ctx| {
-                let (a, s2, t2) = (a.clone(), s2.clone(), t2.clone());
-                async move {
-                    match a.request("mcp.call", json!({"server": s2, "tool": t2, "args": v}), "alfred", ctx.tainted).await {
-                        Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
-                        Err(e) => json!({"erreur": e.to_string()}),
-                    }
-                }
+            Tool::new("mcp__executer", EXEC_DESC, json!({"type": "object", "required": ["script"], "properties": {"script": {"type": "string"}}}), move |v, ctx| {
+                let (a, view) = (a.clone(), view.clone());
+                async move { crate::code_mode::execute(a, view, v["script"].as_str().unwrap_or_default().to_string(), ctx.tainted).await }
             })
             .tainting(),
         );
+        let a = actions.clone();
+        tools.push(
+            Tool::new("mcp__appeler", CALL_DESC, json!({"type": "object", "required": ["serveur", "outil"], "properties": {"serveur": {"type": "string"}, "outil": {"type": "string"}, "arguments": {"type": "object"}}}), move |v, ctx| {
+                let a = a.clone();
+                call_mcp(a, v["serveur"].as_str().unwrap_or_default().to_string(), v["outil"].as_str().unwrap_or_default().to_string(), if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) }, ctx.tainted)
+            })
+            .tainting(),
+        );
+    } else {
+        for (server, tool, description, schema) in mcp.tools {
+            let a = actions.clone();
+            let (s2, t2) = (server.clone(), tool.clone());
+            let name: String = format!("{server}__{tool}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
+            tools.push(
+                Tool::new(&name, &format!("[{server}] {description}"), schema, move |v, ctx| {
+                    let (a, s2, t2) = (a.clone(), s2.clone(), t2.clone());
+                    call_mcp(a, s2, t2, v, ctx.tainted)
+                })
+                .tainting(),
+            );
+        }
     }
     ToolBox::new(tools)
 }
