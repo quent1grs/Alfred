@@ -31,6 +31,9 @@ pub fn track(window: &Window, rects: &[gpui_kit::Bounds<gpui_kit::Pixels>], hold
     let f = win.frame();
     let p = gpui_kit::point(gpui_kit::px((m.x - f.origin.x) as f32), gpui_kit::px((f.size.height - (m.y - f.origin.y)) as f32));
     let inside = hold || rects.iter().any(|b| b.contains(&p));
+    if std::env::var_os("AKASTAN_DEBUG_HUD").is_some() {
+        eprintln!("hud : souris {p:?} brute ({}, {}) cadre ({}, {}, {}, {}) cartes {:?} dedans {inside} ignore {}", m.x, m.y, f.origin.x, f.origin.y, f.size.width, f.size.height, rects.iter().map(|b| (f32::from(b.origin.x) as i32, f32::from(b.origin.y) as i32, f32::from(b.size.width) as i32, f32::from(b.size.height) as i32)).collect::<Vec<_>>(), win.ignoresMouseEvents());
+    }
     if win.ignoresMouseEvents() == inside {
         win.setIgnoresMouseEvents(!inside);
     }

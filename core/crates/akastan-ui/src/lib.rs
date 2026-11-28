@@ -161,7 +161,9 @@ impl Ui {
             }
             let events = self.events.clone();
             let id = s.id.clone();
-            if let Ok(w) = cx.open_window(overlay_options(b, Some(display.id())), |window, cx| {
+            let mut opts = overlay_options(b, Some(display.id()));
+            opts.is_movable = true; // Monsieur peut la déplacer
+            if let Ok(w) = cx.open_window(opts, |window, cx| {
                 native::make_floating(window);
                 cx.new(|_| SurfaceWindow::new(s, events))
             }) {
@@ -178,7 +180,8 @@ impl Ui {
             return;
         }
         self.tracking = !hits.borrow().is_empty();
-        let _ = self._hud.update(cx, |_, window, _| native::track(window, &hits.borrow(), hold));
+        let rects: Vec<Bounds<gpui_kit::Pixels>> = hits.borrow().iter().map(|(_, b)| *b).collect();
+        let _ = self._hud.update(cx, |_, window, _| native::track(window, &rects, hold));
     }
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
@@ -375,6 +378,18 @@ pub fn run(cfg: UiConfig) {
                         HudEvent::Demo => {
                             ui.demo(cx);
                             false
+                        }
+                        HudEvent::Gesture { surface, gesture } if gesture == "dismiss" || gesture == "pin" => {
+                            // geste sur une carte à fenêtre propre : appliqué ici, puis noté par le noyau
+                            let changed = ui.hud_view.update(cx, |v, cx| {
+                                let c = if gesture == "dismiss" { v.state.dismiss(surface) } else { v.state.pin(surface) };
+                                cx.notify();
+                                c
+                            });
+                            if changed {
+                                ui.sync_surfaces(cx);
+                            }
+                            true
                         }
                         HudEvent::Hush => {
                             ui.apply(HudCommand::Clear, cx);

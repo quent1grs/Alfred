@@ -699,19 +699,78 @@ pub fn window_bounds(s: &Surface, screen: Bounds<Pixels>) -> Bounds<Pixels> {
 pub struct SurfaceWindow {
     pub surface: Surface,
     events: UnboundedSender<HudEvent>,
+    /// Glissé en cours : (départ souris, décalage) ; départ `None` au trackpad.
+    drag: Option<(Option<f32>, f32)>,
+    /// Bouton appuyé ici (déplacement de la fenêtre au-delà de quelques pixels).
+    press: Option<gpui_kit::Point<Pixels>>,
 }
 
 impl SurfaceWindow {
     pub fn new(surface: Surface, events: UnboundedSender<HudEvent>) -> Self {
-        Self { surface, events }
+        Self { surface, events, drag: None, press: None }
+    }
+
+    /// Fin du glissé à deux doigts : la carte part si on l'a poussée assez loin vers l'extérieur de l'écran.
+    fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if let Some((_, dx)) = self.drag.take() {
+            let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
+            let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
+            if dx * hud_view::outward(card, f32::from(screen.size.width)) > hud_view::SWIPE {
+                let _ = self.events.send(HudEvent::Gesture { surface: self.surface.id.clone(), gesture: "dismiss".into() });
+            }
+        }
+        cx.notify();
     }
 }
 
 impl Render for SurfaceWindow {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut s = self.surface.clone();
         s.place.width = None; // la fenêtre a déjà la bonne largeur
-        div().size_full().font_family(theme::FONT).text_color(theme::text()).child(panel_fill(&s, Some(self.events.clone())))
+        let dx = self.drag.map_or(0.0, |d| d.1);
+        div()
+            .id("surface")
+            .size_full()
+            .relative()
+            .left(px(dx))
+            .opacity((1.0 - dx.abs() / (hud_view::SWIPE * 2.2)).clamp(0.15, 1.0))
+            .font_family(theme::FONT)
+            .text_color(theme::text())
+            .child(panel_fill(&s, Some(self.events.clone())))
+            // mêmes gestes que les cartes du HUD : glisser à deux doigts vers l'extérieur pour congédier, tirer à la
+            // souris pour déplacer, clic droit pour épingler
+            .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
+                let d = ev.delta.pixel_delta(window.line_height());
+                let (x, y) = (f32::from(d.x), f32::from(d.y));
+                match ev.touch_phase {
+                    gpui_kit::TouchPhase::Ended => this.release(window, cx),
+                    _ if x.abs() > y.abs() || this.drag.is_some() => {
+                        let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
+                        let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
+                        let out = hud_view::outward(card, f32::from(screen.size.width));
+                        let g = this.drag.get_or_insert((None, 0.0));
+                        g.1 += if x * out < 0.0 { x * 0.25 } else { x };
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            // la fenêtre ne part qu'après quelques pixels bouton appuyé : un simple clic reste aux boutons de la carte
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| this.press = Some(ev.position)))
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, _| this.press = None))
+            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, _| {
+                if let Some(p) = this.press {
+                    if ev.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                        this.press = None;
+                    } else if (f32::from(ev.position.x - p.x)).abs() + (f32::from(ev.position.y - p.y)).abs() > 4.0 {
+                        this.press = None;
+                        window.start_window_move();
+                    }
+                }
+            }))
+            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|this, _: &gpui_kit::MouseDownEvent, _, _| {
+                let _ = this.events.send(HudEvent::Gesture { surface: this.surface.id.clone(), gesture: "pin".into() });
+            }))
     }
 }
 

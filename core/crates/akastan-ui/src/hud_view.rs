@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use akastan_core::hud::{Body, Card, CardKind, HudEvent, HudState, Presence, Row};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
+    Animation, Bounds, Pixels, AnimationExt as _, AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
     Styled, Window, div, ease_in_out, prelude::*, px,
 };
 
@@ -15,31 +15,42 @@ use akastan_core::ui::{Surface, Zone};
 
 use crate::{chart, surface_view, theme};
 
+/// Rectangles des cartes (identifiant, cadre), notés au rendu.
+pub type Hits = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
+
 pub struct HudView {
     pub state: HudState,
     /// Gestes vers le noyau.
     pub events: Option<tokio::sync::mpsc::UnboundedSender<HudEvent>>,
     /// Rectangles des cartes au dernier rendu : seules zones où le HUD capte la souris.
-    pub hits: Rc<RefCell<Vec<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
-    /// Carte en train d'être glissée (souris ou deux doigts).
+    pub hits: Hits,
+    /// Carte en train d'être déplacée (souris) ou glissée (deux doigts).
     pub drag: Option<Drag>,
+    /// Cartes que Monsieur a déplacées : leur coin haut-gauche, dans la fenêtre.
+    pub moved: std::collections::HashMap<String, gpui_kit::Point<Pixels>>,
 }
 
 #[derive(Debug, Clone)]
 pub struct Drag {
     pub id: String,
-    /// Décalage horizontal accumulé.
     pub dx: f32,
-    /// Point de départ (souris) ; `None` pour un glissé au trackpad.
-    from: Option<f32>,
+    pub dy: f32,
+    /// Départ de la souris (déplacement) ; `None` pour un glissé au trackpad (congédier).
+    from: Option<(f32, f32)>,
 }
 
-/// Au-delà, la carte part.
-const SWIPE: f32 = 110.0;
+/// Au-delà, une carte glissée vers l'extérieur part.
+pub const SWIPE: f32 = 110.0;
+
+/// Sens « vers l'extérieur » d'une carte : vers le bord d'écran le plus proche (+1 à droite, -1 à gauche).
+pub fn outward(card: Bounds<Pixels>, screen_width: f32) -> f32 {
+    let center = f32::from(card.origin.x) + f32::from(card.size.width) / 2.0;
+    if center >= screen_width / 2.0 { 1.0 } else { -1.0 }
+}
 
 impl HudView {
     pub fn new() -> Self {
-        Self { state: HudState::default(), events: None, hits: Rc::new(RefCell::new(Vec::new())), drag: None }
+        Self { state: HudState::default(), events: None, hits: Rc::new(RefCell::new(Vec::new())), drag: None, moved: Default::default() }
     }
 
     fn send(&self, ev: HudEvent) {
@@ -48,29 +59,52 @@ impl HudView {
         }
     }
 
-    /// Fin d'un glissé : la carte part si on est allé assez loin, sinon elle revient.
-    fn release(&mut self, cx: &mut Context<Self>) {
+    fn bounds_of(&self, id: &str) -> Option<Bounds<Pixels>> {
+        self.hits.borrow().iter().find(|(i, _)| i == id).map(|(_, b)| *b)
+    }
+
+    /// Fin d'un geste. À la souris : la carte reste où on l'a posée. Au trackpad : elle part si on l'a glissée
+    /// assez loin vers l'extérieur, sinon elle revient.
+    fn release(&mut self, screen_width: f32, cx: &mut Context<Self>) {
         let Some(d) = self.drag.take() else { return };
-        if d.dx.abs() > SWIPE && self.state.dismiss(&d.id) {
-            self.send(HudEvent::Gesture { surface: d.id.clone(), gesture: "dismiss".into() });
-            self.send(HudEvent::Dismiss(d.id));
+        match d.from {
+            Some(_) if d.dx.abs() + d.dy.abs() > 4.0 => {
+                // le cadre noté au dernier rendu inclut déjà le décalage du glissé : c'est la position posée
+                if let Some(b) = self.bounds_of(&d.id) {
+                    self.moved.insert(d.id.clone(), b.origin);
+                    self.send(HudEvent::Gesture { surface: d.id, gesture: "move".into() });
+                }
+            }
+            None => {
+                let out = self.bounds_of(&d.id).map_or(1.0, |b| outward(b, screen_width));
+                if d.dx * out > SWIPE && self.state.dismiss(&d.id) {
+                    self.moved.remove(&d.id);
+                    self.send(HudEvent::Gesture { surface: d.id.clone(), gesture: "dismiss".into() });
+                    self.send(HudEvent::Dismiss(d.id));
+                }
+            }
+            _ => {}
         }
         cx.notify();
     }
 
-    /// Une carte qui se glisse pour la congédier (deux doigts ou souris), s'épingle d'un clic droit et ne
-    /// disparaît pas tant qu'on la regarde. Son rectangle est noté pour que le HUD ne capte la souris que là.
+    /// Une carte : se déplace à la souris, se congédie en la glissant à deux doigts vers l'extérieur, s'épingle d'un
+    /// clic droit, ne disparaît pas tant qu'on la regarde. Son rectangle est noté pour que le HUD ne capte la souris
+    /// que là.
     fn grab(&self, id: &str, el: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let dx = self.drag.as_ref().filter(|d| d.id == id).map_or(0.0, |d| d.dx);
+        let (dx, dy) = self.drag.as_ref().filter(|d| d.id == id).map_or((0.0, 0.0), |d| (d.dx, d.dy));
+        let swiping = self.drag.as_ref().is_some_and(|d| d.id == id && d.from.is_none());
         let hits = self.hits.clone();
+        let key = id.to_string();
         let (a, b, c, d, e, f) = (id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string(), id.to_string());
         div()
             .id(SharedString::from(format!("grab-{id}")))
             .relative()
             .left(px(dx))
-            .opacity((1.0 - dx.abs() / (SWIPE * 2.2)).clamp(0.15, 1.0))
+            .top(px(dy))
+            .when(swiping, |el| el.opacity((1.0 - dx.abs() / (SWIPE * 2.2)).clamp(0.15, 1.0)))
             .child(el)
-            .child(gpui_kit::canvas(move |bounds, _, _| hits.borrow_mut().push(bounds), |_, _, _, _| {}).absolute().size_full())
+            .child(gpui_kit::canvas(move |bounds, _, _| hits.borrow_mut().push((key.clone(), bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if *over {
                     if this.state.hovered.as_deref() != Some(a.as_str()) {
@@ -85,12 +119,15 @@ impl HudView {
             .on_scroll(cx.listener(move |this, ev: &gpui_kit::ScrollEvent, window, cx| {
                 let delta = ev.delta.pixel_delta(window.line_height());
                 let (x, y) = (f32::from(delta.x), f32::from(delta.y));
+                let width = f32::from(window.viewport_size().width);
                 match ev.touch_phase {
-                    gpui_kit::TouchPhase::Ended => this.release(cx),
+                    gpui_kit::TouchPhase::Ended => this.release(width, cx),
                     _ if x.abs() > y.abs() || this.drag.as_ref().is_some_and(|d| d.id == b) => {
-                        let d = this.drag.get_or_insert(Drag { id: b.clone(), dx: 0.0, from: None });
-                        if d.id == b {
-                            d.dx += x;
+                        let out = this.bounds_of(&b).map_or(1.0, |bb| outward(bb, width));
+                        let g = this.drag.get_or_insert(Drag { id: b.clone(), dx: 0.0, dy: 0.0, from: None });
+                        if g.id == b && g.from.is_none() {
+                            // vers l'intérieur, la carte résiste (elle ne part que vers l'extérieur)
+                            g.dx += if x * out < 0.0 { x * 0.25 } else { x };
                         }
                         cx.notify();
                     }
@@ -98,24 +135,27 @@ impl HudView {
                 }
             }))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                this.drag = Some(Drag { id: c.clone(), dx: 0.0, from: Some(f32::from(ev.position.x)) });
+                this.drag = Some(Drag { id: c.clone(), dx: 0.0, dy: 0.0, from: Some((f32::from(ev.position.x), f32::from(ev.position.y))) });
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, ev: &gpui_kit::MouseMoveEvent, window, cx| {
                 if let Some(drag) = this.drag.as_mut().filter(|x| x.id == d)
-                    && let Some(from) = drag.from
+                    && let Some((fx, fy)) = drag.from
                 {
                     if ev.pressed_button == Some(gpui_kit::MouseButton::Left) {
-                        drag.dx = f32::from(ev.position.x) - from;
+                        drag.dx = f32::from(ev.position.x) - fx;
+                        drag.dy = f32::from(ev.position.y) - fy;
                     } else {
-                        this.release(cx);
+                        let w = f32::from(window.viewport_size().width);
+                        this.release(w, cx);
                     }
                     cx.notify();
                 }
             }))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |this, _: &gpui_kit::MouseUpEvent, _, cx| {
+            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(move |this, _: &gpui_kit::MouseUpEvent, window, cx| {
                 if this.drag.as_ref().is_some_and(|x| x.id == e) {
-                    this.release(cx);
+                    let w = f32::from(window.viewport_size().width);
+                    this.release(w, cx);
                 }
             }))
             .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _, cx| {
@@ -349,13 +389,32 @@ fn zone<'a>(s: &'a HudState, z: Zone) -> impl Iterator<Item = &'a Surface> + 'a 
 
 impl HudView {
     fn stack<'a>(&self, items: impl Iterator<Item = &'a Surface>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        items.map(|x| self.grab(&x.id, surface_view::panel(x, None), cx)).collect()
+        items.filter(|x| !self.moved.contains_key(&x.id)).map(|x| self.grab(&x.id, surface_view::panel(x, None), cx)).collect()
+    }
+
+    /// Cartes déplacées par Monsieur : là où il les a posées.
+    fn placed(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        for (id, at) in self.moved.iter() {
+            let el = if let Some(s) = self.state.surfaces.iter().find(|s| &s.id == id && !s.interactive()) {
+                surface_view::panel(s, None)
+            } else if let Some(c) = self.state.cards.iter().find(|c| &c.id == id) {
+                div().w(px(360.0)).child(card(c)).into_any_element()
+            } else {
+                continue;
+            };
+            out.push(div().absolute().left(at.x).top(at.y).child(self.grab(id, el, cx)).into_any_element());
+        }
+        out
     }
 }
 
 impl Render for HudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hits.borrow_mut().clear();
+        // cartes disparues : on oublie où elles avaient été posées
+        let alive: Vec<String> = self.state.surfaces.iter().map(|s| s.id.clone()).chain(self.state.cards.iter().map(|c| c.id.clone())).collect();
+        self.moved.retain(|id, _| alive.contains(id));
         let s = &self.state;
         let active = s.presence != Presence::Idle;
         let full: Vec<&Surface> = zone(s, Zone::Full).collect();
@@ -395,7 +454,7 @@ impl Render for HudView {
                     .items_end()
                     .max_h(px(2000.0))
                     // les 5 cartes les plus récentes, puis les surfaces de droite : la colonne ne sort jamais de l'écran
-                    .children(s.cards.iter().rev().take(5).rev().map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect::<Vec<_>>())
+                    .children(s.cards.iter().rev().take(5).rev().filter(|c| !self.moved.contains_key(&c.id)).map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect::<Vec<_>>())
                     .children(self.stack(zone(s, Zone::Right), cx)),
             )
             .child(col(div()).top(px(96.0)).left(px(44.0)).children(self.stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)), cx)))
@@ -405,6 +464,7 @@ impl Render for HudView {
             .child(col(div()).top(px(84.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Top), cx)))
             .child(col(div()).bottom(px(60.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Bottom), cx)))
             .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(16.0)).children(self.stack(zone(s, Zone::Center), cx)))
+            .children(self.placed(cx))
             .children(zone(s, Zone::At).map(|x| div().absolute().left(gpui_kit::relative(x.place.x)).top(gpui_kit::relative(x.place.y)).child(self.grab(&x.id, surface_view::panel(x, None), cx))).collect::<Vec<_>>())
     }
 }
