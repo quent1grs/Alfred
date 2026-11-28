@@ -202,6 +202,7 @@ version = "0.2.0"
 dependencies = [
  "akastan-core",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "chrono-tz",
  "futures-util",
@@ -209,13 +210,16 @@ dependencies = [
  "hex",
  "interprocess",
  "reqwest",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -316,6 +320,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tray-icon",
+ "url",
  "wayland-backend",
  "wayland-client",
  "windows-sys 0.61.2",

@@ -1,6 +1,10 @@
 //! Client MCP : serveurs ajoutés dans les réglages, en `stdio` (programme lancé par Akastan) ou en HTTP
-//! « streamable » (HTTPS). Les valeurs secrètes (variables d'environnement, en-têtes) viennent du trousseau.
-//! Chaque serveur n'est lancé que lorsqu'Alfred en a besoin, puis arrêté à la fin de la conversation.
+//! « streamable » (HTTPS). Les valeurs secrètes (variables d'environnement, en-têtes, clé, jetons OAuth) viennent
+//! du coffre. Chaque serveur n'est lancé que lorsqu'Alfred en a besoin, puis arrêté à la fin de la conversation.
+//!
+//! Deux époques du protocole : la v2 (2026-07-28 : sans poignée de main ni session, version et capacités dans
+//! `_meta` de chaque requête, en-têtes `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`, `Mcp-Param-*`) d'abord ;
+//! si le serveur ne la connaît pas, l'ancienne (`initialize`, `Mcp-Session-Id`).
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -9,6 +13,7 @@ use std::time::Duration;
 
 use akastan_core::secrets::{Vault, mcp_key};
 use akastan_core::settings::{McpServer, McpTransport};
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -16,14 +21,32 @@ use tokio::sync::Mutex;
 
 use crate::{Error, Result};
 
-const PROTOCOL: &str = "2025-06-18";
+/// Version moderne du protocole.
+pub const MODERN: &str = "2026-07-28";
+/// Version proposée aux anciens serveurs (`initialize`).
+const LEGACY: &str = "2025-11-25";
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+/// `_meta` d'une requête v2 : version, capacités, identité du client.
+pub fn meta(version: &str) -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "akastan", "version": env!("CARGO_PKG_VERSION")},
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct RemoteTool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Era {
+    Modern(String),
+    Legacy(String),
 }
 
 #[allow(clippy::large_enum_variant)] // une seule instance par serveur
@@ -36,6 +59,28 @@ pub struct McpClient {
     pub server: McpServer,
     link: Mutex<Link>,
     ids: AtomicU64,
+    era: std::sync::Mutex<Era>,
+    /// Paramètres d'outils à recopier en en-têtes (`x-mcp-header`) : outil → (paramètre, en-tête).
+    header_params: std::sync::Mutex<HashMap<String, Vec<(String, String)>>>,
+}
+
+/// Réponse d'un serveur : résultat, ou erreur JSON-RPC (code, message, données).
+enum Reply {
+    Ok(Value),
+    Rpc(i64, String, Value),
+}
+
+/// Valeur d'en-tête : ASCII imprimable tel quel, sinon `=?base64?…?=`.
+fn header_value(v: &str) -> String {
+    if v.chars().all(|c| c.is_ascii() && !c.is_ascii_control()) && !v.starts_with(' ') && !v.ends_with(' ') {
+        v.to_string()
+    } else {
+        format!("=?base64?{}?=", base64::engine::general_purpose::STANDARD.encode(v.as_bytes()))
+    }
+}
+
+fn token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 impl McpClient {
@@ -56,40 +101,113 @@ impl McpClient {
             }
             McpTransport::Http { url, headers } => {
                 let http = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| Error::Mcp(e.to_string()))?;
-                let headers = headers.iter().filter_map(|h| vault.get(&mcp_key(&server.name, h)).map(|v| (h.clone(), v.expose().to_string()))).collect();
-                Link::Http { http, url: url.clone(), headers, session: None }
+                let mut hs: Vec<(String, String)> = headers.iter().filter_map(|h| vault.get(&mcp_key(&server.name, h)).map(|v| (h.clone(), v.expose().to_string()))).collect();
+                if let Some(h) = crate::mcp_auth::header(&server.name, &server.auth, vault).await? {
+                    hs.retain(|(k, _)| !k.eq_ignore_ascii_case(&h.0));
+                    hs.push(h);
+                }
+                Link::Http { http, url: url.clone(), headers: hs, session: None }
             }
         };
-        let c = Self { server: server.clone(), link: Mutex::new(link), ids: AtomicU64::new(0) };
-        c.request("initialize", json!({"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "akastan", "version": env!("CARGO_PKG_VERSION")}})).await?;
-        c.notify("notifications/initialized").await?;
+        let c = Self { server: server.clone(), link: Mutex::new(link), ids: AtomicU64::new(0), era: std::sync::Mutex::new(Era::Modern(MODERN.into())), header_params: Default::default() };
+        c.negotiate().await?;
         Ok(c)
     }
 
+    /// v2 d'abord (`server/discover`) ; une erreur moderne reconnue reste en v2, tout autre échec passe à l'ancienne.
+    async fn negotiate(&self) -> Result<()> {
+        match self.raw("server/discover", json!({}), None).await {
+            Ok(Reply::Ok(_)) => return Ok(()),
+            Ok(Reply::Rpc(-32022, _, data)) => {
+                let supported: Vec<String> = data["supported"].as_array().or(data["supportedVersions"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+                if let Some(v) = supported.iter().filter(|v| v.as_str() >= "2026-01-01").max() {
+                    *self.era.lock().unwrap() = Era::Modern(v.clone());
+                    return Ok(());
+                }
+            }
+            Ok(Reply::Rpc(-32020 | -32021, msg, _)) => return Err(Error::Mcp(format!("{} : {msg}", self.server.name))),
+            Err(Error::Mcp(m)) if m.contains("HTTP 401") || m.contains("HTTP 403") => {
+                return Err(Error::Mcp(format!("{} : authentification refusée (Réglages > Outils MCP)", self.server.name)));
+            }
+            _ => {}
+        }
+        // ancienne époque : poignée de main
+        *self.era.lock().unwrap() = Era::Legacy(LEGACY.into());
+        let r = self.request("initialize", json!({"protocolVersion": LEGACY, "capabilities": {}, "clientInfo": {"name": "akastan", "version": env!("CARGO_PKG_VERSION")}})).await?;
+        if let Some(v) = r["protocolVersion"].as_str() {
+            *self.era.lock().unwrap() = Era::Legacy(v.to_string());
+        }
+        self.notify("notifications/initialized").await
+    }
+
     pub async fn list_tools(&self) -> Result<Vec<RemoteTool>> {
-        let r = self.request("tools/list", json!({})).await?;
-        Ok(r["tools"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .map(|t| RemoteTool {
-                        name: t["name"].as_str().unwrap_or_default().into(),
-                        description: t["description"].as_str().unwrap_or_default().chars().take(500).collect(),
-                        schema: if t["inputSchema"].is_object() { t["inputSchema"].clone() } else { json!({"type": "object"}) },
-                    })
-                    .filter(|t| !t.name.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default())
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut headers = HashMap::new();
+        for _ in 0..10 {
+            let r = self.request("tools/list", cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor": c}))).await?;
+            for t in r["tools"].as_array().into_iter().flatten() {
+                let name = t["name"].as_str().unwrap_or_default().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let schema = if t["inputSchema"].is_object() { t["inputSchema"].clone() } else { json!({"type": "object"}) };
+                // paramètres recopiés en en-têtes : une annotation invalide écarte l'outil
+                let mut hp = Vec::new();
+                let mut valid = true;
+                for (p, def) in schema["properties"].as_object().into_iter().flatten() {
+                    if let Some(h) = def.get("x-mcp-header") {
+                        match h.as_str() {
+                            Some(h) if token(h) => hp.push((p.clone(), h.to_string())),
+                            _ => valid = false,
+                        }
+                    }
+                }
+                if !valid {
+                    continue;
+                }
+                if !hp.is_empty() {
+                    headers.insert(name.clone(), hp);
+                }
+                out.push(RemoteTool { name, description: t["description"].as_str().unwrap_or_default().chars().take(500).collect(), schema });
+            }
+            cursor = r["nextCursor"].as_str().map(String::from);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        *self.header_params.lock().unwrap() = headers;
+        Ok(out)
     }
 
     /// Appelle un outil ; renvoie le texte des contenus (borné).
     pub async fn call(&self, tool: &str, args: Value) -> Result<String> {
-        let r = self.request("tools/call", json!({"name": tool, "arguments": args})).await?;
+        let mut extra = vec![("Mcp-Name".to_string(), header_value(tool))];
+        if let Some(hp) = self.header_params.lock().unwrap().get(tool) {
+            for (p, h) in hp {
+                let v = match &args[p] {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::Bool(b) => Some(b.to_string()),
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    extra.push((format!("Mcp-Param-{h}"), header_value(&v)));
+                }
+            }
+        }
+        let r = match self.raw("tools/call", json!({"name": tool, "arguments": args}), Some(extra)).await? {
+            Reply::Ok(v) => v,
+            Reply::Rpc(_, m, _) => return Err(Error::Mcp(m)),
+        };
+        if r["resultType"].as_str() == Some("input_required") {
+            return Err(Error::Mcp("le serveur demande une précision qu'Akastan ne sait pas encore fournir".into()));
+        }
         let text: String = r["content"]
             .as_array()
             .map(|a| a.iter().filter_map(|c| c["text"].as_str()).collect::<Vec<_>>().join("\n"))
-            .unwrap_or_else(|| r.to_string());
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| if r["structuredContent"].is_null() { r.to_string() } else { r["structuredContent"].to_string() });
         let text: String = text.chars().take(12_000).collect();
         if r["isError"].as_bool() == Some(true) {
             return Err(Error::Mcp(text));
@@ -99,6 +217,7 @@ impl McpClient {
 
     async fn notify(&self, method: &str) -> Result<()> {
         let msg = json!({"jsonrpc": "2.0", "method": method});
+        let era = self.era.lock().unwrap().clone();
         let mut link = self.link.lock().await;
         match &mut *link {
             Link::Stdio { stdin, .. } => write_line(stdin, &msg).await,
@@ -106,6 +225,9 @@ impl McpClient {
                 let mut req = http.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&msg);
                 for (k, v) in headers.iter() {
                     req = req.header(k.as_str(), v.as_str());
+                }
+                if let Era::Legacy(v) = &era {
+                    req = req.header("MCP-Protocol-Version", v.as_str());
                 }
                 if let Some(s) = session {
                     req = req.header("Mcp-Session-Id", s.as_str());
@@ -117,19 +239,36 @@ impl McpClient {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        match self.raw(method, params, None).await? {
+            Reply::Ok(v) => Ok(v),
+            Reply::Rpc(_, m, _) => Err(Error::Mcp(m)),
+        }
+    }
+
+    /// Une requête JSON-RPC, selon l'époque du serveur.
+    async fn raw(&self, method: &str, mut params: Value, extra: Option<Vec<(String, String)>>) -> Result<Reply> {
         let id = self.ids.fetch_add(1, Ordering::Relaxed) + 1;
+        let era = self.era.lock().unwrap().clone();
+        if let Era::Modern(v) = &era
+            && let Some(p) = params.as_object_mut()
+        {
+            p.insert("_meta".into(), meta(v));
+        }
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut link = self.link.lock().await;
         let reply = match &mut *link {
             Link::Stdio { stdin, stdout, .. } => {
                 write_line(stdin, &msg).await?;
-                tokio::time::timeout(TIMEOUT, async {
+                // la découverte v2 n'attend pas longtemps : un ancien serveur peut ne rien répondre
+                let wait = if method == "server/discover" { Duration::from_secs(10) } else { TIMEOUT };
+                tokio::time::timeout(wait, async {
                     loop {
                         let line = stdout.next_line().await.map_err(|e| Error::Mcp(e.to_string()))?.ok_or_else(|| Error::Mcp("serveur arrêté".into()))?;
                         if let Ok(v) = serde_json::from_str::<Value>(&line)
-                            && v["id"] == json!(id) {
-                                return Ok::<Value, Error>(v);
-                            }
+                            && v["id"] == json!(id)
+                        {
+                            return Ok::<Value, Error>(v);
+                        }
                     }
                 })
                 .await
@@ -140,33 +279,47 @@ impl McpClient {
                 for (k, v) in headers.iter() {
                     req = req.header(k.as_str(), v.as_str());
                 }
-                if let Some(s) = session.as_ref() {
-                    req = req.header("Mcp-Session-Id", s.as_str());
+                match &era {
+                    Era::Modern(v) => {
+                        req = req.header("MCP-Protocol-Version", v.as_str()).header("Mcp-Method", method);
+                        for (k, v) in extra.iter().flatten() {
+                            req = req.header(k.as_str(), v.as_str());
+                        }
+                    }
+                    Era::Legacy(v) => {
+                        if method != "initialize" {
+                            req = req.header("MCP-Protocol-Version", v.as_str());
+                        }
+                        if let Some(s) = session.as_ref() {
+                            req = req.header("Mcp-Session-Id", s.as_str());
+                        }
+                    }
                 }
                 let resp = req.send().await.map_err(|e| Error::Mcp(e.without_url().to_string()))?;
-                if let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok()) {
+                if matches!(era, Era::Legacy(_))
+                    && let Some(s) = resp.headers().get("mcp-session-id").and_then(|h| h.to_str().ok())
+                {
                     *session = Some(s.to_string());
                 }
-                if !resp.status().is_success() {
-                    return Err(Error::Mcp(format!("HTTP {}", resp.status())));
-                }
+                let status = resp.status();
                 let sse = resp.headers().get("content-type").and_then(|h| h.to_str().ok()).is_some_and(|c| c.contains("event-stream"));
                 let body = resp.text().await.map_err(|e| Error::Mcp(e.to_string()))?;
-                if sse {
-                    body.lines()
-                        .filter_map(|l| l.strip_prefix("data:"))
-                        .filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok())
-                        .find(|v| v["id"] == json!(id))
-                        .ok_or_else(|| Error::Mcp("réponse absente".into()))?
+                let parsed: Option<Value> = if sse {
+                    body.lines().filter_map(|l| l.strip_prefix("data:")).filter_map(|d| serde_json::from_str::<Value>(d.trim()).ok()).find(|v| v["id"] == json!(id))
                 } else {
-                    serde_json::from_str(&body).map_err(|e| Error::Mcp(e.to_string()))?
+                    serde_json::from_str(&body).ok()
+                };
+                match parsed {
+                    // une erreur JSON-RPC peut arriver avec un 400 (v2)
+                    Some(v) if v.get("error").is_some() || status.is_success() => v,
+                    _ => return Err(Error::Mcp(format!("HTTP {status}"))),
                 }
             }
         };
         if let Some(err) = reply.get("error") {
-            return Err(Error::Mcp(err["message"].as_str().unwrap_or("erreur").chars().take(300).collect()));
+            return Ok(Reply::Rpc(err["code"].as_i64().unwrap_or(0), err["message"].as_str().unwrap_or("erreur").chars().take(300).collect(), err["data"].clone()));
         }
-        Ok(reply["result"].clone())
+        Ok(Reply::Ok(reply["result"].clone()))
     }
 }
 
@@ -181,6 +334,8 @@ async fn write_line(stdin: &mut ChildStdin, v: &Value) -> Result<()> {
 #[derive(Default)]
 pub struct McpHub {
     clients: Mutex<HashMap<String, std::sync::Arc<McpClient>>>,
+    /// Connexions OAuth en cours, par `state` (10 minutes au plus).
+    flows: Mutex<HashMap<String, crate::mcp_auth::Flow>>,
     /// Dernier échange avec chaque serveur (Alfred Medic) : un serveur jamais joint n'est pas « connecté ».
     status: Mutex<HashMap<String, McpStatus>>,
 }
@@ -204,6 +359,22 @@ impl McpHub {
         self.status.lock().await.insert(server.to_string(), st);
     }
 
+    pub async fn add_flow(&self, f: crate::mcp_auth::Flow) {
+        let mut m = self.flows.lock().await;
+        m.retain(|_, f| f.created.elapsed() < Duration::from_secs(600));
+        m.insert(f.state.clone(), f);
+    }
+
+    /// Reprend la connexion en cours (une seule fois).
+    pub async fn take_flow(&self, state: &str) -> Option<crate::mcp_auth::Flow> {
+        self.flows.lock().await.remove(state).filter(|f| f.created.elapsed() < Duration::from_secs(600))
+    }
+
+    /// Oublie le client d'un serveur (nouvelle authentification).
+    pub async fn forget(&self, server: &str) {
+        self.clients.lock().await.remove(server);
+    }
+
     pub async fn status(&self, server: &str) -> Option<McpStatus> {
         self.status.lock().await.get(server).cloned()
     }
@@ -221,5 +392,22 @@ impl McpHub {
     /// Arrête tous les serveurs (fin de conversation).
     pub async fn close(&self) {
         self.clients.lock().await.clear();
+    }
+}
+
+#[cfg(test)]
+mod live {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore]
+    async fn talks_to_a_public_server() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let server = McpServer { name: "exa".into(), transport: McpTransport::Http { url: std::env::var("MCP_URL").unwrap_or_else(|_| "https://mcp.exa.ai/mcp".into()), headers: vec![] }, sensitive: false, autonomous_tools: vec![], enabled: true, auth: Default::default() };
+        let c = McpClient::connect(&server, &Vault::in_memory()).await.unwrap();
+        eprintln!("époque : {:?}", c.era.lock().unwrap());
+        let tools = c.list_tools().await.unwrap();
+        eprintln!("{} outil(s) : {}", tools.len(), tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "));
+        assert!(!tools.is_empty());
     }
 }

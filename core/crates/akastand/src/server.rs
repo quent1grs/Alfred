@@ -254,6 +254,39 @@ impl Core {
                 Response::Done
             }
             Request::Medic => Response::Medic { report: crate::medic::report(hub, device).await },
+            Request::McpDetect { name, url } => {
+                use akastan_brain::mcp_auth::{Detected, detect};
+                let (d, detail) = detect(&url).await.map_err(|x| err(&x))?;
+                Response::McpDetected { name, mode: match d { Detected::None => "none", Detected::Key => "key", Detected::Oauth => "oauth" }.into(), detail }
+            }
+            Request::McpSetKey { name, url, key } => {
+                validate_secret_name(&akastan_brain::mcp_auth::key_name(&name))?;
+                let auth = akastan_brain::mcp_auth::try_key(&url, &key).await.map_err(|x| err(&x))?;
+                e.vault.set(&akastan_brain::mcp_auth::key_name(&name), key.trim()).map_err(|x| err(&x))?;
+                e.mcp.forget(&name).await;
+                Response::McpAuthSet { name, auth }
+            }
+            Request::McpOauthStart { name, url, port } => {
+                validate_secret_name(&akastan_brain::mcp_auth::oauth_name(&name))?;
+                let (flow, auth_url) = akastan_brain::mcp_auth::start(&name, &url, port).await.map_err(|x| err(&x))?;
+                e.mcp.add_flow(flow).await;
+                Response::McpOauthUrl { name, url: auth_url }
+            }
+            Request::McpOauthFinish { name, state, code, iss } => {
+                let flow = e.mcp.take_flow(&state).await.filter(|f| f.server == name).ok_or("connexion expirée ou inconnue : recommencez")?;
+                let tokens = akastan_brain::mcp_auth::finish(&flow, &code, iss.as_deref()).await.map_err(|x| err(&x))?;
+                e.vault.set(&akastan_brain::mcp_auth::oauth_name(&name), &serde_json::to_string(&tokens).map_err(|x| err(&x))?).map_err(|x| err(&x))?;
+                e.mcp.forget(&name).await;
+                Response::McpAuthSet { name, auth: akastan_core::settings::McpAuth::Oauth }
+            }
+            Request::McpSignOut { name } => {
+                for n in [akastan_brain::mcp_auth::key_name(&name), akastan_brain::mcp_auth::oauth_name(&name)] {
+                    validate_secret_name(&n)?;
+                    let _ = e.vault.delete(&n);
+                }
+                e.mcp.forget(&name).await;
+                Response::Done
+            }
             Request::Try { need } => crate::medic::try_need(hub, &need).await?,
             Request::RestartCore => {
                 tracing::info!(appareil = %device.name, "redémarrage du noyau demandé");

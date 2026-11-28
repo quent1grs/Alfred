@@ -116,7 +116,7 @@ async fn prepare_connector(settings: &tokio::sync::RwLock<Settings>, path: &std:
     if !next.mcp.iter().any(|m| m.name == name) {
         let url = v["adresse"].as_str().filter(|u| u.starts_with("https://")).unwrap_or("https://").to_string();
         let transport = if v["genre"].as_str() == Some("local") { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } } else { McpTransport::Http { url, headers: vec![] } };
-        next.mcp.push(McpServer { name: name.clone(), transport, sensitive: true, autonomous_tools: vec![], enabled: false });
+        next.mcp.push(McpServer { name: name.clone(), transport, sensitive: true, autonomous_tools: vec![], enabled: false, auth: Default::default() });
         next.save(path).map_err(|e| e.to_string())?;
         *settings.write().await = next;
     }

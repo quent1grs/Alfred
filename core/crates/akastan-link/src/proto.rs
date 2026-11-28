@@ -95,6 +95,16 @@ pub enum Request {
     Watches,
     SetWatchActive { id: String, active: bool },
     DeleteWatch { id: String },
+    /// Ce que demande un serveur MCP distant pour s'authentifier (rien, une clé, OAuth).
+    McpDetect { name: String, url: String },
+    /// Essaie la clé d'un serveur MCP ; gardée dans le coffre si elle est acceptée.
+    McpSetKey { name: String, url: String, key: String },
+    /// Connexion OAuth : adresse à ouvrir (retour sur `http://127.0.0.1:<port>/callback` de l'appareil).
+    McpOauthStart { name: String, url: String, port: u16 },
+    /// Retour du navigateur.
+    McpOauthFinish { name: String, state: String, code: String, iss: Option<String> },
+    /// Oublie la clé ou les jetons d'un serveur.
+    McpSignOut { name: String },
 }
 
 /// Noyau → client.
@@ -129,6 +139,10 @@ pub enum Response {
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
     Watches { items: Vec<WatchInfo> },
+    /// `mode` : none, key ou oauth.
+    McpDetected { name: String, mode: String, detail: String },
+    McpAuthSet { name: String, auth: akastan_core::settings::McpAuth },
+    McpOauthUrl { name: String, url: String },
 }
 
 /// Une veille, pour la page des réglages.

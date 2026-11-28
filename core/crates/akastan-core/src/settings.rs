@@ -337,6 +337,21 @@ pub struct Provider {
     pub enabled: bool,
 }
 
+/// Comment Akastan s'authentifie auprès d'un serveur MCP distant.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum McpAuth {
+    /// Pas encore détectée.
+    #[default]
+    Auto,
+    /// Le serveur répond sans authentification.
+    None,
+    /// Clé fixe (coffre : `mcp:<nom>:__key`) envoyée dans `header`, précédée de `prefix` (« Bearer »).
+    Key { header: String, prefix: String },
+    /// OAuth 2.1 (jetons dans le coffre : `mcp:<nom>:__oauth`, renouvelés seuls).
+    Oauth,
+}
+
 fn yes() -> bool {
     true
 }
@@ -393,6 +408,9 @@ pub struct McpServer {
     pub autonomous_tools: Vec<String>,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Authentification d'un serveur distant, détectée à partir de son adresse.
+    #[serde(default)]
+    pub auth: McpAuth,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -805,6 +823,7 @@ mod tests {
             sensitive: true,
             autonomous_tools: vec!["search".into()],
             enabled: true,
+            auth: McpAuth::Key { header: "Authorization".into(), prefix: "Bearer ".into() },
         });
         s2.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), s2);

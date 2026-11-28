@@ -233,6 +233,7 @@ pub fn apply_mcp(json: &str, env: &BTreeMap<String, Zeroizing<String>>, s: &mut 
             sensitive: c["sensitivity"].as_str() != Some("PUBLIC"),
             autonomous_tools: c["autonomous_tools"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
             enabled: true,
+            auth: Default::default(),
         });
         r.settings.push(format!("serveur MCP {name}"));
     }

@@ -7,6 +7,7 @@
 pub mod bridge;
 pub mod claude;
 pub mod mcp;
+pub mod mcp_auth;
 pub mod openai;
 pub mod persona;
 pub mod tools;
