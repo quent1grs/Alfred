@@ -21,12 +21,12 @@ use crate::{chart, hud_view, theme};
 pub fn color(name: Option<&str>) -> Rgba {
     match name.unwrap_or("").trim().to_lowercase().as_str() {
         "accent" | "bleu" | "blue" => theme::accent(),
-        "rouge" | "red" | "danger" => rgba(0xff453aff),
-        "vert" | "green" | "ok" => rgba(0x30d158ff),
-        "orange" | "warning" => rgba(0xff9f0aff),
-        "jaune" | "yellow" => rgba(0xffd60aff),
-        "violet" | "purple" => rgba(0xbf5af2ff),
-        "cyan" | "teal" => rgba(0x64d2ffff),
+        "rouge" | "red" | "danger" => theme::danger(),
+        "vert" | "green" | "ok" => theme::ok(),
+        "orange" | "warning" => theme::warning(),
+        "jaune" | "yellow" => rgba(0xffd84dff),
+        "violet" | "purple" => theme::violet(),
+        "cyan" | "teal" => theme::accent_light(),
         "gris" | "grey" | "gray" | "muted" => theme::muted(),
         "pale" | "faint" => theme::faint(),
         _ => theme::text(),
@@ -72,8 +72,8 @@ impl R<'_> {
         };
         let sc = self.scope(base);
         match &c.kind {
-            Kind::Text { text, variant } => text_el(ui::text(text, sc), variant.as_deref()),
-            Kind::Icon { name } => div().text_size(px(16.0)).text_color(theme::muted()).child(glyph(&ui::text(name, sc))).into_any_element(),
+            Kind::Text { text, variant } => text_el(key(self.s, id, base, "txt"), ui::text(text, sc), variant.as_deref()),
+            Kind::Icon { name } => hud_view::icon_chip(glyph(&ui::text(name, sc))),
             Kind::Row { children, justify, align } => {
                 let mut d = div().flex().flex_row().gap(px(10.0)).min_w_0();
                 d = justify_row(d, justify.as_deref());
@@ -102,39 +102,48 @@ impl R<'_> {
                 d.min_w_0().children(self.kids(children, base, depth)).into_any_element()
             }
             Kind::Card { child } => div()
+                .relative()
                 .p(px(12.0))
-                .rounded(px(theme::RADIUS))
-                .bg(rgba(0xffffff0d))
-                .border(px(0.5))
+                .rounded(px(theme::RADIUS_SM))
+                .bg(theme::inset())
+                .border(px(1.0))
                 .border_color(theme::hairline())
                 .min_w_0()
+                .child(div().absolute().top_0().left_0().w(px(10.0)).h(px(1.0)).bg(theme::alpha(theme::accent(), 0.8)))
+                .child(div().absolute().top_0().left_0().w(px(1.0)).h(px(10.0)).bg(theme::alpha(theme::accent(), 0.8)))
                 .child(self.node(child, base, depth + 1))
                 .into_any_element(),
             Kind::Divider { axis } => {
                 if axis.as_deref() == Some("vertical") {
                     div().w(px(1.0)).h(px(18.0)).bg(theme::hairline()).into_any_element()
                 } else {
-                    div().h(px(1.0)).w_full().my(px(2.0)).bg(theme::hairline()).into_any_element()
+                    hud_view::rule()
                 }
             }
             Kind::Button { child, action, variant } => {
                 let primary = variant.as_deref() == Some("primary");
                 let borderless = variant.as_deref() == Some("borderless");
-                let (bg, hover) = if primary { (theme::accent(), rgba(0x3395ffff)) } else if borderless { (rgba(0x00000000), rgba(0xffffff14)) } else { (rgba(0xffffff14), rgba(0xffffff29)) };
                 let mut b = div()
                     .id(key(self.s, id, base, "btn"))
                     .h(px(30.0))
-                    .px(px(14.0))
+                    .px(px(if borderless { 10.0 } else { 14.0 }))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(theme::RADIUS))
-                    .bg(bg)
-                    .hover(move |s| s.bg(hover))
+                    .rounded(px(theme::RADIUS_XS))
                     .cursor_pointer()
                     .text_size(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(!borderless, |d| d.border(px(0.5)).border_color(if primary { theme::accent() } else { theme::border() }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    // boutons fins, comme les cartes : un contour, pas d'aplat
+                    .map(|d| {
+                        if primary {
+                            d.border(px(1.0)).border_color(theme::alpha(theme::accent(), 0.70)).text_color(theme::accent_light()).hover(|s| s.bg(theme::alpha(theme::accent(), 0.12)))
+                        } else if borderless {
+                            d.text_color(theme::accent_light()).hover(|s| s.bg(theme::inset()))
+                        } else {
+                            d.border(px(1.0)).border_color(theme::alpha(theme::accent(), 0.22)).text_color(theme::muted()).hover(|s| s.border_color(theme::alpha(theme::accent(), 0.5)))
+                        }
+                    })
                     .child(self.node(child, base, depth + 1));
                 if let (Some(tx), Some((name, context))) = (self.events.clone(), ui::action(action, sc)) {
                     let (surface, component) = (self.s.id.clone(), id.to_string());
@@ -167,6 +176,7 @@ impl R<'_> {
                             .items_center()
                             .justify_center()
                             .text_size(px(11.0))
+                            .text_color(theme::on_accent())
                             .child(if on { "✓" } else { "" }),
                     )
                     .child(div().min_w_0().text_color(if on { theme::muted() } else { theme::text() }).child(label.clone()));
@@ -181,6 +191,23 @@ impl R<'_> {
             }
             Kind::Image { url, description, variant } => {
                 let (u, t) = (ui::text(url, sc), ui::text(description, sc));
+                let v = variant.as_deref().unwrap_or("");
+                // produit : photo entière (jamais coupée) sur un plateau clair, comme en boutique
+                if v == "product" {
+                    let well = div().w_full().h(px(200.0)).flex_none().rounded(px(theme::RADIUS_SM)).overflow_hidden().bg(theme::paper()).border(px(1.0)).border_color(rgba(0x00000033)).p(px(12.0));
+                    return match crate::tiles::image(&u) {
+                        Some(image) => well.child(gpui_kit::img(image).size_full().object_fit(gpui_kit::ObjectFit::Contain)).into_any_element(),
+                        None => well.into_any_element(),
+                    };
+                }
+                // vignette carrée à côté d'un résultat
+                if v == "thumb" {
+                    let well = div().flex_none().size(px(76.0)).rounded(px(theme::RADIUS_SM)).overflow_hidden().bg(theme::well()).border(px(1.0)).border_color(theme::hairline());
+                    return match crate::tiles::image(&u) {
+                        Some(image) => well.child(gpui_kit::img(image).size_full().object_fit(gpui_kit::ObjectFit::Cover)).into_any_element(),
+                        None => well.into_any_element(),
+                    };
+                }
                 let h = match variant.as_deref() {
                     Some("icon") => 24.0,
                     Some("avatar") => 40.0,
@@ -190,27 +217,27 @@ impl R<'_> {
                     _ => 160.0,
                 };
                 match crate::tiles::image(&u) {
-                    Some(image) => gpui_kit::img(image).w_full().h(px(h)).object_fit(gpui_kit::ObjectFit::Cover).rounded(px(theme::RADIUS)).into_any_element(),
+                    Some(image) => gpui_kit::img(image).w_full().h(px(h)).object_fit(gpui_kit::ObjectFit::Cover).rounded(px(if h <= 40.0 { h / 2.0 } else { theme::RADIUS_SM })).into_any_element(),
                     // en chargement (ou refusée) : la place est gardée, la description affichée
-                    None => div().w_full().h(px(h)).rounded(px(theme::RADIUS)).bg(rgba(0xffffff0a)).flex().items_center().justify_center().text_size(px(12.0)).text_color(theme::faint()).child(if t.is_empty() { "▣".to_string() } else { t }).into_any_element(),
+                    None => div()
+                        .w_full()
+                        .h(px(h))
+                        .rounded(px(theme::RADIUS_SM))
+                        .bg(theme::well())
+                        .border(px(1.0))
+                        .border_color(theme::hairline())
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(10.0))
+                        .text_size(px(12.0))
+                        .text_color(theme::faint())
+                        .child(t)
+                        .into_any_element(),
                 }
             }
             Kind::Metric { value, unit, caption } => {
-                let (v, u, cap) = (ui::text(value, sc), ui::text(unit, sc), ui::text(caption, sc));
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_baseline()
-                            .gap(px(4.0))
-                            .child(div().min_w_0().truncate().text_size(px(34.0)).font_weight(FontWeight::LIGHT).child(v))
-                            .child(div().flex_none().text_size(px(15.0)).text_color(theme::muted()).child(u)),
-                    )
-                    .when(!cap.is_empty(), |d| d.child(div().text_size(px(13.0)).text_color(theme::muted()).child(cap)))
-                    .into_any_element()
+                hud_view::metric(ui::text(value, sc), ui::text(unit, sc), ui::text(caption, sc), theme::text())
             }
             Kind::Chart { points, labels, threshold, height } => {
                 let labels = ui::strings(labels, sc);
@@ -221,21 +248,13 @@ impl R<'_> {
                     .w_full()
                     .child(chart::sparkline(ui::numbers(points, sc), *threshold, height.unwrap_or(56.0)))
                     .when(!labels.is_empty(), |d| {
-                        d.child(div().flex().justify_between().text_size(px(10.0)).text_color(theme::faint()).children(hud_view::spread(&labels, 5).into_iter().map(|l| div().child(l))))
+                        d.child(hud_view::axis(&labels))
                     })
                     .into_any_element()
             }
             Kind::Progress { value, caption } => {
                 let v = ui::resolve(value, sc).as_f64().filter(|f| f.is_finite()).unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-                let cap = ui::text(caption, sc);
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .w_full()
-                    .child(div().h(px(3.0)).w_full().rounded(px(2.0)).bg(theme::hairline()).child(div().h_full().rounded(px(2.0)).bg(theme::accent()).w(relative(v))))
-                    .when(!cap.is_empty(), |d| d.child(div().text_size(px(12.0)).text_color(theme::muted()).child(cap)))
-                    .into_any_element()
+                hud_view::progress(v, ui::text(caption, sc))
             }
             Kind::Countdown { until, caption } => {
                 let left = chrono::DateTime::parse_from_rfc3339(&ui::text(until, sc)).ok().map(|t| (t.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds());
@@ -250,24 +269,30 @@ impl R<'_> {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(div().text_size(px(34.0)).font_weight(FontWeight::LIGHT).text_color(if left.is_some_and(|s| s <= 60) { color(Some("orange")) } else { theme::text() }).child(txt))
-                    .when(!cap.is_empty(), |d| d.child(div().text_size(px(13.0)).text_color(theme::muted()).child(cap)))
+                    .child(div().font_family(theme::DISPLAY).text_size(px(44.0)).line_height(px(44.0)).font_weight(FontWeight::MEDIUM).text_color(if left.is_some_and(|s| s <= 60) { theme::warning() } else { theme::text() }).child(txt))
+                    .when(!cap.is_empty(), |d| d.child(div().text_size(px(12.5)).text_color(theme::muted()).child(cap)))
                     .into_any_element()
             }
             Kind::Badge { text, tone } => {
                 let c = color(tone.as_deref().or(Some("accent")));
                 div()
                     .flex_none()
-                    .px(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .px(px(7.0))
                     .py(px(2.0))
-                    .rounded(px(9.0))
-                    .bg(alpha(c, 0.18))
-                    .border(px(0.5))
-                    .border_color(alpha(c, 0.6))
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c)
-                    .child(ui::text(text, sc))
+                    .rounded(px(theme::RADIUS_XS))
+                    .bg(alpha(c, 0.10))
+                    .border(px(1.0))
+                    .border_color(alpha(c, 0.38))
+                    .font_family(theme::DISPLAY)
+                    .text_size(px(12.5))
+                    .line_height(px(15.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::text())
+                    .child(div().flex_none().size(px(5.0)).bg(c))
+                    .child(ui::text(text, sc).to_uppercase())
                     .into_any_element()
             }
             Kind::Canvas { height, shapes, animate } => canvas_el(Arc::new(shapes.clone()), height.unwrap_or(220.0), *animate, key(self.s, id, base, "canvas")),
@@ -331,7 +356,7 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
         let p = |q: (f32, f32)| point(px(ox + q.0), px(oy + q.1));
         if line.len() >= 2 {
-            for (wd, col) in [(7.0, rgba(0x000000a0)), (4.0, theme::accent())] {
+            for (wd, col) in [(8.0, rgba(0x03060cc0)), (4.5, theme::accent()), (1.5, rgba(0xf2fdffff))] {
                 let mut pb = PathBuilder::stroke(px(wd));
                 pb.move_to(p(line[0]));
                 line[1..].iter().for_each(|q| pb.line_to(p(*q)));
@@ -342,7 +367,7 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         }
         for (x, y, col) in &dots {
             let ctr = p((*x, *y));
-            for (r, fill) in [(8.0f32, rgba(0xffffffff)), (5.5, *col)] {
+            for (r, fill) in [(9.5f32, rgba(0x03060cd9)), (7.5, rgba(0xffffffff)), (5.0, *col), (1.6, rgba(0xffffffff))] {
                 let mut pb = PathBuilder::fill();
                 pb.move_to(point(ctr.x - px(r), ctr.y));
                 pb.arc_to(point(px(r), px(r)), px(0.0), false, true, point(ctr.x + px(r), ctr.y));
@@ -362,12 +387,14 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
             .left(px(x + 11.0))
             .top(px(y - 10.0))
             .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .bg(rgba(0x1c1c20e0))
-            .border(px(0.5))
-            .border_color(theme::border())
-            .text_size(px(11.0))
+            .py(px(1.0))
+            .rounded(px(theme::RADIUS_XS))
+            .bg(theme::plaque())
+            .border(px(1.0))
+            .border_color(theme::alpha(theme::accent(), 0.45))
+            .font_family(theme::DISPLAY)
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .whitespace_nowrap()
             .child(m.3.clone())
     });
@@ -376,12 +403,18 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         .w(px(w as f32))
         .h(px(h as f32))
         .overflow_hidden()
-        .rounded(px(theme::RADIUS))
-        .bg(rgba(0x1b1c1fff))
+        .rounded(px(theme::RADIUS_SM))
+        .bg(theme::well())
         .child(layer)
         .child(overlay)
         .children(labels.collect::<Vec<_>>())
-        .child(div().absolute().bottom(px(3.0)).right(px(6.0)).text_size(px(9.0)).text_color(theme::faint()).child(tiles::ATTRIBUTION))
+        // monture : arête et deux équerres par-dessus les tuiles (jamais de grille ni de teinte sur la carte)
+        .child(div().absolute().inset_0().rounded(px(theme::RADIUS_SM)).border(px(1.0)).border_color(theme::border()))
+        .child(div().absolute().top(px(6.0)).left(px(6.0)).w(px(12.0)).h(px(1.0)).bg(theme::accent()))
+        .child(div().absolute().top(px(6.0)).left(px(6.0)).w(px(1.0)).h(px(12.0)).bg(theme::accent()))
+        .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(12.0)).h(px(1.0)).bg(theme::accent()))
+        .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(1.0)).h(px(12.0)).bg(theme::accent()))
+        .child(div().absolute().bottom(px(6.0)).right(px(6.0)).px(px(6.0)).py(px(1.0)).rounded(px(theme::RADIUS_XS)).bg(theme::plaque()).text_size(px(9.5)).text_color(theme::muted()).child(tiles::ATTRIBUTION))
         .into_any_element()
 }
 
@@ -395,21 +428,29 @@ fn justify_row(d: gpui_kit::Div, j: Option<&str>) -> gpui_kit::Div {
     }
 }
 
-fn text_el(t: String, variant: Option<&str>) -> AnyElement {
+/// Styles de texte : Rajdhani pour les titres, les libellés et les prix (l'instrument) ; SF Pro pour les phrases ;
+/// New York pour la lecture (`headline`, `prose`, `quote`) ; SF Mono pour le technique seulement.
+fn text_el(_id: SharedString, t: String, variant: Option<&str>) -> AnyElement {
+    let v = variant.unwrap_or("body");
+    let t = if v == "label" { t.to_uppercase() } else { t };
     let d = div().min_w_0();
-    match variant.unwrap_or("body") {
-        "h1" => d.text_size(px(28.0)).line_height(px(34.0)).font_weight(FontWeight::LIGHT),
-        "h2" => d.text_size(px(20.0)).line_height(px(26.0)).font_weight(FontWeight::SEMIBOLD),
-        "h3" | "title" => d.text_size(px(16.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD),
-        "caption" => d.text_size(px(12.0)).line_height(px(16.0)).text_color(theme::muted()),
-        "label" => d.text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()),
-        "emphasis" => d.text_size(px(14.0)).line_height(px(19.0)).text_color(theme::accent()).font_weight(FontWeight::MEDIUM),
-        "muted" => d.text_size(px(14.0)).line_height(px(19.0)).text_color(theme::faint()),
-        "mono" => d.text_size(px(13.0)).line_height(px(18.0)).font_family("Menlo"),
-        _ => d.text_size(px(14.0)).line_height(px(19.0)),
-    }
-    .child(t)
-    .into_any_element()
+    let d = match v {
+        "h1" => d.font_family(theme::DISPLAY).text_size(px(28.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD),
+        "h2" => d.font_family(theme::DISPLAY).text_size(px(22.0)).line_height(px(25.0)).font_weight(FontWeight::SEMIBOLD),
+        "h3" | "title" => d.font_family(theme::DISPLAY).text_size(px(18.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD),
+        "headline" => d.font_family(theme::SERIF).text_size(px(28.0)).line_height(px(34.0)).font_weight(FontWeight::BOLD),
+        "subhead" => d.text_size(px(17.0)).line_height(px(23.0)).font_weight(FontWeight::SEMIBOLD).mt(px(6.0)),
+        "prose" => d.font_family(theme::SERIF).text_size(px(16.0)).line_height(px(25.0)).text_color(theme::prose()),
+        "quote" => d.font_family(theme::SERIF).text_size(px(17.0)).line_height(px(26.0)).italic().text_color(theme::text()).pl(px(12.0)).border_l(px(2.0)).border_color(theme::accent()),
+        "price" => d.font_family(theme::DISPLAY).text_size(px(30.0)).line_height(px(32.0)).font_weight(FontWeight::SEMIBOLD),
+        "caption" => d.text_size(px(12.5)).line_height(px(17.0)).text_color(theme::muted()),
+        "label" => d.font_family(theme::DISPLAY).text_size(px(12.5)).line_height(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()),
+        "emphasis" => d.text_size(px(14.0)).line_height(px(20.0)).font_weight(FontWeight::MEDIUM).text_color(theme::accent_light()),
+        "muted" => d.text_size(px(13.0)).line_height(px(18.0)).text_color(theme::faint()),
+        "mono" => d.font_family(theme::MONO).text_size(px(12.0)).line_height(px(18.0)).text_color(theme::muted()),
+        _ => d.text_size(px(14.0)).line_height(px(20.0)),
+    };
+    d.child(t).into_any_element()
 }
 
 /// Icônes : noms du catalogue A2UI (ou proches) vers des glyphes système.
@@ -584,11 +625,17 @@ fn draw(shapes: &[Shape], b: Bounds<Pixels>, progress: f32, window: &mut Window)
     }
 }
 
-const RED: u32 = 0xff453aff;
+fn tone(s: &Surface) -> hud_view::Tone {
+    match s.place.importance {
+        Importance::Info => hud_view::Tone::Neutral,
+        Importance::Important => hud_view::Tone::Important,
+        Importance::Urgent => hud_view::Tone::Urgent,
+    }
+}
 
 /// Une surface dans son cadre (verre, liseré selon l'importance).
 pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 32.0 };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let content = r.node(root, "", 0);
     // hauteur choisie par Alfred : le contenu défile au-delà
@@ -596,37 +643,20 @@ pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyEleme
         Some(h) => div().id(SharedString::from(format!("defile-{}", s.id))).h(px(h - 30.0)).overflow_y_scroll().child(content).into_any_element(),
         None => content,
     };
-    let frame = hud_view::glass()
+    let frame = hud_view::frame(tone(s))
         .w(px(s.place.width_or_default()))
         .max_w_full()
-        .overflow_hidden()
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .pt(px(14.0))
-        .px(px(16.0))
-        .pb(px(16.0))
+        .p(px(theme::PAD))
         .child(content);
-    let frame = match s.place.importance {
-        Importance::Info => frame.into_any_element(),
-        Importance::Important => frame.border(px(1.0)).border_color(alpha(theme::accent(), 0.85)).into_any_element(),
-        Importance::Urgent => frame
-            .border(px(1.5))
-            .border_color(rgba(RED))
-            .with_animation(key(s, "", "", "pulse"), Animation::new(Duration::from_millis(1400)).repeat().with_easing(ease_in_out), |el, t| {
-                el.border_color(alpha(rgba(RED), 0.45 + 0.55 * (1.0 - (2.0 * t - 1.0).abs())))
-            })
-            .into_any_element(),
-    };
-    div()
-        .child(frame)
-        .with_animation(key(s, "", "", "in"), Animation::new(Duration::from_millis(420)).with_easing(gpui_kit::ease_out_quint()), |el, t| el.opacity(t).mt(px(-8.0 * (1.0 - t))))
-        .into_any_element()
+    hud_view::arrive(&s.id, frame)
 }
 
 /// Hauteur estimée d'une surface (pour la fenêtre d'une surface cliquable ; le contenu en trop est coupé).
 pub fn estimate_height(s: &Surface) -> f32 {
-    let width = s.place.width_or_default() - 32.0;
+    let width = s.place.width_or_default() - 2.0 * theme::PAD;
     fn est(s: &Surface, id: &str, base: &str, depth: usize, width: f32, n: &mut usize) -> f32 {
         *n += 1;
         if depth > MAX_DEPTH || *n > MAX_NODES {
@@ -656,10 +686,11 @@ pub fn estimate_height(s: &Surface) -> f32 {
                 let k = kids(children, n);
                 if direction.as_deref() == Some("horizontal") { k.into_iter().fold(0.0, f32::max) } else { k.iter().sum::<f32>() + 6.0 * k.len().saturating_sub(1) as f32 }
             }
-            Kind::Card { child } => est(s, child, base, depth + 1, width, n) + 24.0,
+            Kind::Card { child } => est(s, child, base, depth + 1, width, n) + 28.0,
             Kind::Divider { .. } => 5.0,
-            Kind::Button { .. } => 30.0,
-            Kind::CheckBox { .. } | Kind::Icon { .. } | Kind::Badge { .. } => 20.0,
+            Kind::Button { .. } => 32.0,
+            Kind::CheckBox { .. } | Kind::Badge { .. } => 20.0,
+            Kind::Icon { .. } => 24.0,
             Kind::Image { variant, .. } => match variant.as_deref() {
                 Some("icon") => 24.0,
                 Some("avatar") => 40.0,
@@ -668,7 +699,7 @@ pub fn estimate_height(s: &Surface) -> f32 {
                 Some("header") => 200.0,
                 _ => 160.0,
             },
-            Kind::Metric { caption, .. } => 42.0 + if ui::text(caption, sc).is_empty() { 0.0 } else { 18.0 },
+            Kind::Metric { caption, .. } => 48.0 + if ui::text(caption, sc).is_empty() { 0.0 } else { 18.0 },
             Kind::Chart { height, labels, .. } => height.unwrap_or(56.0) + if labels.is_null() { 0.0 } else { 16.0 },
             Kind::Progress { .. } => 26.0,
             Kind::Countdown { .. } => 60.0,
@@ -679,14 +710,17 @@ pub fn estimate_height(s: &Surface) -> f32 {
     }
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let mut n = 0;
-    (est(s, root, "", 0, width, &mut n) + 34.0).clamp(60.0, 860.0)
+    (est(s, root, "", 0, width, &mut n) + 2.0 * theme::PAD + 4.0).clamp(60.0, 860.0)
 }
+
+/// Marge autour d'une carte cliquable dans sa fenêtre (son arête reste nette).
+pub const WINDOW_MARGIN: f32 = 2.0;
 
 /// Position d'une surface cliquable (sa propre fenêtre), dans l'écran `screen`.
 pub fn window_bounds(s: &Surface, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     let (sw, sh) = (f32::from(screen.size.width), f32::from(screen.size.height));
-    let w = s.place.width_or_default().min(sw - 40.0);
-    let h = s.place.height.unwrap_or_else(|| estimate_height(s)).min(sh - 80.0);
+    let w = (s.place.width_or_default() + 2.0 * WINDOW_MARGIN).min(sw - 40.0);
+    let h = (s.place.height.unwrap_or_else(|| estimate_height(s)) + 2.0 * WINDOW_MARGIN).min(sh - 80.0);
     let (x, y) = match s.place.zone {
         Zone::Center | Zone::Full => ((sw - w) / 2.0, (sh - h) / 2.0),
         Zone::Top => ((sw - w) / 2.0, 80.0),
@@ -731,6 +765,7 @@ impl Render for SurfaceWindow {
             .opacity((1.0 - dx.abs() / (hud_view::SWIPE * 2.2)).clamp(0.15, 1.0))
             .font_family(theme::FONT)
             .text_color(theme::text())
+            .p(px(WINDOW_MARGIN))
             .child(panel_fill(&s, Some(self.events.clone())))
             // mêmes gestes que les cartes du HUD : glisser à deux doigts vers l'extérieur pour congédier, tirer à la
             // souris pour déplacer, clic droit pour épingler
@@ -787,27 +822,16 @@ impl Render for SurfaceWindow {
 
 /// Le cadre remplit la fenêtre (surface cliquable).
 fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 32.0 };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
-    let border = match s.place.importance {
-        Importance::Info => theme::border(),
-        Importance::Important => theme::accent(),
-        Importance::Urgent => rgba(RED),
-    };
-    div()
+    let plate = hud_view::frame(tone(s))
         .size_full()
-        .overflow_hidden()
-        .bg(theme::glass())
-        .border(px(if s.place.importance == Importance::Info { 0.5 } else { 1.0 }))
-        .border_color(border)
-        .rounded(px(theme::RADIUS))
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .pt(px(14.0))
-        .px(px(16.0))
-        .pb(px(16.0))
+        .p(px(theme::PAD))
         // contenu plus haut que la fenêtre (vue lecture) : il défile
-        .child(div().id("contenu").flex_1().min_h_0().overflow_y_scroll().child(r.node(root, "", 0)))
-        .into_any_element()
+        .child(div().id("contenu").flex_1().min_h_0().overflow_y_scroll().child(r.node(root, "", 0)));
+    // la plaque entière se pose avec la vague, châssis compris
+    hud_view::arrive_fill(&s.id, plate)
 }

@@ -104,3 +104,52 @@ impl Phone {
         }
     }
 }
+
+/// « Appelle-moi » : Alfred appelle Monsieur à sa demande, tout de suite ou dans quelques minutes, par les mêmes
+/// lignes que les alertes (Linphone, puis OVH sans réponse). La phrase secrète reste exigée avant tout détail.
+///
+/// Un appel différé vit en mémoire : perdu si le noyau redémarre avant l'heure (pour une heure précise, mieux vaut
+/// un rappel).
+pub fn request_action(phone: Arc<Phone>) -> akastan_core::actions::ActionSpec {
+    use akastan_core::error::Error;
+    use serde_json::{Value, json};
+    akastan_core::actions::ActionSpec::new(
+        "appel.lancer",
+        "Appelle Monsieur au téléphone quand il le demande (« appelle-moi », « rappelle-moi dans 10 minutes »), par Linphone puis son portable. Après ton annonce, termine la conversation : l'appel part quelques secondes plus tard.",
+        json!({"type": "object", "properties": {
+            "dans_minutes": {"type": "integer", "description": "0 (défaut) : tout de suite ; jusqu'à 240"},
+            "motif": {"type": "string", "description": "ce dont Monsieur veut parler, s'il l'a dit"},
+            "ligne": {"type": "string", "enum": ["auto", "linphone", "ovh"], "description": "auto (défaut) : Linphone puis le portable"}
+        }}),
+        move |p: Value| {
+            let phone = phone.clone();
+            async move {
+                let only = match p["ligne"].as_str().unwrap_or("auto") {
+                    "linphone" => Some("linphone"),
+                    "ovh" => Some("ovh"),
+                    _ => None,
+                };
+                let lines = phone.lines().await;
+                if !lines.iter().any(|l| only.is_none_or(|o| l.name == o)) {
+                    return Err(Error::Other("aucune ligne téléphonique configurée (Réglages > Téléphone)".into()));
+                }
+                if phone.busy.try_lock().is_err() {
+                    return Err(Error::Other("un appel est déjà en cours".into()));
+                }
+                let minutes = p["dans_minutes"].as_u64().unwrap_or(0).min(240);
+                let motif: String = p["motif"].as_str().unwrap_or_default().chars().take(500).collect();
+                let mut a = Alert::new(format!("demande:{}", Utc::now().timestamp()), akastan_core::domain::Level::Call, crate::call::REQUEST, "Appel demandé", motif);
+                a.reason = "appel demandé par Monsieur".into();
+                a.public_title = Some("l'appel que vous m'avez demandé".into());
+                tokio::spawn(async move {
+                    // quelques secondes : Alfred finit sa phrase et la conversation à la maison se ferme
+                    tokio::time::sleep(Duration::from_secs(if minutes == 0 { 6 } else { minutes * 60 })).await;
+                    phone.alert_on(a, only).await;
+                });
+                let when = if minutes == 0 { "dans quelques secondes".to_string() } else { format!("dans {minutes} min") };
+                Ok(json!({"ok": true, "appel": when, "a_dire": "Annonce l'appel en une phrase, puis termine la conversation."}))
+            }
+        },
+    )
+    .autonomous()
+}

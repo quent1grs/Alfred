@@ -15,6 +15,7 @@ pub mod settings_view;
 mod surface_view;
 mod tiles;
 mod theme;
+mod fx;
 mod tray;
 
 use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards, demo_surfaces};
@@ -135,6 +136,16 @@ impl Ui {
             }
             HudCommand::Confirm(c) => self.open_confirm(c.clone(), cx),
             HudCommand::Preview { path } => return preview(path),
+            HudCommand::System(c) => {
+                // revérifié et exécuté hors du fil de l'interface (Raccourcis met un instant à répondre)
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = akastan_core::system::execute(&c) {
+                        eprintln!("akastan : geste refusé ({e})");
+                    }
+                });
+                return;
+            }
             HudCommand::ConfirmDone(id) => {
                 if self.confirm.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|v| &v.confirm.action_id == id)) {
                     self.close_confirm(cx);
@@ -152,7 +163,13 @@ impl Ui {
             });
         }
         self.hud_view.update(cx, |v, cx| {
+            let was_idle = v.state.presence == Presence::Idle;
             if v.state.apply(cmd) {
+                // Alfred apparaît : la lumière ouvre l'écran (voir `fx::world_open`)
+                if was_idle && v.state.presence != Presence::Idle {
+                    v.appeared += 1;
+                    fx::mark_arrival();
+                }
                 cx.notify();
             }
         });
@@ -300,6 +317,22 @@ impl Ui {
             }),
             cx,
         );
+        // voix simulée pendant une minute : le HUD vit comme quand Alfred parle
+        let hv = self.hud_view.clone();
+        cx.spawn(async move |cx| {
+            for i in 0..750u32 {
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                let t = i as f32 * 0.08;
+                // phrases de 3 s séparées de courts silences
+                let level = if (t % 3.6) > 3.0 { 0.0 } else { (0.45 + 0.3 * (t * 7.0).sin() * (t * 2.3).cos()).clamp(0.0, 1.0) };
+                hv.update(cx, |v, cx| {
+                    if v.state.apply(HudCommand::Level(level)) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -308,6 +341,15 @@ pub fn run(cfg: UiConfig) {
     let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        // Rajdhani (SIL OFL 1.1, assets/fonts/OFL.txt) : titres, libellés et chiffres du HUD ; sans elle, la police
+        // du système prend le relais
+        if let Err(e) = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-Medium.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-SemiBold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-Bold.ttf").as_slice()),
+        ]) {
+            eprintln!("akastan : police Rajdhani non chargée : {e}");
+        }
         gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
         cx.set_activation_policy(ActivationPolicy::Accessory); // barre de menu seulement, pas d'icône dans le Dock
         cx.set_quit_mode(QuitMode::Explicit);

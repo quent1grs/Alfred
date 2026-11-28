@@ -34,6 +34,32 @@ pub struct Settings {
     pub markets: Markets,
     pub alarms: Alarms,
     pub search: Search,
+    pub maps: Maps,
+}
+
+/// Cartes : serveurs OpenStreetMap pour les adresses (Nominatim), les itinéraires (OSRM) et les lieux autour
+/// (Overpass) ; serveurs publics par défaut, remplaçables par les vôtres. Transports en commun : Navitia (clé
+/// gratuite, `names::NAVITIA_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Maps {
+    pub nominatim_url: String,
+    /// `{profil}` devient car, bike ou foot.
+    pub osrm_url: String,
+    pub overpass_url: String,
+    /// Adresse de contact envoyée à Nominatim (sa charte d'usage la demande ; vide : aucune).
+    pub contact: String,
+}
+
+impl Default for Maps {
+    fn default() -> Self {
+        Self {
+            nominatim_url: "https://nominatim.openstreetmap.org".into(),
+            osrm_url: "https://routing.openstreetmap.de/routed-{profil}".into(),
+            overpass_url: "https://overpass-api.de/api/interpreter".into(),
+            contact: String::new(),
+        }
+    }
 }
 
 /// Moteurs de recherche web d'Alfred, essayés dans l'ordre (le suivant prend le relais si l'un échoue).
@@ -234,6 +260,7 @@ impl Default for Settings {
             hud: Hud::default(),
             markets: Markets::default(),
             search: Search::default(),
+            maps: Maps::default(),
             alarms: Alarms::default(),
         }
     }
@@ -701,6 +728,11 @@ impl Settings {
     /// Vérifie tout ce qui vient de l'utilisateur avant de l'accepter.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Config(m));
+        for (label, u) in [("Nominatim", &self.maps.nominatim_url), ("OSRM", &self.maps.osrm_url), ("Overpass", &self.maps.overpass_url)] {
+            if !u.starts_with("https://") || u.chars().any(char::is_whitespace) {
+                return bad(format!("cartes : adresse {label} en https:// attendue"));
+            }
+        }
         if self.general.timezone.parse::<chrono_tz::Tz>().is_err() {
             return bad(format!("fuseau horaire inconnu : {}", self.general.timezone));
         }

@@ -1,0 +1,8 @@
+21:image = { version = "0.25", default-features = false }
+24:block2 = "0.6"
+25:objc2 = "0.6"
+26:objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSEvent"] }
+27:objc2-core-foundation = "0.3"
+28:objc2-core-graphics = "0.3"
+29:objc2-foundation = "0.3"
+30:objc2-screen-capture-kit = "0.3"

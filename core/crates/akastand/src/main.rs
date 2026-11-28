@@ -25,6 +25,7 @@ mod remote_home;
 mod server;
 mod service;
 mod shown;
+mod system;
 mod watches;
 
 use std::net::SocketAddr;

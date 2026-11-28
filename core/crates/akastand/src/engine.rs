@@ -93,6 +93,8 @@ pub struct Engine {
     pub weather: Option<Arc<Weather>>,
     /// Recherche et lecture web (moteurs mis à jour à l'enregistrement des réglages).
     pub web: Arc<akastan_connectors::web::Web>,
+    /// Adresses, trajets, transports en commun, lieux autour (serveurs et clé relus à l'enregistrement).
+    pub maps: Arc<akastan_connectors::route::Router>,
     pub reminders: Reminders,
     /// Sonnerie, report, suspension des alarmes.
     pub alarms: Arc<crate::alarms::Alarms>,
@@ -269,7 +271,80 @@ pub fn route_surface(r: &akastan_connectors::route::Route) -> Option<akastan_cor
             ]},
             {"id": "pied", "component": "Text", "text": format!("{} → {}", r.from.name, r.to.name), "variant": "caption"}
         ]}});
+    let mut msg = msg;
+    // transports en commun : les étapes sous la carte (heure, ligne à sa couleur, de → à)
+    if !r.steps.is_empty() {
+        let comps = msg["createSurface"]["components"].as_array_mut()?;
+        let mut kids = Vec::new();
+        for (i, st) in r.steps.iter().take(10).enumerate() {
+            let id = format!("e{i}");
+            let tone = if st.line == "à pied" { "muted" } else { "accent" };
+            comps.push(json!({"id": id, "component": "Row", "align": "start", "children": [format!("{id}h"), format!("{id}l"), format!("{id}t")]}));
+            comps.push(json!({"id": format!("{id}h"), "component": "Text", "text": st.depart, "variant": "mono"}));
+            comps.push(json!({"id": format!("{id}l"), "component": "Badge", "text": st.line, "tone": tone}));
+            let dir = if st.direction.is_empty() { String::new() } else { format!(" (direction {})", st.direction) };
+            comps.push(json!({"id": format!("{id}t"), "component": "Text", "text": format!("{} → {}{dir} · {} min", st.from, st.to, st.minutes), "variant": "caption"}));
+            kids.push(json!(id));
+        }
+        comps.push(json!({"id": "etapes", "component": "Column", "children": kids}));
+        comps[0]["children"] = json!(["entete", "carte", "etapes", "pied"]);
+    }
     akastan_core::ui::UiMessage::from_a2ui(&msg).ok()
+}
+
+fn around_action(router: Arc<akastan_connectors::route::Router>, settings: Arc<RwLock<Settings>>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
+    let cats = akastan_connectors::route::CATEGORIES.iter().map(|c| c.0).collect::<Vec<_>>();
+    ActionSpec::new(
+        "lieux.autour",
+        "Trouver des lieux d'une catégorie près de Monsieur ou d'une adresse (OpenStreetMap) : « une pharmacie près de chez moi », « des restaurants autour de Bellecour ». Les montre sur une vraie carte avec la liste ; renvoie nom, distance, adresse, horaires, téléphone.",
+        json!({"type": "object", "required": ["categorie"], "properties": {
+            "categorie": {"type": "string", "enum": cats},
+            "pres_de": {"type": "string", "description": "adresse ou lieu avec la ville ; sans : chez Monsieur"},
+            "rayon_m": {"type": "integer", "description": "100 à 5000 (défaut 800)"}
+        }}),
+        move |p: Value| {
+            let (router, settings, hud) = (router.clone(), settings.clone(), hud.clone());
+            async move {
+                let home = {
+                    let s = settings.read().await;
+                    if s.general.home_address.trim().is_empty() { s.general.home_city.clone() } else { s.general.home_address.clone() }
+                };
+                let near = p["pres_de"].as_str().filter(|d| !d.trim().is_empty()).map(String::from).unwrap_or(home);
+                if near.trim().is_empty() {
+                    return Err(akastan_core::error::Error::InvalidParams("près de quoi ? (adresse de Monsieur inconnue : Réglages > Vous)".into()));
+                }
+                let bad = |e: akastan_connectors::Error| akastan_core::error::Error::InvalidParams(e.to_string());
+                let center = router.geocode(&near).await.map_err(bad)?;
+                let cat = p["categorie"].as_str().unwrap_or_default();
+                let list = router.around(center.at, cat, p["rayon_m"].as_u64().unwrap_or(800) as u32).await.map_err(bad)?;
+                let mut markers = vec![json!({"at": center.at, "color": "accent"})];
+                markers.extend(list.iter().enumerate().map(|(i, x)| json!({"at": x.at, "label": format!("{}", i + 1), "color": "green"})));
+                let mut comps = vec![
+                    json!({"id": "t", "component": "Text", "text": format!("{} · {}", cat.replace('_', " "), center.name.split(", ").next().unwrap_or_default()), "variant": "label"}),
+                    json!({"id": "m", "component": "Map", "height": 300, "markers": markers}),
+                ];
+                let mut kids = vec![json!("t"), json!("m")];
+                for (i, x) in list.iter().take(8).enumerate() {
+                    let id = format!("p{i}");
+                    let dist = if x.distance_m >= 1000 { format!("{:.1} km", x.distance_m as f64 / 1000.0).replace('.', ",") } else { format!("{} m", x.distance_m) };
+                    let sub = [x.adresse.clone(), x.horaires.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    comps.push(json!({"id": id, "component": "Row", "justify": "spaceBetween", "children": [format!("{id}n"), format!("{id}d")]}));
+                    comps.push(json!({"id": format!("{id}n"), "component": "Column", "children": [format!("{id}a"), format!("{id}b")]}));
+                    comps.push(json!({"id": format!("{id}a"), "component": "Text", "text": format!("{}. {}", i + 1, x.nom)}));
+                    comps.push(json!({"id": format!("{id}b"), "component": "Text", "text": sub, "variant": "caption"}));
+                    comps.push(json!({"id": format!("{id}d"), "component": "Badge", "text": dist, "tone": "muted"}));
+                    kids.push(json!(id));
+                }
+                comps.insert(0, json!({"id": "root", "component": "Column", "children": kids}));
+                let msg = json!({"version": "1.0", "createSurface": {"surfaceId": "autour", "hud": {"zone": "centre", "largeur": 560}, "components": comps}});
+                if let Ok(m) = akastan_core::ui::UiMessage::from_a2ui(&msg) {
+                    let _ = hud.send(HudCommand::Ui(m));
+                }
+                Ok(json!({"autour_de": center.name, "lieux": list, "affiche": "carte et liste au centre du HUD (surface « autour »)"}))
+            }
+        },
+    )
+    .read_only()
 }
 
 fn place_action(router: Arc<akastan_connectors::route::Router>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
@@ -302,11 +377,11 @@ fn place_action(router: Arc<akastan_connectors::route::Router>, hud: mpsc::Unbou
 fn route_action(router: Arc<akastan_connectors::route::Router>, settings: Arc<RwLock<Settings>>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
     ActionSpec::new(
         "trajet.afficher",
-        "Calcule un trajet (voiture, vélo ou à pied ; pas les transports en commun) et l'affiche sur le HUD avec une vraie carte. Sans départ : de chez Monsieur. Renvoie durée et distance à annoncer.",
+        "Calcule un trajet (voiture, vélo, à pied, ou transports en commun : métro, tram, bus, train, départ maintenant) et l'affiche sur le HUD avec une vraie carte. Sans départ : de chez Monsieur. Renvoie durée et distance à annoncer.",
         json!({"type": "object", "required": ["arrivee"], "properties": {
             "arrivee": {"type": "string", "description": "adresse ou lieu, avec la ville"},
             "depart": {"type": "string", "description": "facultatif"},
-            "mode": {"type": "string", "enum": ["voiture", "velo", "pied"]}
+            "mode": {"type": "string", "enum": ["voiture", "velo", "pied", "transports"]}
         }}),
         move |p: Value| {
             let (router, settings, hud) = (router.clone(), settings.clone(), hud.clone());
@@ -651,7 +726,9 @@ impl Engine {
         let reminders = Reminders::new(db.clone());
         let settings = Arc::new(RwLock::new(settings));
         let mcp = Arc::new(McpHub::default());
+        let phone = Arc::new(crate::phone::Phone::new(settings.clone(), vault.clone(), db.clone()));
         let mut registry = Registry::default();
+        registry.register(crate::phone::request_action(phone.clone()))?;
         for c in &connectors {
             for a in c.clone().actions() {
                 registry.register(a)?;
@@ -664,6 +741,9 @@ impl Engine {
         for a in crate::files::actions(&hud) {
             registry.register(a)?;
         }
+        for a in crate::system::actions(&hud) {
+            registry.register(a)?;
+        }
         for a in alarm_actions(&alarms, &settings) {
             registry.register(a)?;
         }
@@ -672,9 +752,11 @@ impl Engine {
         for a in watch_actions(&watches, &settings, &watch_changed) {
             registry.register(a)?;
         }
-        let router = Arc::new(akastan_connectors::route::Router::new(http.clone()));
-        registry.register(route_action(router.clone(), settings.clone(), hud.clone()))?;
-        registry.register(place_action(router, hud.clone()))?;
+        let maps = Arc::new(akastan_connectors::route::Router::new(http.clone()));
+        maps.configure(settings.read().await.maps.clone(), vault.get(names::NAVITIA_API_KEY));
+        registry.register(route_action(maps.clone(), settings.clone(), hud.clone()))?;
+        registry.register(place_action(maps.clone(), hud.clone()))?;
+        registry.register(around_action(maps.clone(), settings.clone(), hud.clone()))?;
         let notes = Notes::new(db.clone());
         let journal = Journal::new(db.clone());
         for a in notes.actions() {
@@ -697,7 +779,6 @@ impl Engine {
         let memory = Memory::new(db.clone(), Cooldowns { notify: chrono::Duration::minutes(s.antispam.notify_cooldown_min as i64), call: chrono::Duration::minutes(s.antispam.call_cooldown_min as i64) });
         let presence = Presence::new(home_now);
         let home = Arc::new(Mutex::new(None));
-        let phone = Arc::new(crate::phone::Phone::new(settings.clone(), vault.clone(), db.clone()));
         let escalation = Arc::new(Escalate { hud: hud.clone(), home: home.clone(), phone: phone.clone() });
         let pipeline = Arc::new(Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end)));
 
@@ -713,6 +794,7 @@ impl Engine {
             home,
             connectors,
             web,
+            maps,
             gmail,
             bank,
             weather,
@@ -1422,6 +1504,7 @@ impl Engine {
                 if let Ok(s) = Settings::load(&self.settings_path) {
                     let changed = self.settings.read().await.mcp != s.mcp;
                     self.web.set_engines(s.search.engines.clone());
+                    self.maps.configure(s.maps.clone(), self.vault.get(names::NAVITIA_API_KEY));
                     *self.settings.write().await = s;
                     if changed {
                         self.refresh_mcp().await; // nouveaux outils dès la conversation suivante

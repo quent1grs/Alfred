@@ -17,7 +17,7 @@ pub type McpCatalog = Arc<tokio::sync::RwLock<Vec<(String, String, String, Value
 
 /// Les actions qui ramènent du contenu externe dans la conversation.
 fn taints(action: &str) -> bool {
-    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("trajet.") || action.starts_with("lieu.") || action == "mcp.call"
+    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("trajet.") || action.starts_with("lieu.") || action.starts_with("lieux.") || action == "mcp.call"
 }
 
 fn card_from(v: &Value) -> Card {
@@ -152,7 +152,7 @@ pub fn background_toolbox(actions: ActionService, weather: Option<Arc<Weather>>)
     for spec in actions.registry().tools() {
         let name = akastan_core::actions::Registry::decode_tool_name(&spec.name);
         let read_only = actions.registry().get(&name).is_ok_and(|a| a.read_only);
-        if !read_only || name == "mcp.call" || name.starts_with("trajet.") || name.starts_with("lieu.") || name == "rappels.lister" {
+        if !read_only || name == "mcp.call" || name.starts_with("trajet.") || name.starts_with("lieu.") || name.starts_with("lieux.") || name.starts_with("contacts.") || name == "rappels.lister" {
             continue;
         }
         let a = actions.clone();

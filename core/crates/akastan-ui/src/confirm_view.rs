@@ -1,19 +1,16 @@
 //! Demande de validation : petite fenêtre flottante cliquable (le reste du HUD laisse passer les clics).
 //! Monsieur peut aussi répondre « je confirme » à voix haute.
 
-use std::time::Duration;
-
 use akastan_core::hud::{Confirm, HudEvent};
-use gpui_kit::{
-    Animation, AnimationExt as _, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, Styled, Window, div, px,
-};
+use gpui_kit::{Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div, px};
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::theme;
+use crate::{hud_view, theme};
 
-pub const WIDTH: f32 = 440.0;
-pub const HEIGHT: f32 = 150.0;
+/// Marge autour de la carte dans sa fenêtre (son arête reste nette).
+pub const MARGIN: f32 = 2.0;
+pub const WIDTH: f32 = 440.0 + 2.0 * MARGIN;
+pub const HEIGHT: f32 = 168.0 + 2.0 * MARGIN;
 
 pub struct ConfirmView {
     pub confirm: Confirm,
@@ -27,22 +24,24 @@ impl ConfirmView {
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let (bg, hover) = if primary { (theme::accent(), gpui_kit::rgba(0x3395ffff)) } else { (gpui_kit::rgba(0xffffff14), gpui_kit::rgba(0xffffff29)) };
-    div()
+    let b = div()
         .id(id)
-        .h(px(28.0))
+        .h(px(30.0))
         .px(px(14.0))
         .flex()
         .items_center()
-        .rounded(px(theme::RADIUS))
-        .border(px(0.5))
-        .border_color(if primary { theme::accent() } else { theme::border() })
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
+        .rounded(px(theme::RADIUS_XS))
+        .border(px(1.0))
         .cursor_pointer()
-        .text_size(px(12.0))
-        .font_weight(FontWeight::MEDIUM)
-        .child(label)
+        .font_family(theme::DISPLAY)
+        .text_size(px(14.0))
+        .font_weight(FontWeight::SEMIBOLD);
+    // boutons fins, comme les cartes : un contour, pas d'aplat
+    if primary {
+        b.border_color(theme::alpha(theme::accent(), 0.70)).text_color(theme::accent_light()).hover(|s| s.bg(theme::alpha(theme::accent(), 0.12))).child(label)
+    } else {
+        b.border_color(theme::alpha(theme::accent(), 0.22)).text_color(theme::muted()).hover(|s| s.border_color(theme::alpha(theme::accent(), 0.5))).child(label)
+    }
 }
 
 impl Render for ConfirmView {
@@ -50,19 +49,15 @@ impl Render for ConfirmView {
         let id = self.confirm.action_id.clone();
         let (yes_tx, no_tx) = (self.events.clone(), self.events.clone());
         let (yes_id, no_id) = (id.clone(), id.clone());
-        div()
+        let key = format!("confirm-{id}");
+        // même langage que les cartes du HUD
+        let card = hud_view::frame(hud_view::Tone::Neutral)
             .size_full()
-            .font_family(theme::FONT)
-            .text_color(theme::text())
-            .bg(theme::glass())
-            .border(px(0.5))
-            .border_color(theme::border())
-            .rounded(px(theme::RADIUS))
-            .p(px(18.0))
+            .p(px(theme::PAD))
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child("Confirmation demandée"))
+            .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(theme::accent_light(), 0.75)).child("CONFIRMATION"))
             .child(div().flex_1().text_size(px(15.0)).line_height(px(22.0)).child(self.confirm.text.clone()))
             .child(
                 div()
@@ -76,11 +71,7 @@ impl Render for ConfirmView {
                         let _ = no_tx.send(HudEvent::Decide { action_id: no_id.clone(), approve: false });
                     }))
                     .child(div().text_size(px(12.0)).text_color(theme::faint()).child("ou dites « je confirme »")),
-            )
-            .with_animation(
-                gpui_kit::SharedString::from(format!("confirm-{id}")),
-                Animation::new(Duration::from_millis(380)).with_easing(gpui_kit::ease_out_quint()),
-                |el, t| el.opacity(t),
-            )
+            );
+        div().size_full().p(px(MARGIN)).font_family(theme::FONT).text_color(theme::text()).child(hud_view::arrive(&key, card))
     }
 }

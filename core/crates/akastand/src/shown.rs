@@ -79,14 +79,16 @@ fn fiche(f: &Value, url: &str, fallback_title: &str) -> Value {
     let mut comps = Vec::new();
     let mut ids = Vec::new();
     if let Some(img) = f["image"].as_str() {
-        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "mediumFeature"}));
+        // un produit garde sa photo entière, sur un plateau clair ; le reste en bandeau
+        let variant = if f["prix"].is_number() { "product" } else { "mediumFeature" };
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": variant}));
         ids.push(json!("i"));
     }
     comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(fallback_title), 100), "variant": "h3"}));
     ids.push(json!("t"));
     if let Some(p) = price(f) {
         let mut row = vec![json!("pp")];
-        comps.push(json!({"id": "pp", "component": "Metric", "value": p}));
+        comps.push(json!({"id": "pp", "component": "Text", "text": p, "variant": "price"}));
         if let Some(d) = f["dispo"].as_str() {
             comps.push(json!({"id": "pd", "component": "Badge", "text": d, "tone": if d == "en stock" { "green" } else if d == "épuisé" { "red" } else { "orange" }}));
             row.push(json!("pd"));
@@ -131,10 +133,11 @@ pub fn reader(data: &Value) -> Option<UiMessage> {
     let mut ids = vec![json!("h")];
     let f = &data["fiche"];
     if let Some(img) = data["image"].as_str() {
-        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "largeFeature"}));
+        let variant = if f["prix"].is_number() { "product" } else { "largeFeature" };
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": variant}));
         ids.push(json!("i"));
     }
-    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(title), 140), "variant": "h2"}));
+    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(title), 140), "variant": "headline"}));
     ids.push(json!("t"));
     if let Some(p) = price(f) {
         comps.push(json!({"id": "pp", "component": "Metric", "value": p, "caption": f["dispo"].as_str().unwrap_or_default()}));
@@ -146,15 +149,51 @@ pub fn reader(data: &Value) -> Option<UiMessage> {
     }
     comps.push(json!({"id": "sep", "component": "Divider"}));
     ids.push(json!("sep"));
-    // le texte de la page, paragraphe par paragraphe (les lignes trop courtes sont du menu ou des boutons)
+    // la page en blocs, mise en page comme un article : intertitres, paragraphes, images, listes, citations
+    let hero = data["image"].as_str().unwrap_or_default();
     let mut n = 0;
-    for para in data["texte"].as_str().unwrap_or_default().lines().map(str::trim).filter(|l| l.chars().count() > 50) {
-        if n >= 40 {
+    let mut images = 0;
+    for b in data["blocs"].as_array().into_iter().flatten() {
+        if n >= 90 {
             break;
         }
-        comps.push(json!({"id": format!("p{n}"), "component": "Text", "text": clip(para, 590)}));
-        ids.push(json!(format!("p{n}")));
+        let x = b["x"].as_str().unwrap_or_default();
+        let id = format!("b{n}");
+        match b["t"].as_str().unwrap_or_default() {
+            // le titre de la page est déjà en tête
+            "h" if x == title || (n == 0 && b["n"].as_u64() == Some(1)) => continue,
+            "h" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 160), "variant": if b["n"].as_u64().unwrap_or(2) <= 2 { "subhead" } else { "h3" }})),
+            "p" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 1200), "variant": "prose"})),
+            "li" => {
+                comps.push(json!({"id": id, "component": "Row", "align": "start", "children": [format!("{id}_d"), format!("{id}_x")]}));
+                comps.push(json!({"id": format!("{id}_d"), "component": "Text", "text": "•", "variant": "emphasis"}));
+                comps.push(json!({"id": format!("{id}_x"), "component": "Text", "text": clip(x, 600), "variant": "prose"}));
+            }
+            "q" => {
+                comps.push(json!({"id": id, "component": "Card", "child": format!("{id}_x")}));
+                comps.push(json!({"id": format!("{id}_x"), "component": "Text", "text": format!("« {} »", clip(x, 600)), "variant": "quote"}));
+            }
+            "cap" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 300), "variant": "caption"})),
+            "img" => {
+                let src = b["src"].as_str().unwrap_or_default();
+                if src.is_empty() || src == hero || images >= 12 {
+                    continue;
+                }
+                images += 1;
+                comps.push(json!({"id": id, "component": "Image", "url": src, "description": b["alt"].as_str().unwrap_or_default(), "variant": "largeFeature"}));
+            }
+            _ => continue,
+        }
+        ids.push(json!(id));
         n += 1;
+    }
+    // page sans blocs reconnus : le texte, paragraphe par paragraphe (les lignes courtes sont du menu)
+    if n == 0 {
+        for para in data["texte"].as_str().unwrap_or_default().lines().map(str::trim).filter(|l| l.chars().count() > 50).take(40) {
+            comps.push(json!({"id": format!("p{n}"), "component": "Text", "text": clip(para, 590), "variant": "prose"}));
+            ids.push(json!(format!("p{n}")));
+            n += 1;
+        }
     }
     if n == 0 {
         comps.push(json!({"id": "vide", "component": "Text", "text": "Cette page ne se lit pas ici (contenu chargé par le site) : ouvrez-la dans le navigateur.", "variant": "caption"}));
@@ -178,19 +217,21 @@ fn search(params: &Value, data: &Value) -> Option<Value> {
             continue;
         }
         let card = format!("r{i}");
-        let mut inner = vec![json!(format!("{card}_h")), json!(format!("{card}_x"))];
+        let mut inner = vec![json!(format!("{card}_d")), json!(format!("{card}_h")), json!(format!("{card}_x"))];
         comps.push(json!({"id": format!("{card}_h"), "component": "Text", "text": clip(r["titre"].as_str().unwrap_or(url), 90), "variant": "h3"}));
         comps.push(json!({"id": format!("{card}_x"), "component": "Text", "text": clip(r["extrait"].as_str().unwrap_or_default(), 180), "variant": "caption"}));
-        if let Some(img) = r["image"].as_str() {
-            comps.push(json!({"id": format!("{card}_i"), "component": "Image", "url": img, "variant": "smallFeature"}));
-            inner.insert(0, json!(format!("{card}_i")));
-        }
-        comps.push(json!({"id": format!("{card}_p"), "component": "Row", "justify": "spaceBetween", "children": [format!("{card}_d"), format!("{card}_o")]}));
-        comps.push(json!({"id": format!("{card}_d"), "component": "Text", "text": domain(url), "variant": "muted"}));
+        comps.push(json!({"id": format!("{card}_d"), "component": "Text", "text": domain(url), "variant": "label"}));
         comps.extend(button(&format!("{card}_o"), "Ouvrir", url));
-        inner.push(json!(format!("{card}_p")));
+        inner.push(json!(format!("{card}_o")));
         comps.push(json!({"id": format!("{card}_c"), "component": "Column", "children": inner}));
-        comps.push(json!({"id": card.clone(), "component": "Card", "child": format!("{card}_c")}));
+        // le texte à gauche, la vraie vignette de la page à droite
+        let mut row = vec![json!(format!("{card}_c"))];
+        if let Some(img) = r["image"].as_str() {
+            comps.push(json!({"id": format!("{card}_i"), "component": "Image", "url": img, "variant": "thumb"}));
+            row.push(json!(format!("{card}_i")));
+        }
+        comps.push(json!({"id": format!("{card}_r"), "component": "Row", "align": "start", "justify": "spaceBetween", "children": row}));
+        comps.push(json!({"id": card.clone(), "component": "Card", "child": format!("{card}_r")}));
         ids.push(json!(card));
     }
     comps.insert(0, json!({"id": "root", "component": "Column", "children": ids}));
@@ -310,13 +351,14 @@ mod tests {
             "fiche": {"type": "produit", "nom": "AirPods Pro 3", "prix": 249.0, "devise": "EUR", "dispo": "en stock", "note": 4.7, "avis": 1200, "image": "https://www.apple.com/a.jpg"}});
         let f = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": data})).unwrap();
         let UiMessage::Create { surface } = &f else { panic!() };
-        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Metric { .. })), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "price")), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Image { variant: Some(v), .. } if v == "product")), "photo du produit entière");
         assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Badge { .. })), "disponibilité");
         let r = reader(&data).unwrap();
         let UiMessage::Create { surface } = &r else { panic!() };
         assert_eq!(surface.id, "lecture");
         assert!(surface.place.keep);
-        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: None, .. })).count(), 1, "seul le vrai paragraphe");
+        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "prose")).count(), 1, "seul le vrai paragraphe");
         assert!(surface_for("tasks.add", &json!({}), &out).is_none());
     }
 }

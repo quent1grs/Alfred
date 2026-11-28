@@ -11,6 +11,10 @@
 	<string>Alfred lit votre agenda pour vous prévenir de vos rendez-vous.</string>
 	<key>NSRemindersFullAccessUsageDescription</key>
 	<string>Si vous l'activez, Alfred copie ses rappels dans l'app Rappels pour qu'ils arrivent aussi sur votre iPhone.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Alfred cherche dans vos contacts la personne que vous voulez appeler ou à qui écrire. Seuls les contacts demandés lui sont montrés.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Alfred envoie les messages que vous validez (Messages), règle le son et la musique à votre demande.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

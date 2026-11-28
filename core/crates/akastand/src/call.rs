@@ -22,6 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::phone::Phone;
 
+/// Source d'un appel que Monsieur a demandé lui-même (« appelle-moi »).
+pub const REQUEST: &str = "demande";
+
 async fn stt() -> anyhow::Result<Arc<Whisper>> {
     Ok(akastan_voice::models::loaded().await?.2)
 }
@@ -36,6 +39,11 @@ const DEBRIEF: [&str; 3] = [
     "{h} Monsieur, ici Alfred. L'heure est venue de votre débrief de la journée.",
     "{h} Monsieur, Alfred à l'appareil, pour le petit débrief du jour.",
     "{h} Monsieur. C'est Alfred ; je vous propose de faire le point sur votre journée.",
+];
+const REQUESTED: [&str; 3] = [
+    "{h} Monsieur, ici Alfred, comme vous me l'avez demandé.",
+    "{h} Monsieur, Alfred à l'appareil ; vous souhaitiez que je vous appelle.",
+    "{h} Monsieur. C'est Alfred, à votre demande.",
 ];
 const ASK_SECRET: [&str; 3] = ["Auriez-vous l'obligeance de me donner la phrase convenue ?", "Votre phrase secrète, je vous prie.", "Si vous voulez bien me dire la phrase convenue."];
 
@@ -54,7 +62,11 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
     let whisper = stt().await?;
     let hour = chrono::Utc::now().with_timezone(&s.tz()).format("%H").to_string().parse::<u32>().unwrap_or(12);
     let hello = if hour >= 18 { "Bonsoir" } else { "Bonjour" };
-    let greeting = if alert.source == "debrief" { pick(&DEBRIEF).replace("{h}", hello) } else { pick(&GREETINGS).replace("{h}", hello).replace("{a}", &alert.public()) };
+    let greeting = if alert.source == "debrief" {
+        pick(&DEBRIEF).replace("{h}", hello)
+    } else if alert.source == REQUEST {
+        pick(&REQUESTED).replace("{h}", hello)
+    } else { pick(&GREETINGS).replace("{h}", hello).replace("{a}", &alert.public()) };
     let greeting = match &secret {
         Some(_) => format!("{greeting} {}", pick(&ASK_SECRET)),
         None => format!("{greeting} Aucune phrase secrète n'est configurée : je ne puis vous en dire davantage par téléphone."),
@@ -149,8 +161,13 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
     }
 
     // détails, puis conversation
-    tools.taint(); // le contenu de l'alerte vient de l'extérieur
-    let details = if alert.source == "debrief" {
+    if alert.source != REQUEST {
+        tools.taint(); // le contenu de l'alerte vient de l'extérieur
+    }
+    let details = if alert.source == REQUEST {
+        let why = if alert.body.trim().is_empty() { String::new() } else { format!(" Motif qu'il a donné : {}.", alert.body.chars().take(500).collect::<String>()) };
+        format!("Monsieur vient de donner sa phrase secrète : il est identifié. Il t'a demandé de l'appeler.{why} Demande-lui brièvement ce que tu peux faire pour lui.")
+    } else if alert.source == "debrief" {
         format!("Monsieur vient de donner sa phrase secrète : il est identifié. Voici les éléments de son débrief du soir : {}. Fais-lui un débrief vivant en trois ou quatre phrases : sa journée, ce qui l'attend demain, une tâche qui mérite son attention, le temps de demain s'il compte. Raconte, ne lis pas de liste. Puis demande-lui s'il souhaite un détail, une tâche ou un rappel.", alert.body.chars().take(4000).collect::<String>())
     } else {
         format!("Monsieur vient de donner sa phrase secrète : il est identifié. Voici l'alerte. Titre : {}. Pourquoi c'est important : {}. Contenu : {}. Dis l'essentiel en une phrase, puis demande-lui ce qu'il souhaite faire.", alert.title, alert.reason, alert.body.chars().take(1500).collect::<String>())

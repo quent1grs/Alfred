@@ -36,4 +36,5 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
 block2 = "0.6.2"
 objc2 = "0.6"
 objc2-event-kit = { version = "0.3.2", features = ["EKEventStore", "EKEvent", "EKCalendar", "EKCalendarItem", "EKTypes", "EKParticipant", "EKReminder", "EKAlarm", "EKObject", "block2"] }
-objc2-foundation = { version = "0.3.2", features = ["NSDate", "NSArray", "NSString", "NSPredicate", "NSError"] }
+objc2-contacts = { version = "0.3.2", features = ["CNContactStore", "CNContact", "CNLabeledValue", "CNPhoneNumber", "CNContact_Predicates", "CNContactFetchRequest", "CNFetchRequest", "block2"] }
+objc2-foundation = { version = "0.3.2", features = ["NSDate", "NSArray", "NSString", "NSPredicate", "NSError", "NSObject"] }

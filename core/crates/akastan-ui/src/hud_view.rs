@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use akastan_core::hud::{Body, Card, CardKind, HudEvent, HudState, Presence, Row};
 use gpui_kit::{
-    Animation, Bounds, Pixels, AnimationExt as _, AnyElement, Context, FontWeight, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, ease_in_out, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Render, Rgba, SharedString,
+    Styled, Window, canvas, div, ease_in_out, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
 };
 
 use akastan_core::ui::{Surface, Zone};
@@ -32,6 +32,8 @@ pub struct HudView {
     quiet_until: std::time::Instant,
     /// Dernier mouvement à deux doigts (une pause ramène la carte en place).
     last_swipe: std::time::Instant,
+    /// Nombre d'apparitions d'Alfred : chacune rejoue la goutte et ses ondes.
+    pub appeared: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -60,6 +62,7 @@ impl HudView {
             hits: Rc::new(RefCell::new(Vec::new())),
             drag: None,
             moved: Default::default(),
+            appeared: 0,
             quiet_until: std::time::Instant::now(),
             last_swipe: std::time::Instant::now(),
         }
@@ -213,180 +216,296 @@ impl HudView {
     }
 }
 
-fn presence_label(p: Presence) -> &'static str {
-    match p {
-        Presence::Idle => "",
-        Presence::Listening => "à l'écoute",
-        Presence::Thinking => "réfléchit",
-        Presence::Speaking => "parle",
-    }
-}
-
-fn kind_glyph(k: CardKind) -> &'static str {
+/// Identifiant de la pastille d'Alfred pour la vague.
+/// Code du flux, sur le rail de l'en-tête : un vrai mot, pas un préfixe inventé.
+fn kind_code(k: CardKind) -> &'static str {
     match k {
-        CardKind::Info => "◦",
-        CardKind::Weather => "☀︎",
-        CardKind::Agenda => "◷",
-        CardKind::Mail => "✉︎",
-        CardKind::Finance => "€",
-        CardKind::Task => "✓",
-        CardKind::Alert => "!",
-        CardKind::Github => "⌥",
+        CardKind::Info => "INFO",
+        CardKind::Weather => "MÉTÉO",
+        CardKind::Agenda => "AGENDA",
+        CardKind::Mail => "COURRIER",
+        CardKind::Finance => "FINANCE",
+        CardKind::Task => "TÂCHES",
+        CardKind::Alert => "ALERTE",
+        CardKind::Github => "GITHUB",
     }
 }
 
-fn corner(top: bool, left: bool, visible: bool) -> impl IntoElement {
-    let mut c = div().absolute().size(px(26.0)).border_color(theme::corner());
-    c = if top { c.top(px(22.0)).border_t(px(1.0)) } else { c.bottom(px(22.0)).border_b(px(1.0)) };
-    c = if left { c.left(px(22.0)).border_l(px(1.0)) } else { c.right(px(22.0)).border_r(px(1.0)) };
-    c = match (top, left) {
-        (true, true) => c.rounded_tl(px(theme::RADIUS)),
-        (true, false) => c.rounded_tr(px(theme::RADIUS)),
-        (false, true) => c.rounded_bl(px(theme::RADIUS)),
-        (false, false) => c.rounded_br(px(theme::RADIUS)),
+/// Ton d'une plaque : neutre, importante (arête, rail et halo ion), urgente (les mêmes en corail ; rien ne clignote).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Tone {
+    Neutral,
+    Important,
+    Urgent,
+}
+
+/// Plaque holographique en noir et blanc : verre noir transparent, reflets blancs en diagonale, fines lignes de
+/// balayage, filet de lumière blanche en haut ; un contour violet très fin. Pas d'ombre. Importante : contour plus
+/// marqué ; urgente : contour corail. Tout est fixe : rien ne bouge au repos.
+pub(crate) fn frame(tone: Tone) -> gpui_kit::Div {
+    let white = gpui_kit::rgba(0xffffffff);
+    let edge = match tone {
+        Tone::Neutral => theme::alpha(theme::violet(), 0.75),
+        Tone::Important => theme::violet(),
+        Tone::Urgent => theme::alpha(theme::danger(), 0.85),
     };
-    let id = SharedString::from(format!("corner-{top}-{left}-{visible}"));
-    c.with_animation(id, Animation::new(Duration::from_millis(500)).with_easing(ease_in_out), move |el, t| {
-        el.opacity(if visible { t } else { 1.0 - t })
+    // filet du haut : blanc, effacé vers les bords
+    let top_l = div().absolute().top_0().left(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(theme::alpha(white, 0.0), 0.0), linear_color_stop(theme::alpha(white, 0.55), 1.0)));
+    let top_r = div().absolute().top_0().right(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(theme::alpha(white, 0.55), 0.0), linear_color_stop(theme::alpha(white, 0.0), 1.0)));
+    let top_glow = div().absolute().top_0().left(px(theme::RADIUS * 2.0)).right(px(theme::RADIUS * 2.0)).h(px(4.0)).bg(linear_gradient(180.0, linear_color_stop(theme::alpha(white, 0.07), 0.0), linear_color_stop(theme::alpha(white, 0.0), 1.0)));
+    // reflets en diagonale : un clair en haut à gauche, un plus discret en bas à droite
+    let sheen = div().absolute().inset_0().rounded(px(theme::RADIUS)).bg(linear_gradient(135.0, linear_color_stop(theme::alpha(white, 0.07), 0.0), linear_color_stop(theme::alpha(white, 0.0), 0.5)));
+    let sheen_back = div().absolute().inset_0().rounded(px(theme::RADIUS)).bg(linear_gradient(135.0, linear_color_stop(theme::alpha(white, 0.0), 0.55), linear_color_stop(theme::alpha(white, 0.04), 1.0)));
+    // lignes de balayage, à l'écart des coins arrondis
+    let scan = canvas(|_, _, _| (), |b: Bounds<Pixels>, _, window, _| {
+        let (x0, y0) = (f32::from(b.origin.x) + theme::RADIUS * 0.6, f32::from(b.origin.y) + theme::RADIUS);
+        let (w, h) = (f32::from(b.size.width) - theme::RADIUS * 1.2, f32::from(b.size.height) - 2.0 * theme::RADIUS);
+        let mut y = 0.0;
+        while y < h {
+            window.paint_quad(gpui_kit::fill(Bounds { origin: point(px(x0), px(y0 + y)), size: gpui_kit::size(px(w), px(1.0)) }, gpui_kit::rgba(0xffffff09)));
+            y += 3.0;
+        }
     })
-}
-
-pub(crate) fn glass() -> gpui_kit::Div {
+    .absolute()
+    .inset_0();
     div()
-        .bg(theme::glass())
-        .border(px(0.5))
-        .border_color(theme::border())
+        .relative()
         .rounded(px(theme::RADIUS))
-        .shadow(vec![gpui_kit::BoxShadow {
-            color: theme::shadow(),
-            offset: gpui_kit::point(px(0.0), px(18.0)),
-            blur_radius: px(50.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
+        .bg(theme::card_fill())
+        // contour violet très fin
+        .border(px(0.5))
+        .border_color(edge)
+        .child(sheen)
+        .child(sheen_back)
+        .child(scan)
+        .child(top_glow)
+        .child(top_l)
+        .child(top_r)
 }
 
-/// Pastille d'état en haut au centre : point bleu pulsant, « Alfred », onde animée quand il parle.
-fn status_pill(state: &HudState) -> AnyElement {
+fn arrive_impl(id: &str, el: AnyElement, fill: bool) -> AnyElement {
+    let key = id.to_string();
+    let card = div().relative().when(fill, |d| d.size_full()).child(el).with_animation(
+        SharedString::from(format!("arrive-{}-{id}", crate::fx::generation())),
+        Animation::new(Duration::from_millis(crate::fx::span_ms(id))),
+        move |d, t| {
+            // dernière image : posée quoi qu'il arrive (jamais de plaque restée invisible)
+            let p = if t >= 1.0 { 1.0 } else { crate::fx::progress(&key) };
+            let (dx, dy) = if p >= 1.0 { (0.0, 0.0) } else { crate::fx::offset(&key) };
+            let light = crate::fx::rim(p);
+            let d = d.left(px(dx)).top(px(dy)).opacity(crate::fx::fade(p));
+            if light <= 0.01 {
+                return d;
+            }
+            // l'arête prend la lumière, puis s'éteint
+            d.child(div().absolute().inset_0().rounded(px(theme::RADIUS)).border(px(1.0)).border_color(theme::alpha(theme::accent_light(), 0.85 * light)))
+        },
+    );
+    div().relative().when(fill, |d| d.size_full()).child(card).child(crate::fx::materialize(id)).into_any_element()
+}
+
+/// Entrée d'une plaque : elle se pose quand le front de la vague d'Alfred l'atteint (voir [`crate::fx`]) : arête
+/// qui prend la lumière, contact qui se trace, fondu court, glissé vers l'extérieur ; la vague traverse ensuite
+/// son verre. Le texte est lisible vers 100 ms ; aucun brouillage de caractères.
+pub(crate) fn arrive<E: IntoElement + 'static>(id: &str, el: E) -> AnyElement {
+    arrive_impl(id, el.into_any_element(), false)
+}
+
+/// Comme [`arrive`], pour une plaque qui remplit son parent (fenêtre d'une surface cliquable).
+pub(crate) fn arrive_fill<E: IntoElement + 'static>(id: &str, el: E) -> AnyElement {
+    arrive_impl(id, el.into_any_element(), true)
+}
+
+/// Horloge de l'onde (ses mouvements suivent le temps réel, sans à-coups entre deux images).
+static VOICE_CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+
+/// Rayon du demi-cercle d'Alfred, accroché en haut de l'écran.
+const DOME_R: f32 = 42.0;
+/// Marge autour, pour les ondes qui s'en détachent.
+const DOME_MARGIN: f32 = 60.0;
+
+/// Le demi-cercle d'Alfred, en haut de l'écran : deux ondes concentriques en trait violet très fin, sans fond. Quand Alfred
+/// parle, elles ondulent au rythme de sa voix et respirent ; au repos (ou quand Monsieur parle), lisses et immobiles.
+fn paint_dome(b: Bounds<Pixels>, level: f32, speaking: bool, window: &mut Window) {
+    let c = (f32::from(b.origin.x) + f32::from(b.size.width) / 2.0, f32::from(b.origin.y));
+    let t = if speaking { VOICE_CLOCK.elapsed().as_secs_f32() } else { 0.0 };
+    let level = if speaking { level.clamp(0.0, 1.0).max(0.12) } else { 0.0 };
+    let pi = std::f32::consts::PI;
+    // bord : ondulation nulle aux deux extrémités (là où il touche le haut de l'écran)
+    let edge = move |a: f32, r: f32, amp: f32, ph: f32| {
+        let taper = a.sin().max(0.0).powf(0.7);
+        r + amp * taper * (0.6 * (7.0 * a + t * 4.2 + ph).sin() + 0.4 * (12.0 * a - t * 5.6 + 1.7 * ph).sin())
+    };
+    let arc = |window: &mut Window, r: f32, amp: f32, ph: f32, fill: bool, wd: f32, col: Rgba| {
+        const N: usize = 72;
+        let mut pb = if fill { PathBuilder::fill() } else { PathBuilder::stroke(px(wd)) };
+        for i in 0..=N {
+            let a = pi * i as f32 / N as f32;
+            let rr = edge(a, r, amp, ph);
+            let q = point(px(c.0 + rr * a.cos()), px(c.1 + rr * a.sin()));
+            if i == 0 { pb.move_to(q) } else { pb.line_to(q) }
+        }
+        if fill {
+            pb.close();
+        }
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, col);
+        }
+    };
+    // deux ondes concentriques, chacune avec sa phase ; quand Alfred parle, elles ondulent avec sa voix et leur
+    // rayon respire
+    for (k, &(dr, ph, gain)) in [(0.0_f32, 0.0_f32, 1.0_f32), (12.0, 2.1, 0.7)].iter().enumerate() {
+        let amp = (5.0 + 16.0 * level) * level.min(1.0).max(if speaking { 0.25 } else { 0.0 }) * (1.0 + 0.3 * k as f32);
+        let r = DOME_R + dr + 6.0 * level * (t * 3.0 + ph).sin();
+        // même trait que le contour des cartes : violet, très fin
+        arc(window, r, amp, ph, false, 6.0, Rgba { a: 0.12 * gain, ..theme::violet() });
+        arc(window, r, amp, ph, false, 2.5, Rgba { a: 0.22 * gain, ..theme::violet() });
+        arc(window, r, amp, ph, false, 1.1, Rgba { a: 1.0, ..theme::violet() });
+    }
+}
+
+/// Le demi-cercle d'Alfred, seul à l'écran à sa place, accroché en haut au centre.
+fn voice_wave(state: &HudState) -> AnyElement {
     let speaking = state.presence == Presence::Speaking;
     let level = state.level;
-    let bars = [5.0_f32, 11.0, 16.0, 8.0, 13.0, 6.0];
-    let wave = div().flex().items_center().gap(px(3.0)).h(px(16.0)).children(bars.iter().enumerate().map(|(i, &h)| {
-        let bar = div().w(px(2.0)).rounded(px(1.0)).bg(theme::text());
-        if speaking {
-            let base = h * (0.45 + 0.55 * level.max(0.25));
-            bar.h(px(base))
-                .with_animation(
-                    SharedString::from(format!("wave-{i}")),
-                    Animation::new(Duration::from_millis(800 + 130 * i as u64)).repeat().with_easing(ease_in_out),
-                    move |el, t| {
-                        let k = if t < 0.5 { t * 2.0 } else { 2.0 - t * 2.0 };
-                        el.h(px(base * (0.35 + 0.65 * k)))
-                    },
-                )
-                .into_any_element()
-        } else {
-            bar.h(px(3.0)).opacity(0.5).into_any_element()
+    let (w, h) = (2.0 * (DOME_R + DOME_MARGIN), DOME_R + DOME_MARGIN);
+    let dome = if speaking {
+        // seulement pendant qu'il parle : le dôme bouge ; sinon, aucune image n'est redessinée
+        div()
+            .w(px(w))
+            .h(px(h))
+            .with_animation("dome-parle", Animation::new(Duration::from_millis(1000)).repeat(), move |d, _| {
+                d.child(canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, _| paint_dome(b, level, true, window)).size_full())
+            })
+            .into_any_element()
+    } else {
+        canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, _| paint_dome(b, level, false, window)).w(px(w)).h(px(h)).into_any_element()
+    };
+    div().absolute().top_0().left_0().right_0().flex().justify_center().child(dome).into_any_element()
+}
+
+fn rows(rows: &[Row]) -> impl IntoElement {
+    div().flex().flex_col().gap(px(8.0)).children(rows.iter().map(|r| {
+        let mut line = div().w_full().flex().items_baseline().gap(px(12.0)).text_size(px(14.0)).line_height(px(20.0));
+        if !r.label.is_empty() {
+            line = line.child(
+                div()
+                    .flex_none()
+                    .min_w(px(48.0))
+                    .max_w(px(108.0))
+                    .truncate()
+                    .font_family(theme::DISPLAY)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if r.emphasis { theme::accent_light() } else { theme::faint() })
+                    .child(r.label.to_uppercase()),
+            );
         }
-    }));
-    let dot = div().size(px(7.0)).rounded_full().bg(theme::accent()).with_animation(
-        "dot",
-        Animation::new(Duration::from_millis(1800)).repeat().with_easing(ease_in_out),
-        |el, t| el.opacity(0.55 + 0.45 * (1.0 - (2.0 * t - 1.0).abs())),
-    );
+        // le texte se replie dans la carte (min_w_0 : sinon un long mot ou une adresse déborde)
+        line.child(div().flex_1().min_w_0().overflow_hidden().text_color(theme::text()).child(r.text.clone()))
+    }))
+}
+
+/// Grand chiffre et son unité sur la même ligne de base, légende dessous.
+pub(crate) fn metric(value: String, unit: String, caption: String, color: gpui_kit::Rgba) -> AnyElement {
     div()
-        .absolute()
-        .top(px(30.0))
-        .left_0()
-        .right_0()
         .flex()
-        .justify_center()
+        .flex_col()
+        .gap(px(4.0))
         .child(
-            glass()
+            div()
                 .flex()
-                .items_center()
-                .gap(px(12.0))
-                .h(px(34.0))
-                .px(px(16.0))
-                .text_size(px(12.0))
-                .child(dot)
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Alfred"))
-                .child(wave)
-                .child(div().text_color(theme::muted()).child(presence_label(state.presence)))
-                .with_animation(
-                    "pill-in",
-                    Animation::new(Duration::from_millis(450)).with_easing(gpui_kit::ease_out_quint()),
-                    |el, t| el.opacity(t).mt(px(10.0 * (1.0 - t))),
-                ),
+                .items_baseline()
+                .gap(px(6.0))
+                .child(div().min_w_0().truncate().font_family(theme::DISPLAY).text_size(px(44.0)).line_height(px(44.0)).font_weight(FontWeight::MEDIUM).text_color(color).child(value))
+                .when(!unit.is_empty(), |d| d.child(div().flex_none().font_family(theme::DISPLAY).text_size(px(17.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::accent_light()).child(unit))),
+        )
+                .when(!caption.is_empty(), |d| d.child(div().text_size(px(12.5)).line_height(px(17.0)).text_color(theme::muted()).child(caption)))
+        .into_any_element()
+}
+
+/// Barre de progression : un trait fin, la part faite en ion ; le pourcentage est écrit.
+pub(crate) fn progress(value: f32, caption: String) -> AnyElement {
+    let v = value.clamp(0.0, 1.0);
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .justify_between()
+                .gap(px(10.0))
+                .child(div().min_w_0().truncate().text_size(px(12.5)).text_color(theme::muted()).child(caption))
+                .child(div().flex_none().font_family(theme::DISPLAY).text_size(px(13.5)).font_weight(FontWeight::MEDIUM).text_color(theme::accent_light()).child(format!("{} %", (v * 100.0).round() as u32))),
+        )
+        .child(div().h(px(2.0)).w_full().rounded_full().bg(theme::hairline()).child(div().h_full().rounded_full().bg(theme::accent()).w(relative(v))))
+        .into_any_element()
+}
+
+/// Libellés sous une courbe.
+pub(crate) fn axis(labels: &[String]) -> AnyElement {
+    div()
+        .flex()
+        .justify_between()
+        .font_family(theme::DISPLAY)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::faint())
+        .children(spread(labels, 5).into_iter().map(|l| div().child(l)))
+        .into_any_element()
+}
+
+/// Glyphe seul, en ion pâle.
+pub(crate) fn icon_chip(glyph: &'static str) -> AnyElement {
+    div().flex_none().text_size(px(13.0)).text_color(theme::accent_light()).child(glyph).into_any_element()
+}
+
+/// En-tête d'une carte : le flux en petit, puis le titre et, à droite, l'heure ou le compte.
+fn header(c: &Card) -> AnyElement {
+    let urgent = c.kind == CardKind::Alert;
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(3.0))
+        .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(if urgent { theme::danger() } else { theme::muted() }).child(kind_code(c.kind)))
+        .child(
+            div()
+                .flex()
+                .items_baseline()
+                .gap(px(10.0))
+                .child(div().flex_1().min_w_0().truncate().font_family(theme::DISPLAY).text_size(px(18.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::text()).child(c.title.clone()))
+                .when(!c.meta.is_empty(), |d| d.child(div().flex_none().max_w(px(130.0)).truncate().text_size(px(11.5)).text_color(theme::faint()).child(c.meta.clone()))),
         )
         .into_any_element()
 }
 
-fn rows(rows: &[Row]) -> impl IntoElement {
-    div().flex().flex_col().gap(px(7.0)).children(rows.iter().enumerate().map(|(i, r)| {
-        let mut line = div().w_full().flex().gap(px(10.0)).text_size(px(14.0)).line_height(px(19.0));
-        if !r.label.is_empty() {
-            line = line.child(
-                div().flex_none().min_w(px(44.0)).max_w(px(110.0)).truncate().text_size(px(12.0)).text_color(if r.emphasis { theme::accent() } else { theme::faint() }).child(r.label.clone()),
-            );
-        }
-        // le texte se replie dans la carte (min_w_0 : sinon un long mot ou une adresse déborde)
-        line.child(div().flex_1().min_w_0().overflow_hidden().text_color(theme::text()).child(r.text.clone())).with_animation(
-            SharedString::from(format!("row-{i}-{}", r.text)),
-            Animation::new(Duration::from_millis(350 + 45 * i as u64)).with_easing(gpui_kit::ease_out_quint()),
-            |el, t| el.opacity(t).ml(px(6.0 * (1.0 - t))),
-        )
-    }))
+fn card(c: &Card) -> AnyElement {
+    let tone = if c.kind == CardKind::Alert { Tone::Urgent } else { Tone::Neutral };
+    let panel = frame(tone).w_full().flex().flex_col().gap(px(12.0)).p(px(theme::PAD)).child(header(c)).child(rule()).children(c.body.iter().map(body));
+    arrive(&c.id, panel)
+}
+
+/// Filet de séparation.
+pub(crate) fn rule() -> AnyElement {
+    div().w_full().h(px(1.0)).bg(theme::hairline()).into_any_element()
 }
 
 fn body(b: &Body) -> AnyElement {
     match b {
         Body::Rows { rows: r } => rows(r).into_any_element(),
-        Body::Metric { value, unit, caption } => div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(4.0))
-                    .child(div().min_w_0().truncate().text_size(px(34.0)).font_weight(FontWeight::LIGHT).child(value.clone()))
-                    .child(div().flex_none().text_size(px(15.0)).text_color(theme::muted()).child(unit.clone())),
-            )
-            .when(!caption.is_empty(), |d| d.child(div().text_size(px(13.0)).text_color(theme::muted()).child(caption.clone())))
-            .into_any_element(),
+        Body::Metric { value, unit, caption } => metric(value.clone(), unit.clone(), caption.clone(), theme::text()),
         Body::Chart { points, labels, threshold } => div()
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(chart::sparkline(points.clone(), *threshold, 46.0))
-            .when(!labels.is_empty(), |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .text_size(px(10.0))
-                        .text_color(theme::faint())
-                        // au plus 5 libellés, répartis (sinon ils débordent de la carte)
-                        .children(spread(labels, 5).into_iter().map(|l| div().child(l))),
-                )
-            })
+            .child(chart::sparkline(points.clone(), *threshold, 52.0))
+            // au plus 5 libellés, répartis (sinon ils débordent de la carte)
+            .when(!labels.is_empty(), |d| d.child(axis(labels)))
             .into_any_element(),
-        Body::Progress { value, caption } => div()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .h(px(3.0))
-                    .w_full()
-                    .rounded(px(2.0))
-                    .bg(theme::hairline())
-                    .child(div().h_full().rounded(px(2.0)).bg(theme::accent()).w(gpui_kit::relative(*value))),
-            )
-            .when(!caption.is_empty(), |d| d.child(div().text_size(px(12.0)).text_color(theme::muted()).child(caption.clone())))
-            .into_any_element(),
+        Body::Progress { value, caption } => progress(*value, caption.clone()),
     }
 }
 
@@ -396,35 +515,6 @@ pub(crate) fn spread(labels: &[String], n: usize) -> Vec<String> {
         return labels.to_vec();
     }
     (0..n).map(|i| labels[i * (labels.len() - 1) / (n - 1)].clone()).collect()
-}
-
-fn card(c: &Card) -> AnyElement {
-    glass()
-        .w_full()
-        .overflow_hidden()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .pt(px(14.0))
-        .px(px(16.0))
-        .pb(px(16.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .text_size(px(11.0))
-                .child(div().flex_none().text_color(theme::faint()).child(kind_glyph(c.kind)))
-                .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()).child(c.title.clone()))
-                .child(div().flex_none().max_w(px(120.0)).truncate().text_color(theme::faint()).child(c.meta.clone())),
-        )
-        .children(c.body.iter().map(body))
-        .with_animation(
-            SharedString::from(format!("card-{}", c.id)),
-            Animation::new(Duration::from_millis(420)).with_easing(gpui_kit::ease_out_quint()),
-            |el, t| el.opacity(t).mt(px(-8.0 * (1.0 - t))),
-        )
-        .into_any_element()
 }
 
 /// Surfaces d'une zone (hors surfaces cliquables, qui ont leur fenêtre).
@@ -486,11 +576,7 @@ impl Render for HudView {
                 )
             })
             .when(active, |d| {
-                d.child(corner(true, true, true))
-                    .child(corner(true, false, true))
-                    .child(corner(false, true, true))
-                    .child(corner(false, false, true))
-                    .child(status_pill(s))
+                d.child(voice_wave(s))
             })
             .child(
                 col(div())

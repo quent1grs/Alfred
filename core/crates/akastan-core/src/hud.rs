@@ -208,6 +208,8 @@ pub enum HudCommand {
     OpenSettingsAt { page: String, focus: String },
     /// Aperçu d'un fichier de Monsieur sur l'appareil (Quick Look), en lecture seule.
     Preview { path: String },
+    /// Geste sur le système de l'appareil (appel, message, app, Raccourci, son, musique), revérifié sur place.
+    System(crate::system::SystemCommand),
 }
 
 /// Retours de l'interface vers le moteur.
@@ -308,7 +310,7 @@ impl HudState {
                 *self = Self { surfaces: kept, expires, ..Self::default() };
                 true
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) => false,
         }
     }
 

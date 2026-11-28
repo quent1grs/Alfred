@@ -62,6 +62,8 @@ pub mod names {
     pub const BRAVE_API_KEY: &str = "brave_api_key";
     /// Recherche sur Internet (Staan, index européen de Qwant et Ecosia ; prioritaire sur Brave).
     pub const STAAN_API_KEY: &str = "staan_api_key";
+    /// Transports en commun (Navitia : SNCF, TCL et la plupart des réseaux français).
+    pub const NAVITIA_API_KEY: &str = "navitia_api_key";
     /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
     pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
 
@@ -76,6 +78,7 @@ pub mod names {
         (GITHUB_WEBHOOK_SECRET, "Secret des webhooks GitHub"),
         (GOCARDLESS_SECRET_ID, "GoCardless : identifiant"),
         (GOCARDLESS_SECRET_KEY, "GoCardless : clé"),
+        (NAVITIA_API_KEY, "Navitia (transports en commun)"),
     ];
 }
 
