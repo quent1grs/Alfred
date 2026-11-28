@@ -110,17 +110,24 @@ impl Hub {
         tracing::info!(appareil = %device.name, profil = %device.profile, "appareil connecté");
         let n = {
             let mut c = self.clients.lock().unwrap();
-            c.insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() });
+            // un appareil relancé remplace son ancienne liaison : on la ferme tout de suite
+            if let Some(old) = c.insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() }) {
+                old.conn.close(0u32.into(), b"remplacee");
+            }
             c.len()
         };
         self.engine.devices_online.store(n, std::sync::atomic::Ordering::Relaxed);
         self.aim_voice();
     }
 
-    pub fn detach(&self, id: &str) {
+    /// Fin de la liaison `conn` de l'appareil `id`. Sans effet si l'appareil s'est déjà reconnecté : la fin de
+    /// l'ancienne liaison ne doit pas retirer la nouvelle.
+    pub fn detach(&self, id: &str, conn: &quinn::Connection) {
         let n = {
             let mut clients = self.clients.lock().unwrap();
-            if let Some(c) = clients.remove(id) {
+            if clients.get(id).is_some_and(|c| c.conn.stable_id() == conn.stable_id())
+                && let Some(c) = clients.remove(id)
+            {
                 tracing::info!(appareil = %c.device.name, "appareil déconnecté");
             }
             clients.len()

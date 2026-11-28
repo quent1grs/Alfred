@@ -177,7 +177,7 @@ impl Core {
             }
         }
         tracing::info!(appareil = %device.name, raison = ?conn.close_reason(), "fin de liaison");
-        hub.detach(&device.id);
+        hub.detach(&device.id, &conn);
         writer.abort();
     }
 
