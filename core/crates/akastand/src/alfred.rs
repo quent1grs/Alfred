@@ -6,6 +6,7 @@ use std::sync::Arc;
 use akastan_brain::tools::{Tool, ToolBox};
 use akastan_core::actions::ActionService;
 use akastan_core::hud::{Body, Card, CardKind, HudCommand, Row};
+use akastan_core::ui::{Kind, UiMessage};
 use akastan_core::settings::{McpServer, McpTransport, Settings};
 use akastan_connectors::weather::Weather;
 use serde_json::{Value, json};
@@ -51,6 +52,57 @@ fn card_from(v: &Value) -> Card {
         c.body.push(Body::Progress { value: p.get("valeur").and_then(Value::as_f64).unwrap_or(0.0) as f32, caption: p.get("legende").and_then(Value::as_str).unwrap_or_default().into() });
     }
     c
+}
+
+/// L'outil de composition du HUD : A2UI 1.0 (catalogue de base, sous-ensemble) et catalogue du HUD.
+const COMPOSER: &str = "Ton écran : compose librement ce que tu montres à Monsieur sur le HUD, au format A2UI 1.0 (messages JSON). \
+Une surface = une liste plate de composants {id, component, …} avec une racine id \"root\", un modèle de données (dataModel) lié par {\"@path\": \"/chemin\"}, \
+et un placement hud {zone, largeur, importance, duree, garder}. Messages : createSurface {surfaceId, components, dataModel, hud} ; \
+updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct : chiffre, courbe, liste) ; \
+updatePlacement {surfaceId, hud} (déplacer, agrandir) ; deleteSurface {surfaceId}. \
+Composants : Text {text, variant: h1|h2|h3|body|caption|label|emphasis|muted|mono} ; Row/Column {children: [ids] ou {path, componentId} pour répéter un gabarit sur une liste, justify, align} ; \
+List {children, direction} ; Card {child} ; Divider ; Icon {name: alarm|calendar|mail|check|warning|info|star|euro|weather|rain|phone|home|location|person|trending_up|trending_down} ; \
+Badge {text, tone: accent|green|orange|red|muted} ; Metric {value, unit, caption} (grand chiffre) ; Chart {points: [nombres], labels, threshold, height} (courbe) ; \
+Progress {value 0-1, caption} ; Countdown {until: date ISO 8601, caption} ; Button {child: id d'un Text, action: {event: {name, context}}, variant: primary|borderless} ; CheckBox {label, value: {@path}} ; \
+Canvas {height, animate, shapes} pour DESSINER : shapes en pourcentage de la toile (0-100) : line {from:[x,y], to, color, width, dashed}, arrow {from, to}, rect {at, size, color, fill, radius}, \
+circle {center, radius, color, fill}, path {points: [[x,y]…], closed, fill}, text {at, text, size, color, align}. Couleurs : accent, red, green, orange, yellow, purple, teal, muted, text. \
+Zones : droite (défaut, colonne), gauche, centre, haut, bas, haut_gauche, haut_droite, bas_gauche, bas_droite, plein_ecran, libre (avec x, y de 0 à 1). \
+importance : info (discret), important (liseré bleu), urgent (liseré rouge pulsé ; plein_ecran pour ce qui ne peut pas attendre). duree en secondes (sinon jusqu'à la fin de la conversation) ; garder: true pour qu'elle reste après. \
+Un clic sur un bouton te revient comme un message de Monsieur. Montre ce qui aide à comprendre ou à décider, jamais tes phrases ; une surface lisible d'un coup d'œil ; retire ce qui ne sert plus.";
+
+fn composer_schema() -> Value {
+    json!({"type": "object", "required": ["messages"], "properties": {
+        "messages": {"type": "array", "description": "messages A2UI 1.0, dans l'ordre", "items": {"type": "object"}}
+    }})
+}
+
+/// Applique les messages d'Alfred ; le retour lui signale ce qui a été ignoré, pour qu'il corrige.
+fn compose(h: &UnboundedSender<HudCommand>, v: &Value) -> Value {
+    let mut done = Vec::new();
+    let mut problems = Vec::new();
+    for (i, m) in v["messages"].as_array().into_iter().flatten().take(24).enumerate() {
+        match UiMessage::from_a2ui(m) {
+            Ok(msg) => {
+                if let UiMessage::Create { surface } = &msg {
+                    if surface.component("root").is_none() {
+                        problems.push(format!("message {i} : pas de composant « root »"));
+                    }
+                    for c in &surface.components {
+                        if c.kind == Kind::Unsupported {
+                            problems.push(format!("message {i} : composant « {} » ignoré (type inconnu ou champ requis manquant)", c.id));
+                        }
+                    }
+                }
+                done.push(msg.surface_id().to_string());
+                let _ = h.send(HudCommand::Ui(msg));
+            }
+            Err(e) => problems.push(format!("message {i} : {e}")),
+        }
+    }
+    if done.is_empty() && problems.is_empty() {
+        problems.push("aucun message".into());
+    }
+    json!({"ok": problems.is_empty(), "surfaces": done, "problemes": problems})
 }
 
 /// Prépare un serveur MCP (désactivé) et ouvre les réglages dessus. Ni commande ni clé ne viennent du cerveau :
@@ -135,9 +187,19 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         let h = h.clone();
         async move {
             let id = v["id"].as_str().unwrap_or_default().to_string();
-            let _ = h.send(if id == "tout" { HudCommand::Clear } else { HudCommand::Remove(id) });
+            if id == "tout" {
+                let _ = h.send(HudCommand::Clear);
+            } else {
+                let _ = h.send(HudCommand::Ui(UiMessage::Delete { surface_id: id.clone() }));
+                let _ = h.send(HudCommand::Remove(id));
+            }
             json!({"ok": true})
         }
+    }));
+    let h = hud.clone();
+    tools.push(Tool::new("hud_composer", COMPOSER, composer_schema(), move |v, _| {
+        let h = h.clone();
+        async move { compose(&h, &v) }
     }));
     tools.push(Tool::new("terminer", "Termine la conversation, après ta phrase de congé.", json!({"type": "object", "properties": {}}), |_, _| async { json!({"ok": true}) }).ending());
     if let Some(w) = weather {
@@ -189,6 +251,23 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compose_reports_problems() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let r = compose(&tx, &json!({"messages": [
+            {"version": "1.0", "createSurface": {"surfaceId": "plan", "components": [
+                {"id": "root", "component": "Column", "children": ["t", "c"]},
+                {"id": "t", "component": "Text", "text": "Trajet", "variant": "h2"},
+                {"id": "c", "component": "Canvas", "animate": true, "shapes": [{"type": "arrow", "from": [10, 50], "to": [90, 50]}]},
+                {"id": "x", "component": "Text"}
+            ], "hud": {"zone": "centre"}}},
+            {"bogus": {}}
+        ]}));
+        assert_eq!(r["surfaces"], json!(["plan"]));
+        assert_eq!(r["problemes"].as_array().unwrap().len(), 2, "{r}");
+        assert!(matches!(rx.try_recv(), Ok(HudCommand::Ui(UiMessage::Create { .. }))));
+    }
 
     #[test]
     fn card_parsing() {

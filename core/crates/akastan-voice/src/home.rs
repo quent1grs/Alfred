@@ -58,6 +58,9 @@ pub enum HomeCommand {
     Ask(String),
     /// Phrase de Monsieur, transcrite sur son appareil ; `wake` : elle commençait par « Alfred ».
     Heard { text: String, wake: bool },
+    /// Geste de Monsieur sur le HUD (clic sur un bouton d'Alfred) ; `speak` : Alfred y répond à voix haute,
+    /// sinon il en est seulement informé (case cochée).
+    Act { text: String, speak: bool },
     /// Monsieur coupe la parole à Alfred (son appareil a déjà vidé le haut-parleur).
     Interrupt,
     Stop,

@@ -9,7 +9,9 @@ use gpui_kit::{
     Styled, Window, div, ease_in_out, prelude::*, px,
 };
 
-use crate::{chart, theme};
+use akastan_core::ui::{Surface, Zone};
+
+use crate::{chart, surface_view, theme};
 
 pub struct HudView {
     pub state: HudState,
@@ -59,7 +61,7 @@ fn corner(top: bool, left: bool, visible: bool) -> impl IntoElement {
     })
 }
 
-fn glass() -> gpui_kit::Div {
+pub(crate) fn glass() -> gpui_kit::Div {
     div()
         .bg(theme::glass())
         .border(px(0.5))
@@ -199,7 +201,7 @@ fn body(b: &Body) -> AnyElement {
 }
 
 /// `n` éléments répartis régulièrement (premier et dernier compris).
-fn spread(labels: &[String], n: usize) -> Vec<String> {
+pub(crate) fn spread(labels: &[String], n: usize) -> Vec<String> {
     if labels.len() <= n {
         return labels.to_vec();
     }
@@ -235,15 +237,42 @@ fn card(c: &Card) -> AnyElement {
         .into_any_element()
 }
 
+/// Surfaces d'une zone (hors surfaces cliquables, qui ont leur fenêtre).
+fn zone<'a>(s: &'a HudState, z: Zone) -> impl Iterator<Item = &'a Surface> + 'a {
+    s.surfaces.iter().filter(move |x| x.place.zone == z && !x.interactive())
+}
+
+fn stack<'a>(items: impl Iterator<Item = &'a Surface>) -> Vec<AnyElement> {
+    items.map(|x| surface_view::panel(x, None)).collect()
+}
+
 impl Render for HudView {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let s = &self.state;
         let active = s.presence != Presence::Idle;
+        let full: Vec<&Surface> = zone(s, Zone::Full).collect();
+        let col = |d: gpui_kit::Div| d.absolute().flex().flex_col().gap(px(12.0));
         div()
             .size_full()
             .relative()
             .font_family(theme::FONT)
             .text_color(theme::text())
+            // plein écran : voile sombre, contenu au centre
+            .when(!full.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui_kit::rgba(0x000000a6))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(16.0))
+                        .children(full.iter().map(|x| surface_view::panel(x, None)))
+                        .with_animation("full-in", Animation::new(Duration::from_millis(380)).with_easing(ease_in_out), |el, t| el.opacity(t)),
+                )
+            })
             .when(active, |d| {
                 d.child(corner(true, true, true))
                     .child(corner(true, false, true))
@@ -252,16 +281,22 @@ impl Render for HudView {
                     .child(status_pill(s))
             })
             .child(
-                div()
-                    .absolute()
+                col(div())
                     .top(px(96.0))
                     .right(px(44.0))
-                    .w(px(360.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    // les 5 cartes les plus récentes : la colonne ne sort jamais de l'écran
-                    .children(s.cards.iter().rev().take(5).rev().map(card)),
+                    .items_end()
+                    .max_h(px(2000.0))
+                    // les 5 cartes les plus récentes, puis les surfaces de droite : la colonne ne sort jamais de l'écran
+                    .children(s.cards.iter().rev().take(5).rev().map(|c| div().w(px(360.0)).child(card(c)).into_any_element()))
+                    .children(stack(zone(s, Zone::Right))),
             )
+            .child(col(div()).top(px(96.0)).left(px(44.0)).children(stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)))))
+            .child(col(div()).top(px(96.0)).right(px(44.0)).items_end().when(zone(s, Zone::TopRight).next().is_some() && s.cards.is_empty() && zone(s, Zone::Right).next().is_none(), |d| d.children(stack(zone(s, Zone::TopRight)))))
+            .child(col(div()).bottom(px(60.0)).left(px(44.0)).children(stack(zone(s, Zone::BottomLeft))))
+            .child(col(div()).bottom(px(60.0)).right(px(44.0)).items_end().children(stack(zone(s, Zone::BottomRight))))
+            .child(col(div()).top(px(84.0)).left_0().right_0().items_center().children(stack(zone(s, Zone::Top))))
+            .child(col(div()).bottom(px(60.0)).left_0().right_0().items_center().children(stack(zone(s, Zone::Bottom))))
+            .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(16.0)).children(stack(zone(s, Zone::Center))))
+            .children(zone(s, Zone::At).map(|x| div().absolute().left(gpui_kit::relative(x.place.x)).top(gpui_kit::relative(x.place.y)).child(surface_view::panel(x, None))))
     }
 }

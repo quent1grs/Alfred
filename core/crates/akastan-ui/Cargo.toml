@@ -8,6 +8,8 @@ publish.workspace = true
 [dependencies]
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 akastan-link = { version = "0.2.0", path = "../akastan-link" }
+chrono = "0.4.45"
+serde_json = "1.0.154"
 global-hotkey = "0.8.0"
 gpui-kit = "0.10.0"
 tokio = { version = "1.54.1", features = ["sync"] }

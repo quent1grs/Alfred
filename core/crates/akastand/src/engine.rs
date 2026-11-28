@@ -1002,8 +1002,14 @@ impl Engine {
                     self.refill_warm();
                 }
             }
+            HudEvent::Action { name, context, .. } => self.system_action(&name, &context).await,
             HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
         }
+    }
+
+    /// Boutons des surfaces d'Akastan lui-même (`akastan.…`) : alarme qui sonne, rappels.
+    async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
+        tracing::debug!(action = name, contexte = %context, "bouton du HUD");
     }
 }
 

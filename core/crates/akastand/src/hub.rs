@@ -214,6 +214,16 @@ impl Hub {
             HudEvent::Hush => {
                 let _ = self.home.send(HomeCommand::Hush);
             }
+            HudEvent::Action { surface, component, name, context } if !name.starts_with("akastan.") => {
+                self.take_floor(id);
+                let speak = name != "basculer";
+                let text = if speak {
+                    format!("[Geste de Monsieur sur le HUD, pas une phrase dite : bouton « {name} » de la surface « {surface} » (composant {component}), contexte {context}] Donne suite.")
+                } else {
+                    format!("[Monsieur a {} « {} » sur la surface « {surface} »]", if context["valeur"].as_bool() == Some(true) { "coché" } else { "décoché" }, context["libelle"].as_str().unwrap_or_default())
+                };
+                let _ = self.home.send(HomeCommand::Act { text, speak });
+            }
             HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
             other => self.engine.handle(other).await,
         }

@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ui::{MAX_SURFACES, Surface, UiMessage};
+
 /// État d'Alfred, affiché par la pastille en haut de l'écran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -192,9 +194,13 @@ pub enum HudCommand {
     Level(f32),
     Show(Card),
     Remove(String),
+    /// Interface composée par Alfred (A2UI, voir [`crate::ui`]).
+    Ui(UiMessage),
     Confirm(Confirm),
     ConfirmDone(String),
     Clear,
+    /// Fin de conversation : tout s'efface sauf les surfaces qu'Alfred a demandé de garder.
+    ClearTransient,
     /// Ouvre la fenêtre de réglages.
     OpenSettings,
     /// Ouvre les réglages sur une page (`mcp`, `memoire`…), relus depuis le disque ; `focus` : élément à
@@ -208,6 +214,8 @@ pub enum HudCommand {
 pub enum HudEvent {
     Decide { action_id: String, approve: bool },
     Dismiss(String),
+    /// Clic sur un bouton (ou une case) d'une surface composée par Alfred : contexte résolu par le HUD.
+    Action { surface: String, component: String, name: String, context: serde_json::Value },
     /// Raccourci ⌥ Espace ou entrée de menu « Parler à Alfred ».
     Summon,
     /// Fin forcée de la conversation (Échap).
@@ -229,6 +237,10 @@ pub struct HudState {
     pub level: f32,
     pub cards: Vec<Card>,
     pub confirm: Option<Confirm>,
+    /// Surfaces composées par Alfred, de la plus ancienne à la plus récente.
+    pub surfaces: Vec<Surface>,
+    /// Échéances des surfaces à durée limitée.
+    pub expires: Vec<(String, std::time::Instant)>,
 }
 
 impl HudState {
@@ -278,17 +290,90 @@ impl HudState {
                     false
                 }
             }
+            HudCommand::Ui(msg) => self.apply_ui(msg),
             HudCommand::Clear => {
                 *self = Self::default();
+                true
+            }
+            HudCommand::ClearTransient => {
+                let kept: Vec<Surface> = self.surfaces.drain(..).filter(|s| s.place.keep).collect();
+                let expires = std::mem::take(&mut self.expires).into_iter().filter(|(id, _)| kept.iter().any(|s| &s.id == id)).collect();
+                *self = Self { surfaces: kept, expires, ..Self::default() };
                 true
             }
             HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } => false,
         }
     }
 
+    fn apply_ui(&mut self, msg: UiMessage) -> bool {
+        let id = msg.surface_id().to_string();
+        match msg {
+            UiMessage::Create { surface } => {
+                let surface = surface.sanitized();
+                self.schedule(&surface);
+                if let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) {
+                    *s = surface;
+                } else {
+                    self.surfaces.push(surface);
+                    if self.surfaces.len() > MAX_SURFACES {
+                        let old = self.surfaces.remove(0);
+                        self.expires.retain(|(i, _)| *i != old.id);
+                    }
+                }
+                true
+            }
+            UiMessage::Update { components, .. } => match self.surfaces.iter_mut().find(|s| s.id == id) {
+                Some(s) => {
+                    s.merge(components);
+                    *s = s.clone().sanitized();
+                    true
+                }
+                None => false,
+            },
+            UiMessage::Data { path, value, .. } => match self.surfaces.iter_mut().find(|s| s.id == id) {
+                Some(s) => {
+                    s.set_data(&path, value);
+                    true
+                }
+                None => false,
+            },
+            UiMessage::Place { place, .. } => {
+                let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) else { return false };
+                s.place = place.sanitized();
+                let s = s.clone();
+                self.schedule(&s);
+                true
+            }
+            UiMessage::Delete { .. } => {
+                let n = self.surfaces.len();
+                self.surfaces.retain(|s| s.id != id);
+                self.expires.retain(|(i, _)| *i != id);
+                n != self.surfaces.len()
+            }
+        }
+    }
+
+    fn schedule(&mut self, s: &Surface) {
+        self.expires.retain(|(i, _)| *i != s.id);
+        if let Some(t) = s.place.ttl {
+            self.expires.push((s.id.clone(), std::time::Instant::now() + std::time::Duration::from_secs(t as u64)));
+        }
+    }
+
+    /// Chaque seconde : retire les surfaces échues ; `true` s'il faut redessiner (surface retirée, ou compte à
+    /// rebours affiché).
+    pub fn tick(&mut self, now: std::time::Instant) -> bool {
+        let gone: Vec<String> = self.expires.iter().filter(|(_, t)| *t <= now).map(|(i, _)| i.clone()).collect();
+        for id in &gone {
+            self.surfaces.retain(|s| &s.id != id);
+        }
+        self.expires.retain(|(_, t)| *t > now);
+        !gone.is_empty() || self.surfaces.iter().any(|s| s.components.iter().any(|c| matches!(c.kind, crate::ui::Kind::Countdown { .. })))
+    }
+
     /// Le HUD doit-il être visible ?
     pub fn visible(&self) -> bool {
-        self.presence != Presence::Idle || !self.cards.is_empty() || self.confirm.is_some()
+        self.presence != Presence::Idle || !self.cards.is_empty() || self.confirm.is_some() || !self.surfaces.is_empty()
     }
 }
 
@@ -311,6 +396,60 @@ pub fn demo_cards() -> Vec<Card> {
             Some(200.0),
         ),
     ]
+}
+
+/// Surfaces de démonstration (A2UI) : un dessin animé, une courbe, un compte à rebours, des boutons.
+pub fn demo_surfaces() -> Vec<UiMessage> {
+    let in_10 = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let msgs = serde_json::json!([
+        {"version": "1.0", "createSurface": {"surfaceId": "trajet", "hud": {"zone": "centre", "largeur": 620, "importance": "important"},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["titre", "toile", "legende"]},
+                {"id": "titre", "component": "Text", "text": "Votre trajet de demain", "variant": "h2"},
+                {"id": "toile", "component": "Canvas", "height": 200, "animate": true, "shapes": [
+                    {"type": "circle", "center": [10, 60], "radius": 3, "fill": "accent", "color": "accent"},
+                    {"type": "text", "at": [10, 85], "text": "Maison", "align": "center", "color": "muted"},
+                    {"type": "arrow", "from": [14, 60], "to": [46, 30], "color": "accent", "width": 2},
+                    {"type": "circle", "center": [50, 30], "radius": 3, "fill": "orange", "color": "orange"},
+                    {"type": "text", "at": [50, 10], "text": "Part-Dieu · 8 h 12", "align": "center", "color": "orange"},
+                    {"type": "arrow", "from": [54, 30], "to": [86, 60], "color": "accent", "width": 2},
+                    {"type": "rect", "at": [86, 52], "size": [8, 16], "color": "green", "fill": "green", "radius": 3},
+                    {"type": "text", "at": [90, 85], "text": "Bureau · 8 h 40", "align": "center", "color": "green"},
+                    {"type": "line", "from": [5, 95], "to": [95, 95], "color": "muted", "width": 1, "dashed": true}
+                ]},
+                {"id": "legende", "component": "Text", "text": "Partez à 7 h 55 : le TER de 8 h 12 est à l'heure.", "variant": "caption"}
+            ]}},
+        {"version": "1.0", "createSurface": {"surfaceId": "cac", "hud": {"zone": "gauche"},
+            "dataModel": {"cours": 7432.18, "pts": [7390, 7402, 7380, 7415, 7428, 7420, 7432]},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["entete", "chiffre", "courbe"]},
+                {"id": "entete", "component": "Row", "justify": "spaceBetween", "children": ["nom", "var"]},
+                {"id": "nom", "component": "Text", "text": "CAC 40", "variant": "label"},
+                {"id": "var", "component": "Badge", "text": "+0,6 %", "tone": "green"},
+                {"id": "chiffre", "component": "Metric", "value": {"@call": "formatNumber", "args": {"value": {"@path": "/cours"}, "decimals": 2}}, "unit": "pts", "caption": "Clôture à 17 h 30"},
+                {"id": "courbe", "component": "Chart", "points": {"@path": "/pts"}, "labels": ["lun", "mar", "mer", "jeu", "ven", "lun", "mar"]}
+            ]}},
+        {"version": "1.0", "createSurface": {"surfaceId": "the", "hud": {"zone": "haut_droite", "duree": 600},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["t", "c"]},
+                {"id": "t", "component": "Text", "text": "Thé", "variant": "label"},
+                {"id": "c", "component": "Countdown", "until": in_10, "caption": "infusion"}
+            ]}},
+        {"version": "1.0", "createSurface": {"surfaceId": "choix", "hud": {"zone": "bas", "largeur": 460},
+            "dataModel": {"courses": [{"nom": "Pain", "fait": true}, {"nom": "Café", "fait": false}]},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["q", "liste", "boutons"]},
+                {"id": "q", "component": "Text", "text": "Je commande les courses manquantes ?", "variant": "h3"},
+                {"id": "liste", "component": "List", "children": {"path": "/courses", "componentId": "item"}},
+                {"id": "item", "component": "CheckBox", "label": {"@path": "nom"}, "value": {"@path": "fait"}},
+                {"id": "boutons", "component": "Row", "justify": "end", "children": ["non", "oui"]},
+                {"id": "non", "component": "Button", "child": "non_t", "action": {"event": {"name": "plus_tard"}}},
+                {"id": "non_t", "component": "Text", "text": "Plus tard"},
+                {"id": "oui", "component": "Button", "variant": "primary", "child": "oui_t", "action": {"event": {"name": "commander", "context": {"liste": {"@path": "/courses"}}}}},
+                {"id": "oui_t", "component": "Text", "text": "Commander"}
+            ]}}
+    ]);
+    msgs.as_array().into_iter().flatten().filter_map(|m| UiMessage::from_a2ui(m).ok()).collect()
 }
 
 #[cfg(test)]
@@ -358,5 +497,36 @@ mod tests {
         assert!(s.visible());
         assert!(!s.apply(HudCommand::ConfirmDone("2".into())));
         assert!(s.apply(HudCommand::ConfirmDone("1".into())));
+    }
+
+    #[test]
+    fn demo_surfaces_parse() {
+        let d = demo_surfaces();
+        assert_eq!(d.len(), 4);
+        for m in d {
+            let UiMessage::Create { surface } = m else { panic!() };
+            assert!(surface.component("root").is_some());
+            assert!(surface.components.iter().all(|c| c.kind != crate::ui::Kind::Unsupported), "{}", surface.id);
+        }
+    }
+
+    #[test]
+    fn surfaces_lifecycle() {
+        use crate::ui::{Placement, simple};
+        let mut s = HudState::default();
+        s.apply(HudCommand::Ui(UiMessage::Create { surface: simple("a", "A", &[], Placement { ttl: Some(1), ..Default::default() }) }));
+        s.apply(HudCommand::Ui(UiMessage::Create { surface: simple("b", "B", &[], Placement { keep: true, ..Default::default() }) }));
+        assert!(s.visible() && s.surfaces.len() == 2);
+        assert!(s.tick(std::time::Instant::now() + std::time::Duration::from_secs(2)));
+        assert_eq!(s.surfaces.len(), 1);
+        s.apply(HudCommand::Show(Card::new("c", CardKind::Info, "x")));
+        s.apply(HudCommand::ClearTransient);
+        assert!(s.cards.is_empty() && s.surfaces.len() == 1 && s.surfaces[0].id == "b");
+        assert!(s.apply(HudCommand::Ui(UiMessage::Delete { surface_id: "b".into() })));
+        assert!(!s.visible());
+        for i in 0..20 {
+            s.apply(HudCommand::Ui(UiMessage::Create { surface: simple(&format!("s{i}"), "x", &[], Placement::default()) }));
+        }
+        assert_eq!(s.surfaces.len(), MAX_SURFACES);
     }
 }

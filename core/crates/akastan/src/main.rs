@@ -104,7 +104,9 @@ fn main() {
 
     let demo = args.iter().any(|a| a == "--demo");
     let open_settings = args.iter().any(|a| a == "--settings");
-    runtime.spawn(dev.clone().run(ev_rx, pair_rx));
+    if !demo {
+        runtime.spawn(dev.clone().run(ev_rx, pair_rx));
+    } // démonstration : le HUD seul, sans liaison ni écoute (n'interfère pas avec le client en service)
     akastan_ui::run(akastan_ui::UiConfig { commands: cmd_rx, events: ev_tx, remote, state: state_rx, pair: pair_tx, local, demo, open_settings });
     // sortie immédiate : les modèles whisper.cpp encore tenus par l'écoute ne doivent pas passer par les
     // destructeurs C++ (ggml/Metal refuse alors d'être détruit)

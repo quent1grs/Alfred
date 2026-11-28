@@ -166,7 +166,7 @@ impl RemoteHome {
                         }
                         if hide_at.is_some_and(|t| Instant::now() >= t) {
                             hide_at = None;
-                            self.hud(HudCommand::Clear);
+                            self.hud(HudCommand::ClearTransient); // ce qu'Alfred a demandé de garder reste
                         }
                         continue;
                     }
@@ -227,6 +227,24 @@ impl RemoteHome {
                         self.hud(HudCommand::Presence(Presence::Listening));
                     }
                 }
+                HomeCommand::Act { text, speak } => {
+                    if !speak {
+                        if let Some(c) = conv.as_mut() {
+                            c.session.note(&text).await;
+                            c.last_activity = Instant::now();
+                        }
+                        continue;
+                    }
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        c.last_activity = Instant::now();
+                        if let TurnEnd::Hushed = self.turn(c, &text, &mut rx, &mut queue).await {
+                            self.end(&mut conv, &mut hide_at).await;
+                        }
+                    }
+                }
                 HomeCommand::Ask(prompt) => {
                     if conv.is_none() {
                         conv = self.start(&mut hide_at).await;
@@ -254,9 +272,10 @@ impl RemoteHome {
         self.conversation(true);
         match (self.open)().await {
             Ok((session, tools)) => {
-                // rappels et alarmes à venir, visibles dès qu'Alfred apparaît
+                // rappels et alarmes : montrés d'office seulement si l'un tombe dans les 3 heures ; sinon Alfred décide
                 let tz = self.engine.settings.read().await.tz();
-                if let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
+                let soon = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.due_at)).is_some_and(|d| d - chrono::Utc::now() < chrono::Duration::hours(3));
+                if soon && let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
                     self.hud(HudCommand::Show(c));
                 }
                 Some(Conversation { session, tools, last_activity: Instant::now() })

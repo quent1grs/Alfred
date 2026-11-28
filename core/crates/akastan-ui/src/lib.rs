@@ -12,10 +12,11 @@ pub mod idle;
 mod native;
 mod onboarding;
 pub mod settings_view;
+mod surface_view;
 mod theme;
 mod tray;
 
-use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards};
+use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards, demo_surfaces};
 use akastan_link::Remote;
 use akastan_link::proto::ProfileChoice;
 use gpui_kit::{
@@ -27,6 +28,7 @@ use tokio::sync::{oneshot, watch};
 
 use confirm_view::ConfirmView;
 use hud_view::HudView;
+use surface_view::SurfaceWindow;
 pub use settings_view::LocalChecks;
 
 /// État de la liaison avec le noyau, tenu par le client.
@@ -70,6 +72,8 @@ struct Ui {
     _hud: WindowHandle<HudView>,
     hud_view: Entity<HudView>,
     confirm: Option<WindowHandle<ConfirmView>>,
+    /// Surfaces cliquables d'Alfred : une fenêtre flottante chacune (le HUD laisse passer les clics).
+    surface_windows: std::collections::HashMap<String, (WindowHandle<SurfaceWindow>, Bounds<gpui_kit::Pixels>)>,
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
     wizard: Option<gpui_kit::AnyWindowHandle>,
     events: UnboundedSender<HudEvent>,
@@ -118,11 +122,70 @@ impl Ui {
             HudCommand::Clear => self.close_confirm(cx),
             _ => {}
         }
+        let ui = matches!(cmd, HudCommand::Ui(_) | HudCommand::Clear | HudCommand::ClearTransient);
         self.hud_view.update(cx, |v, cx| {
             if v.state.apply(cmd) {
                 cx.notify();
             }
         });
+        if ui {
+            self.sync_surfaces(cx);
+        }
+    }
+
+    /// Ouvre, met à jour ou ferme les fenêtres des surfaces cliquables.
+    fn sync_surfaces(&mut self, cx: &mut App) {
+        let want: Vec<akastan_core::ui::Surface> = self.hud_view.read(cx).state.surfaces.iter().filter(|s| s.interactive()).cloned().collect();
+        let gone: Vec<String> = self.surface_windows.keys().filter(|k| !want.iter().any(|s| &s.id == *k)).cloned().collect();
+        for id in gone {
+            if let Some((w, _)) = self.surface_windows.remove(&id) {
+                let _ = w.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        let Some(display) = cx.primary_display() else { return };
+        for s in want {
+            let b = surface_view::window_bounds(&s, display.bounds());
+            if let Some((w, old)) = self.surface_windows.get(&s.id) {
+                if *old == b {
+                    let _ = w.update(cx, |v, _, cx| {
+                        v.surface = s.clone();
+                        cx.notify();
+                    });
+                    continue;
+                }
+                let _ = w.update(cx, |_, window, _| window.remove_window()); // déplacée ou agrandie : rouverte
+                self.surface_windows.remove(&s.id);
+            }
+            let events = self.events.clone();
+            let id = s.id.clone();
+            if let Ok(w) = cx.open_window(overlay_options(b, Some(display.id())), |window, cx| {
+                native::make_floating(window);
+                cx.new(|_| SurfaceWindow::new(s, events))
+            }) {
+                self.surface_windows.insert(id, (w, b));
+            }
+        }
+    }
+
+    /// Chaque seconde : durées d'affichage et comptes à rebours.
+    fn tick(&mut self, cx: &mut App) {
+        let before = self.hud_view.read(cx).state.surfaces.len();
+        let changed = self.hud_view.update(cx, |v, cx| {
+            let c = v.state.tick(std::time::Instant::now());
+            if c {
+                cx.notify();
+            }
+            c
+        });
+        if changed {
+            if self.hud_view.read(cx).state.surfaces.len() != before {
+                self.sync_surfaces(cx);
+            } else {
+                for (w, _) in self.surface_windows.values() {
+                    let _ = w.update(cx, |_, _, cx| cx.notify());
+                }
+            }
+        }
     }
 
     fn open_confirm(&mut self, c: akastan_core::hud::Confirm, cx: &mut App) {
@@ -178,6 +241,9 @@ impl Ui {
         for c in demo_cards() {
             self.apply(HudCommand::Show(c), cx);
         }
+        for m in demo_surfaces() {
+            self.apply(HudCommand::Ui(m), cx);
+        }
         self.apply(
             HudCommand::Confirm(akastan_core::hud::Confirm {
                 action_id: "demo".into(),
@@ -221,7 +287,7 @@ pub fn run(cfg: UiConfig) {
             }
         };
 
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, settings: None, wizard: None, events: ui_tx, remote, state: state.clone(), pair, local });
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }
@@ -230,12 +296,21 @@ pub fn run(cfg: UiConfig) {
         }
 
         // assistant de démarrage : appareil pas encore appairé, ou profil pas encore réglé
+        let ui_tick = ui.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                cx.update(|cx| ui_tick.update(cx, |ui, cx| ui.tick(cx)));
+            }
+        })
+        .detach();
+
         let ui_state = ui.clone();
         let mut st = state;
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 let s = st.borrow_and_update().clone();
-                if !s.paired || (s.connected && !s.onboarded) {
+                if !demo && (!s.paired || (s.connected && !s.onboarded)) {
                     cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
                 }
                 if st.changed().await.is_err() {
@@ -272,6 +347,14 @@ pub fn run(cfg: UiConfig) {
                         }
                         HudEvent::Hush => {
                             ui.apply(HudCommand::Clear, cx);
+                            true
+                        }
+                        HudEvent::Action { surface, name, context, .. } if name == "basculer" => {
+                            // case à cocher : le modèle local change tout de suite, Alfred est prévenu
+                            if let Some(path) = context["chemin"].as_str() {
+                                let msg = akastan_core::ui::UiMessage::Data { surface_id: surface.clone(), path: path.to_string(), value: context["valeur"].clone() };
+                                ui.apply(HudCommand::Ui(msg), cx);
+                            }
                             true
                         }
                         HudEvent::Decide { action_id, .. } => {

@@ -303,11 +303,13 @@ version = "0.2.0"
 dependencies = [
  "akastan-core",
  "akastan-link",
+ "chrono",
  "global-hotkey",
  "gpui-kit",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "raw-window-handle",
+ "serde_json",
  "tokio",
  "tray-icon",
  "wayland-backend",
