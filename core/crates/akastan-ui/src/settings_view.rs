@@ -1239,7 +1239,7 @@ impl SettingsWindow {
             .id(SharedString::from(format!("card-{key}")))
             .flex_1()
             .min_w_0()
-            .h(px(150.0))
+            .min_h(px(150.0))
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -1259,7 +1259,7 @@ impl SettingsWindow {
                     .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
                     .child(div().flex_none().child(pill(state.0, state.1))),
             )
-            .child(div().text_size(px(11.0)).text_color(c_muted()).line_clamp(2).child(purpose.to_string()))
+            .child(div().text_size(px(11.0)).text_color(c_muted()).child(purpose.to_string()))
             .child(div().flex_1())
             .children(lines.into_iter().take(2).map(|l| div().text_size(px(11.0)).text_color(c_text()).truncate().child(l)))
             .child(div().text_size(px(11.0)).text_color(c_accent()).child(if todo { "Configurer ›" } else { "Régler ›" }))
@@ -1600,10 +1600,12 @@ impl SettingsWindow {
                 let name = name.clone();
                 this.delete_secret_prefix(&format!("mcp:{name}:"));
                 let _ = this.edit(|s| s.mcp.retain(|m| m.name != name));
+                this.fields.retain(|k, _| !k.starts_with("mcp:"));
                 cx.notify();
             })))
             .into_any_element();
-        let key = |f: &str| format!("mcp:{i}:{}:{f}", m.name);
+        // clé stable pendant qu'on renomme le serveur (sinon chaque lettre recrée le champ et lui fait perdre la main)
+        let key = |f: &str| format!("mcp:{i}:{f}");
         let mut rows = vec![header];
         let enabled = m.enabled;
         rows.push(row(
