@@ -19,6 +19,7 @@ mod phone;
 mod remote_home;
 mod server;
 mod service;
+mod shown;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

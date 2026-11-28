@@ -90,6 +90,125 @@ pub fn get(z: u8, x: u32, y: u32) -> Option<Arc<Image>> {
     None
 }
 
+// — images trouvées par Alfred (composant Image) —
+
+static IMAGES: LazyLock<Mutex<HashMap<String, Tile>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const MAX_IMAGE: usize = 4 * 1024 * 1024;
+
+fn is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_private() || v.is_loopback() || v.is_link_local() || v.is_unspecified() || v.is_broadcast() || v.is_multicast() || v.is_documentation() || (o[0] == 100 && (64..128).contains(&o[1])) || o[0] == 0)
+        }
+        IpAddr::V6(v) => {
+            let s = v.segments();
+            !(v.is_loopback() || v.is_unspecified() || v.is_multicast() || (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 || v.to_ipv4_mapped().is_some_and(|m| !is_public(IpAddr::V4(m))))
+        }
+    }
+}
+
+fn format_of(b: &[u8]) -> Option<ImageFormat> {
+    if b.starts_with(b"\x89PNG") {
+        Some(ImageFormat::Png)
+    } else if b.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some(ImageFormat::Jpeg)
+    } else if b.starts_with(b"GIF8") {
+        Some(ImageFormat::Gif)
+    } else if b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+        Some(ImageFormat::Webp)
+    } else {
+        None
+    }
+}
+
+/// Image publique en HTTPS : adresse vérifiée (jamais le réseau local), 3 redirections au plus, 4 Mo au plus.
+async fn fetch_image(url: &str) -> Option<(ImageFormat, Vec<u8>)> {
+    let mut url = reqwest::Url::parse(url).ok()?;
+    for _ in 0..4 {
+        if url.scheme() != "https" {
+            return None;
+        }
+        let host = url.host_str()?.to_string();
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), url.port_or_known_default().unwrap_or(443))).await.ok()?.collect();
+        if addrs.is_empty() || addrs.iter().any(|a| !is_public(a.ip())) {
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .resolve(&host, addrs[0])
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("Mozilla/5.0 (compatible; Akastan/", env!("CARGO_PKG_VERSION"), ")"))
+            .build()
+            .ok()?;
+        let r = client.get(url.clone()).header("Accept", "image/*").send().await.ok()?;
+        if r.status().is_redirection() {
+            url = url.join(r.headers().get("location")?.to_str().ok()?).ok()?;
+            continue;
+        }
+        if !r.status().is_success() || r.content_length().is_some_and(|n| n as usize > MAX_IMAGE) {
+            return None;
+        }
+        let mut r = r;
+        let mut body = Vec::new();
+        while let Some(chunk) = r.chunk().await.ok()? {
+            body.extend_from_slice(&chunk);
+            if body.len() > MAX_IMAGE {
+                return None;
+            }
+        }
+        return format_of(&body).map(|f| (f, body));
+    }
+    None
+}
+
+/// L'image si elle est prête ; sinon son téléchargement est lancé (une fois).
+pub fn image(url: &str) -> Option<Arc<Image>> {
+    if !url.starts_with("https://") || url.len() > 2000 {
+        return None;
+    }
+    let mut cache = IMAGES.lock().unwrap();
+    match cache.get(url) {
+        Some(Tile::Ready(img)) => return Some(img.clone()),
+        Some(Tile::Loading) => return None,
+        Some(Tile::Failed(t)) if t.elapsed() < Duration::from_secs(300) => return None,
+        _ => {}
+    }
+    if cache.len() > 120 {
+        cache.clear();
+    }
+    let rt = RUNTIME.as_ref()?;
+    cache.insert(url.to_string(), Tile::Loading);
+    let u = url.to_string();
+    rt.spawn(async move {
+        let t = match fetch_image(&u).await {
+            Some((f, b)) => Tile::Ready(Arc::new(Image::from_bytes(f, b))),
+            None => Tile::Failed(Instant::now()),
+        };
+        IMAGES.lock().unwrap().insert(u, t);
+        DIRTY.store(true, Ordering::Relaxed);
+    });
+    None
+}
+
+/// Ouvre une page web dans le navigateur de Monsieur (clic sur « Ouvrir »).
+pub fn open_url(url: &str) {
+    let ok = (url.starts_with("https://") || url.starts_with("http://")) && url.len() < 2000 && !url.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c.is_control());
+    if !ok {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let r = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = std::process::Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = std::process::Command::new("xdg-open").arg(url).spawn();
+    if let Err(e) = r {
+        eprintln!("akastan : navigateur indisponible ({e})");
+    }
+}
+
 /// Projection de Mercator : position en points à l'échelle `z` (monde de 256 × 2^z points).
 pub fn project(lat: f64, lon: f64, z: u8) -> (f64, f64) {
     let n = SIZE * 2f64.powi(z as i32);
@@ -126,6 +245,15 @@ pub fn fit(points: &[[f64; 2]], w: f64, h: f64) -> (u8, (f64, f64)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_formats_and_guards() {
+        assert_eq!(format_of(b"\x89PNG\r\n"), Some(ImageFormat::Png));
+        assert_eq!(format_of(&[0xff, 0xd8, 0xff, 0xe0]), Some(ImageFormat::Jpeg));
+        assert_eq!(format_of(b"<html>"), None);
+        assert!(!is_public("192.168.1.1".parse().unwrap()) && !is_public("127.0.0.1".parse().unwrap()) && is_public("1.1.1.1".parse().unwrap()));
+        assert!(image("http://x/a.png").is_none() && image("file:///etc/passwd").is_none());
+    }
 
     #[test]
     fn mercator_and_fit() {

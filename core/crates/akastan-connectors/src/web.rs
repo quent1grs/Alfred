@@ -49,6 +49,9 @@ static DROP: LazyLock<Regex> = LazyLock::new(|| {
 static BREAK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)<\s*(br|/p|/div|/li|/h[1-6]|/tr|/section|/article)\b[^>]*>").unwrap());
 static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").unwrap());
 static TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(.*?)</title>").unwrap());
+static OG_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<meta[^>]+(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["'][^>]*content\s*=\s*["']([^"']+)["']|<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']"#).unwrap()
+});
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\u{a0}]+").unwrap());
 static LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n+").unwrap());
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);").unwrap());
@@ -86,6 +89,16 @@ fn decode(s: &str) -> String {
 }
 
 /// Texte lisible d'une page HTML : (titre, texte).
+/// Vignette d'un résultat (HTTPS seulement), si le moteur en donne une.
+fn thumbnail(x: &Value) -> Value {
+    [&x["thumbnail"]["src"], &x["thumbnail"]["original"], &x["thumbnail"], &x["image"]["url"], &x["image"]]
+        .into_iter()
+        .filter_map(|v| v.as_str())
+        .find(|u| u.starts_with("https://"))
+        .map(|u| Value::String(u.to_string()))
+        .unwrap_or(Value::Null)
+}
+
 pub fn html_to_text(html: &str) -> (String, String) {
     let title = TITLE.captures(html).map(|c| decode(c[1].trim())).unwrap_or_default();
     let body = DROP.replace_all(html, " ");
@@ -141,7 +154,7 @@ impl Web {
                     extract.push('\n');
                     extract.push_str(c);
                 }
-                json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(&extract).1.chars().take(1200).collect::<String>()})
+                json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(&extract).1.chars().take(1200).collect::<String>(), "image": thumbnail(x)})
             })
             .collect();
         Ok(json!(results))
@@ -175,7 +188,7 @@ impl Web {
             .into_iter()
             .flatten()
             .take(6)
-            .map(|x| json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(x["description"].as_str().unwrap_or_default()).1}))
+            .map(|x| json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(x["description"].as_str().unwrap_or_default()).1, "image": thumbnail(x)}))
             .collect();
         Ok(json!(results))
     }
@@ -229,7 +242,14 @@ impl Web {
             let html = String::from_utf8_lossy(&body);
             let (title, text) = if ctype.contains("html") || html.contains("<html") { html_to_text(&html) } else { (String::new(), html.to_string()) };
             let truncated = text.chars().count() > MAX_TEXT;
-            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated}));
+            // image d'aperçu de la page (affichée par le HUD), en HTTPS seulement
+            let image = OG_IMAGE
+                .captures(&html)
+                .and_then(|c| c.get(1).or(c.get(2)))
+                .and_then(|m| url.join(&decode(m.as_str())).ok())
+                .filter(|u| u.scheme() == "https")
+                .map(|u| u.to_string());
+            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated, "image": image}));
         }
         Err(Error::Remote("trop de redirections".into()))
     }
@@ -282,6 +302,15 @@ impl Connector for Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn og_image() {
+        let h = r#"<head><meta property="og:image" content="/img/a.jpg"><meta content="https://x/b.png" name="twitter:image"></head>"#;
+        let c = OG_IMAGE.captures(h).unwrap();
+        assert_eq!(c.get(1).or(c.get(2)).unwrap().as_str(), "/img/a.jpg");
+        assert_eq!(thumbnail(&json!({"thumbnail": {"src": "https://imgs.search.brave.com/x"}})), json!("https://imgs.search.brave.com/x"));
+        assert_eq!(thumbnail(&json!({"thumbnail": {"src": "http://x"}})), Value::Null);
+    }
 
     #[test]
     fn refuses_home_addresses() {

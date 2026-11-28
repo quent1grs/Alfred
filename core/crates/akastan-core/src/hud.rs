@@ -415,18 +415,18 @@ pub fn demo_surfaces() -> Vec<UiMessage> {
                 ]},
                 {"id": "pied", "component": "Text", "text": "Place Bellecour → Gare Part-Dieu", "variant": "caption"}
             ]}},
-        {"version": "1.0", "createSurface": {"surfaceId": "schema", "hud": {"zone": "bas_droite", "largeur": 340},
+        {"version": "1.0", "createSurface": {"surfaceId": "recherche", "hud": {"zone": "bas_droite", "largeur": 420},
             "components": [
-                {"id": "root", "component": "Column", "children": ["t", "toile"]},
-                {"id": "t", "component": "Text", "text": "Budget du mois", "variant": "label"},
-                {"id": "toile", "component": "Canvas", "height": 130, "animate": true, "shapes": [
-                    {"type": "rect", "at": [5, 20], "size": [55, 22], "fill": "accent", "radius": 4},
-                    {"type": "text", "at": [8, 31], "text": "Dépensé 1 240 €", "size": 12},
-                    {"type": "rect", "at": [5, 58], "size": [90, 22], "color": "muted", "radius": 4},
-                    {"type": "text", "at": [8, 69], "text": "Budget 2 000 €", "size": 12, "color": "muted"},
-                    {"type": "arrow", "from": [62, 31], "to": [92, 31], "color": "green"},
-                    {"type": "text", "at": [80, 12], "text": "760 € restants", "size": 11, "color": "green", "align": "center"}
-                ]}
+                {"id": "root", "component": "Column", "children": ["t", "r0"]},
+                {"id": "t", "component": "Text", "text": "musée des Confluences horaires", "variant": "label"},
+                {"id": "r0", "component": "Card", "child": "r0c"},
+                {"id": "r0c", "component": "Column", "children": ["r0h", "r0x", "r0p"]},
+                {"id": "r0h", "component": "Text", "text": "Musée des Confluences — Infos pratiques", "variant": "h3"},
+                {"id": "r0x", "component": "Text", "text": "Ouvert du mardi au dimanche, de 10 h 30 à 18 h 30 ; nocturne le jeudi jusqu'à 22 h.", "variant": "caption"},
+                {"id": "r0p", "component": "Row", "justify": "spaceBetween", "children": ["r0d", "r0o"]},
+                {"id": "r0d", "component": "Text", "text": "museedesconfluences.fr", "variant": "muted"},
+                {"id": "r0o", "component": "Button", "variant": "borderless", "child": "r0ot", "action": {"event": {"name": "ouvrir", "context": {"url": "https://www.museedesconfluences.fr/fr/infos-pratiques"}}}},
+                {"id": "r0ot", "component": "Text", "text": "Ouvrir", "variant": "emphasis"}
             ]}},
         {"version": "1.0", "createSurface": {"surfaceId": "cac", "hud": {"zone": "gauche"},
             "dataModel": {"cours": 7432.18, "pts": [7390, 7402, 7380, 7415, 7428, 7420, 7432]},

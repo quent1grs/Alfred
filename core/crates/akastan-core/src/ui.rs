@@ -319,12 +319,15 @@ pub enum Kind {
         label: Value,
         value: Value,
     },
-    /// Image : non chargée (une adresse dictée par un modèle ferait sortir une requête) ; sa description s'affiche.
+    /// Image publique en HTTPS (chargée par l'appareil, jamais depuis le réseau local) ; `variant` : `icon`,
+    /// `avatar`, `smallFeature`, `mediumFeature` (défaut), `largeFeature`, `header`.
     Image {
         #[serde(default)]
         url: Value,
         #[serde(default)]
         description: Value,
+        #[serde(default)]
+        variant: Option<String>,
     },
     // — catalogue du HUD —
     Metric {
@@ -415,7 +418,7 @@ impl Component {
                 clip_value(label, 0);
                 clip_value(value, 0);
             }
-            Kind::Image { url, description } => {
+            Kind::Image { url, description, .. } => {
                 clip_value(url, 0);
                 clip_value(description, 0);
             }

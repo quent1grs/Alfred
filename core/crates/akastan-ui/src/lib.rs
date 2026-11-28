@@ -356,6 +356,12 @@ pub fn run(cfg: UiConfig) {
                             ui.apply(HudCommand::Clear, cx);
                             true
                         }
+                        HudEvent::Action { name, context, .. } if name == "ouvrir" => {
+                            if let Some(url) = context["url"].as_str() {
+                                tiles::open_url(url);
+                            }
+                            true
+                        }
                         HudEvent::Action { surface, name, context, .. } if name == "basculer" => {
                             // case à cocher : le modèle local change tout de suite, Alfred est prévenu
                             if let Some(path) = context["chemin"].as_str() {

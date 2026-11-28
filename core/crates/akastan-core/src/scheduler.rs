@@ -121,6 +121,31 @@ impl Reminders {
         self.db.call(move |c| Ok(c.execute("DELETE FROM reminders WHERE id LIKE ?1 || '%'", params![id])? >= 1)).await
     }
 
+    /// Un rappel par son identifiant (ou le début de celui-ci, au moins 6 caractères).
+    pub async fn get(&self, id: &str) -> Result<Option<Reminder>> {
+        let id = id.trim().to_string();
+        if id.len() < 6 {
+            return Ok(None);
+        }
+        self.db
+            .call(move |c| {
+                let mut st = c.prepare("SELECT id, kind, topic, due_at, payload FROM reminders WHERE id LIKE ?1 || '%' LIMIT 2")?;
+                let rows = st
+                    .query_map(params![id], |r| {
+                        Ok(Reminder { id: r.get(0)?, kind: r.get(1)?, topic: r.get(2)?, due_at: from_ms(r.get(3)?), payload: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null) })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(if rows.len() == 1 { rows.into_iter().next() } else { None }) // ambigu : rien
+            })
+            .await
+    }
+
+    /// Modifie l'échéance et le contenu d'un rappel existant.
+    pub async fn update(&self, id: &str, due_at: DateTime<Utc>, payload: Value) -> Result<bool> {
+        let (i, p) = (id.to_string(), payload.to_string());
+        self.db.call(move |c| Ok(c.execute("UPDATE reminders SET due_at = ?2, payload = ?3 WHERE id = ?1", params![i, to_ms(due_at), p])? == 1)).await
+    }
+
     pub async fn cancel_topic(&self, topic: &str) -> Result<usize> {
         let t = topic.to_string();
         self.db.call(move |c| Ok(c.execute("DELETE FROM reminders WHERE topic = ?1", params![t])?)).await

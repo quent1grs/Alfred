@@ -56,19 +56,21 @@ fn card_from(v: &Value) -> Card {
 
 /// L'outil de composition du HUD : A2UI 1.0 (catalogue de base, sous-ensemble) et catalogue du HUD.
 const COMPOSER: &str = "Ton écran : compose librement ce que tu montres à Monsieur sur le HUD, au format A2UI 1.0 (messages JSON). \
+Ce que tu trouves (recherche web, page lue, cours de bourse, trajet) s'affiche déjà tout seul : n'utilise cet outil que pour montrer autre chose, ou réorganiser l'écran. \
 Une surface = une liste plate de composants {id, component, …} avec une racine id \"root\", un modèle de données (dataModel) lié par {\"@path\": \"/chemin\"}, \
 et un placement hud {zone, largeur, importance, duree, garder}. Messages : createSurface {surfaceId, components, dataModel, hud} ; \
-updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct : chiffre, courbe, liste) ; \
+updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct) ; \
 updatePlacement {surfaceId, hud} (déplacer, agrandir) ; deleteSurface {surfaceId}. \
 Composants : Text {text, variant: h1|h2|h3|body|caption|label|emphasis|muted|mono} ; Row/Column {children: [ids] ou {path, componentId} pour répéter un gabarit sur une liste, justify, align} ; \
 List {children, direction} ; Card {child} ; Divider ; Icon {name: alarm|calendar|mail|check|warning|info|star|euro|weather|rain|phone|home|location|person|trending_up|trending_down} ; \
 Badge {text, tone: accent|green|orange|red|muted} ; Metric {value, unit, caption} (grand chiffre) ; Chart {points: [nombres], labels, threshold, height} (courbe) ; \
-Progress {value 0-1, caption} ; Countdown {until: date ISO 8601, caption} ; Button {child: id d'un Text, action: {event: {name, context}}, variant: primary|borderless} ; CheckBox {label, value: {@path}} ; \
-Canvas {height, animate, shapes} pour DESSINER : shapes en pourcentage de la toile (0-100) : line {from:[x,y], to, color, width, dashed}, arrow {from, to}, rect {at, size, color, fill, radius}, \
-circle {center, radius, color, fill}, path {points: [[x,y]…], closed, fill}, text {at, text, size, color, align}. Couleurs : accent, red, green, orange, yellow, purple, teal, muted, text. \
+Progress {value 0-1, caption} ; Countdown {until: date ISO 8601, caption} ; Image {url https d'une vraie image trouvée, variant: smallFeature|mediumFeature|largeFeature|header} ; \
+Map {center: [lat, lon], zoom 2-18, markers: [{at: [lat, lon], label, color}], route: [[lat, lon]…], height} : une vraie carte (lieu, adresse, quartier) ; \
+Button {child: id d'un Text, action: {event: {name, context}}, variant: primary|borderless} (name « ouvrir » avec context {url} ouvre la page chez Monsieur) ; CheckBox {label, value: {@path}}. \
+Couleurs : accent, red, green, orange, yellow, purple, teal, muted, text. \
 Zones : droite (défaut, colonne), gauche, centre, haut, bas, haut_gauche, haut_droite, bas_gauche, bas_droite, plein_ecran, libre (avec x, y de 0 à 1). \
 importance : info (discret), important (liseré bleu), urgent (liseré rouge pulsé ; plein_ecran pour ce qui ne peut pas attendre). duree en secondes (sinon jusqu'à la fin de la conversation) ; garder: true pour qu'elle reste après. \
-Un clic sur un bouton te revient comme un message de Monsieur. Montre ce qui aide à comprendre ou à décider, jamais tes phrases ; une surface lisible d'un coup d'œil ; retire ce qui ne sert plus.";
+Un clic sur un bouton te revient comme un geste de Monsieur. Montre ce qui aide à comprendre ou à décider, jamais tes phrases ; une surface lisible d'un coup d'œil ; retire ce qui ne sert plus.";
 
 fn composer_schema() -> Value {
     json!({"type": "object", "required": ["messages"], "properties": {
@@ -216,11 +218,19 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         }
         let a = actions.clone();
         let n = name.clone();
+        let h = hud.clone();
         let t = Tool::new(&spec.name, &spec.description, spec.parameters.clone(), move |v, ctx| {
-            let (a, n) = (a.clone(), n.clone());
+            let (a, n, h) = (a.clone(), n.clone(), h.clone());
             async move {
-                match a.request(&n, v, "alfred", ctx.tainted).await {
-                    Ok(o) => serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null),
+                match a.request(&n, v.clone(), "alfred", ctx.tainted).await {
+                    Ok(o) => {
+                        let out: Value = serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null);
+                        // ce qu'Alfred trouve s'affiche de soi-même (résultats, page, cours)
+                        if let Some(m) = crate::shown::surface_for(&n, &v, &out) {
+                            let _ = h.send(HudCommand::Ui(m));
+                        }
+                        out
+                    }
                     Err(e) => json!({"erreur": e.to_string()}),
                 }
             }

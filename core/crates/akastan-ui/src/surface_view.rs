@@ -179,9 +179,21 @@ impl R<'_> {
                 }
                 d.into_any_element()
             }
-            Kind::Image { description, .. } => {
-                let t = ui::text(description, sc);
-                div().text_size(px(12.0)).text_color(theme::faint()).child(if t.is_empty() { "▣".to_string() } else { format!("▣ {t}") }).into_any_element()
+            Kind::Image { url, description, variant } => {
+                let (u, t) = (ui::text(url, sc), ui::text(description, sc));
+                let h = match variant.as_deref() {
+                    Some("icon") => 24.0,
+                    Some("avatar") => 40.0,
+                    Some("smallFeature") => 90.0,
+                    Some("largeFeature") => 260.0,
+                    Some("header") => 200.0,
+                    _ => 160.0,
+                };
+                match crate::tiles::image(&u) {
+                    Some(image) => gpui_kit::img(image).w_full().h(px(h)).object_fit(gpui_kit::ObjectFit::Cover).rounded(px(theme::RADIUS)).into_any_element(),
+                    // en chargement (ou refusée) : la place est gardée, la description affichée
+                    None => div().w_full().h(px(h)).rounded(px(theme::RADIUS)).bg(rgba(0xffffff0a)).flex().items_center().justify_center().text_size(px(12.0)).text_color(theme::faint()).child(if t.is_empty() { "▣".to_string() } else { t }).into_any_element(),
+                }
             }
             Kind::Metric { value, unit, caption } => {
                 let (v, u, cap) = (ui::text(value, sc), ui::text(unit, sc), ui::text(caption, sc));
@@ -642,7 +654,15 @@ pub fn estimate_height(s: &Surface) -> f32 {
             Kind::Card { child } => est(s, child, base, depth + 1, width, n) + 24.0,
             Kind::Divider { .. } => 5.0,
             Kind::Button { .. } => 30.0,
-            Kind::CheckBox { .. } | Kind::Icon { .. } | Kind::Image { .. } | Kind::Badge { .. } => 20.0,
+            Kind::CheckBox { .. } | Kind::Icon { .. } | Kind::Badge { .. } => 20.0,
+            Kind::Image { variant, .. } => match variant.as_deref() {
+                Some("icon") => 24.0,
+                Some("avatar") => 40.0,
+                Some("smallFeature") => 90.0,
+                Some("largeFeature") => 260.0,
+                Some("header") => 200.0,
+                _ => 160.0,
+            },
             Kind::Metric { caption, .. } => 42.0 + if ui::text(caption, sc).is_empty() { 0.0 } else { 18.0 },
             Kind::Chart { height, labels, .. } => height.unwrap_or(56.0) + if labels.is_null() { 0.0 } else { 16.0 },
             Kind::Progress { .. } => 26.0,

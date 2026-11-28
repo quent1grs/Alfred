@@ -32,6 +32,42 @@ pub struct Settings {
     pub antispam: AntiSpam,
     pub hud: Hud,
     pub markets: Markets,
+    pub alarms: Alarms,
+}
+
+/// Rappels et alarmes : tout couper, suspendre jusqu'à une heure, sonnerie, report, copie dans Rappels d'Apple.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Alarms {
+    /// Interrupteur général : faux, aucune alarme ne sonne et aucun rappel n'est dit (gardés pour le débrief).
+    pub enabled: bool,
+    /// « Ne pas déranger » jusqu'à cette date (RFC 3339 ; vide = pas de pause).
+    pub paused_until: String,
+    /// Report proposé (minutes).
+    pub snooze_min: u32,
+    /// Nombre de sonneries (une par minute) avant d'abandonner.
+    pub repeats: u8,
+    /// Sans réponse après les sonneries : Alfred appelle.
+    pub call_if_unanswered: bool,
+    /// Copie des rappels dans l'app Rappels d'Apple (noyau sur Mac) : notification sur l'iPhone.
+    pub apple_reminders: bool,
+}
+
+impl Default for Alarms {
+    fn default() -> Self {
+        Self { enabled: true, paused_until: String::new(), snooze_min: 10, repeats: 3, call_if_unanswered: true, apple_reminders: false }
+    }
+}
+
+impl Alarms {
+    /// Fin de la pause en cours, s'il y en a une.
+    pub fn paused(&self, now: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+        chrono::DateTime::parse_from_rfc3339(self.paused_until.trim()).ok().map(|d| d.with_timezone(&chrono::Utc)).filter(|d| *d > now)
+    }
+    /// Rien ne doit sonner maintenant.
+    pub fn silenced(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        !self.enabled || self.paused(now).is_some()
+    }
 }
 
 /// Marchés suivis (symboles Yahoo Finance : « AIR.PA », « ^FCHI », « EURUSD=X », « BTC-EUR »).
@@ -66,6 +102,7 @@ impl Default for Settings {
             antispam: AntiSpam::default(),
             hud: Hud::default(),
             markets: Markets::default(),
+            alarms: Alarms::default(),
         }
     }
 }
