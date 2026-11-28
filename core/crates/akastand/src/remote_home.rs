@@ -196,6 +196,21 @@ impl RemoteHome {
                     if said.trim().is_empty() {
                         continue;
                     }
+                    // aiguillage : l'heure, la date, un minuteur, sans le cerveau
+                    let tz = self.engine.settings.read().await.tz();
+                    if let Some(f) = crate::fastpath::answer(&said, chrono::Utc::now(), tz) {
+                        let reply = match f {
+                            crate::fastpath::Fast::Say(r) => r,
+                            crate::fastpath::Fast::Timer { minutes, said: r } => {
+                                self.start_timer(minutes, tz).await;
+                                r
+                            }
+                        };
+                        c.session.note(&format!("[Akastan a répondu directement à « {said} » : {reply}]")).await;
+                        self.say_text(&reply).await;
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                        continue;
+                    }
                     if let Some(approve) = decision(&said)
                         && let Some(reply) = (self.decide)(approve).await {
                             c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
@@ -288,6 +303,28 @@ impl RemoteHome {
                     return;
                 }
             }
+        }
+    }
+
+    /// Minuteur : une alarme dans `minutes` (elle sonnera avec ses boutons), et un compte à rebours dans le HUD.
+    async fn start_timer(&self, minutes: u32, tz: chrono_tz::Tz) {
+        let due = chrono::Utc::now() + chrono::Duration::minutes(minutes as i64);
+        let label = format!("Minuteur de {minutes} min");
+        let payload = serde_json::json!({"texte": label, "heure": due.with_timezone(&tz).format("%H:%M").to_string(), "tous_les_jours": false, "actif": true, "minuteur": true});
+        match self.engine.reminders.add("alarme", "minuteur", due, payload).await {
+            Ok(id) => {
+                self.engine.alarms.changed.notify_one();
+                let msg = serde_json::json!({"version": "1.0", "createSurface": {"surfaceId": format!("minuteur-{}", &id[..8]), "hud": {"zone": "haut_droite", "duree": minutes * 60 + 5, "garder": true},
+                    "components": [
+                        {"id": "root", "component": "Column", "children": ["t", "c"]},
+                        {"id": "t", "component": "Text", "text": "Minuteur", "variant": "label"},
+                        {"id": "c", "component": "Countdown", "until": due.to_rfc3339(), "caption": format!("{minutes} min")}
+                    ]}});
+                if let Ok(m) = akastan_core::ui::UiMessage::from_a2ui(&msg) {
+                    self.hud(HudCommand::Ui(m));
+                }
+            }
+            Err(e) => tracing::warn!(erreur = %e, "minuteur"),
         }
     }
 

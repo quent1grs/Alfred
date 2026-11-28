@@ -1017,7 +1017,12 @@ impl Engine {
             let _ = self.hud.send(HudCommand::Ui(m));
         }
         for i in 0..cfg.repeats.max(1) {
-            let said = if i == 0 {
+            let timer = r.payload["minuteur"].as_bool() == Some(true);
+            let said = if i == 0 && timer {
+                format!("Monsieur, votre {} est écoulé.", text.to_lowercase())
+            } else if timer {
+                "Monsieur, le minuteur.".to_string()
+            } else if i == 0 {
                 format!("Il est {hour}, Monsieur : votre alarme.{}", if text.is_empty() { String::new() } else { format!(" {text}.") })
             } else {
                 format!("Monsieur, votre alarme de {hour}.")

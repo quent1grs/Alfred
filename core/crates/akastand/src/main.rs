@@ -13,6 +13,7 @@ mod alfred;
 mod call;
 mod devices;
 mod engine;
+mod fastpath;
 mod hub;
 mod medic;
 mod ollama;
