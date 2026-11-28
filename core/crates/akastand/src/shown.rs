@@ -16,11 +16,153 @@ fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n { s } else { format!("{}…", s.chars().take(n - 1).collect::<String>()) }
 }
 
-fn button(id: &str, label: &str, url: &str) -> [Value; 2] {
+/// Bouton : `akastan.lire` montre la page dans le HUD, `ouvrir` l'ouvre dans le navigateur.
+fn act(id: &str, label: &str, name: &str, url: &str, primary: bool) -> [Value; 2] {
     [
-        json!({"id": id, "component": "Button", "variant": "borderless", "child": format!("{id}_t"), "action": {"event": {"name": "ouvrir", "context": {"url": url}}}}),
+        json!({"id": id, "component": "Button", "variant": if primary { "primary" } else { "borderless" }, "child": format!("{id}_t"), "action": {"event": {"name": name, "context": {"url": url}}}}),
         json!({"id": format!("{id}_t"), "component": "Text", "text": label, "variant": "emphasis"}),
     ]
+}
+
+fn button(id: &str, label: &str, url: &str) -> [Value; 2] {
+    act(id, label, "akastan.lire", url, false)
+}
+
+/// Prix lisible : « 249,00 € », « dès 45 € ».
+fn price(f: &Value) -> Option<String> {
+    let p = f["prix"].as_f64()?;
+    let cur = match f["devise"].as_str().unwrap_or("EUR") {
+        "EUR" => "€".to_string(),
+        "USD" => "$".to_string(),
+        "GBP" => "£".to_string(),
+        c => c.to_string(),
+    };
+    let decimals = if p.fract() == 0.0 { 0 } else { 2 };
+    let base = format!("{} {cur}", akastan_core::ui::format_number(p, decimals));
+    Some(match f["prix_max"].as_f64() {
+        Some(m) if m > p => format!("dès {base}"),
+        _ => base,
+    })
+}
+
+/// Lignes de détail d'une fiche (note, date, lieu, durée…), sans le prix.
+fn details(f: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let s = |k: &str| f[k].as_str().map(|x| clip(x, 120));
+    if let Some(n) = f["note"].as_f64() {
+        let max = f["note_max"].as_f64().unwrap_or(5.0);
+        let avis = f["avis"].as_u64().map(|a| format!(" · {a} avis")).unwrap_or_default();
+        out.push(format!("★ {}/{}{avis}", akastan_core::ui::format_number(n, 1), akastan_core::ui::format_number(max, 0)));
+    }
+    if let Some(d) = s("date") {
+        out.push(d.replace('T', " à ").chars().take(19).collect());
+    }
+    for k in ["lieu", "adresse", "horaires", "telephone", "auteur", "salaire"] {
+        if let Some(v) = s(k) {
+            out.push(v);
+        }
+    }
+    match (s("duree"), s("portions")) {
+        (Some(d), Some(p)) => out.push(format!("{d} · {p}")),
+        (Some(d), None) => out.push(d),
+        (None, Some(p)) => out.push(p),
+        _ => {}
+    }
+    if let Some(v) = s("vendeur").or_else(|| s("marque")) {
+        out.push(format!("Chez {v}"));
+    }
+    out
+}
+
+/// Fiche : produit et son prix, recette, événement, lieu… telle que la page la déclare.
+fn fiche(f: &Value, url: &str, fallback_title: &str) -> Value {
+    let mut comps = Vec::new();
+    let mut ids = Vec::new();
+    if let Some(img) = f["image"].as_str() {
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "mediumFeature"}));
+        ids.push(json!("i"));
+    }
+    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(fallback_title), 100), "variant": "h3"}));
+    ids.push(json!("t"));
+    if let Some(p) = price(f) {
+        let mut row = vec![json!("pp")];
+        comps.push(json!({"id": "pp", "component": "Metric", "value": p}));
+        if let Some(d) = f["dispo"].as_str() {
+            comps.push(json!({"id": "pd", "component": "Badge", "text": d, "tone": if d == "en stock" { "green" } else if d == "épuisé" { "red" } else { "orange" }}));
+            row.push(json!("pd"));
+        }
+        comps.push(json!({"id": "pr", "component": "Row", "justify": "spaceBetween", "align": "center", "children": row}));
+        ids.push(json!("pr"));
+    }
+    for (i, line) in details(f).into_iter().take(5).enumerate() {
+        comps.push(json!({"id": format!("l{i}"), "component": "Text", "text": line, "variant": "caption"}));
+        ids.push(json!(format!("l{i}")));
+    }
+    if let Some(list) = f["ingredients"].as_array() {
+        let txt = list.iter().filter_map(|x| x.as_str()).take(10).collect::<Vec<_>>().join(" · ");
+        comps.push(json!({"id": "ing", "component": "Text", "text": clip(&txt, 400), "variant": "caption"}));
+        ids.push(json!("ing"));
+    } else if let Some(d) = f["description"].as_str() {
+        comps.push(json!({"id": "x", "component": "Text", "text": clip(d, 220), "variant": "caption"}));
+        ids.push(json!("x"));
+    }
+    comps.push(json!({"id": "p", "component": "Row", "justify": "spaceBetween", "align": "center", "children": ["d", "bb"]}));
+    comps.push(json!({"id": "d", "component": "Text", "text": domain(url), "variant": "muted"}));
+    comps.push(json!({"id": "bb", "component": "Row", "children": ["o", "n"]}));
+    comps.extend(act("o", "Lire ici", "akastan.lire", url, false));
+    comps.extend(act("n", "Navigateur", "ouvrir", url, false));
+    ids.push(json!("p"));
+    comps.insert(0, json!({"id": "root", "component": "Column", "children": ids}));
+    let id = format!("fiche-{}", domain(url).replace('.', "-"));
+    json!({"version": "1.0", "createSurface": {"surfaceId": id, "components": comps, "hud": {"zone": "droite", "largeur": 400}}})
+}
+
+/// Vue lecture : la page dans le HUD (fiche s'il y en a une, puis son texte), sans navigateur.
+pub fn reader(data: &Value) -> Option<UiMessage> {
+    let url = data["url"].as_str()?;
+    let title = data["titre"].as_str().filter(|t| !t.is_empty()).unwrap_or(url);
+    let mut comps = vec![
+        json!({"id": "h", "component": "Row", "justify": "spaceBetween", "align": "center", "children": ["d", "bb"]}),
+        json!({"id": "d", "component": "Text", "text": domain(url), "variant": "label"}),
+        json!({"id": "bb", "component": "Row", "children": ["n", "f"]}),
+    ];
+    comps.extend(act("n", "Navigateur", "ouvrir", url, false));
+    comps.extend(act("f", "Fermer", "fermer", url, false));
+    let mut ids = vec![json!("h")];
+    let f = &data["fiche"];
+    if let Some(img) = data["image"].as_str() {
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "largeFeature"}));
+        ids.push(json!("i"));
+    }
+    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(title), 140), "variant": "h2"}));
+    ids.push(json!("t"));
+    if let Some(p) = price(f) {
+        comps.push(json!({"id": "pp", "component": "Metric", "value": p, "caption": f["dispo"].as_str().unwrap_or_default()}));
+        ids.push(json!("pp"));
+    }
+    for (i, line) in details(f).into_iter().take(6).enumerate() {
+        comps.push(json!({"id": format!("l{i}"), "component": "Text", "text": line, "variant": "caption"}));
+        ids.push(json!(format!("l{i}")));
+    }
+    comps.push(json!({"id": "sep", "component": "Divider"}));
+    ids.push(json!("sep"));
+    // le texte de la page, paragraphe par paragraphe (les lignes trop courtes sont du menu ou des boutons)
+    let mut n = 0;
+    for para in data["texte"].as_str().unwrap_or_default().lines().map(str::trim).filter(|l| l.chars().count() > 50) {
+        if n >= 40 {
+            break;
+        }
+        comps.push(json!({"id": format!("p{n}"), "component": "Text", "text": clip(para, 590)}));
+        ids.push(json!(format!("p{n}")));
+        n += 1;
+    }
+    if n == 0 {
+        comps.push(json!({"id": "vide", "component": "Text", "text": "Cette page ne se lit pas ici (contenu chargé par le site) : ouvrez-la dans le navigateur.", "variant": "caption"}));
+        ids.push(json!("vide"));
+    }
+    comps.insert(0, json!({"id": "root", "component": "Column", "children": ids}));
+    let msg = json!({"version": "1.0", "createSurface": {"surfaceId": "lecture", "components": comps, "hud": {"zone": "centre", "largeur": 760, "garder": true}}});
+    UiMessage::from_a2ui(&msg).ok()
 }
 
 fn search(params: &Value, data: &Value) -> Option<Value> {
@@ -57,6 +199,13 @@ fn search(params: &Value, data: &Value) -> Option<Value> {
 
 fn page(data: &Value) -> Option<Value> {
     let url = data["url"].as_str()?;
+    if data["fiche"].is_object() {
+        let mut f = data["fiche"].clone();
+        if f["image"].is_null() {
+            f["image"] = data["image"].clone();
+        }
+        return Some(fiche(&f, url, data["titre"].as_str().unwrap_or(url)));
+    }
     let mut ids = vec![json!("t")];
     let mut comps = vec![json!({"id": "t", "component": "Text", "text": clip(data["titre"].as_str().filter(|t| !t.is_empty()).unwrap_or(url), 100), "variant": "h3"})];
     if let Some(img) = data["image"].as_str() {
@@ -66,7 +215,7 @@ fn page(data: &Value) -> Option<Value> {
     comps.push(json!({"id": "x", "component": "Text", "text": clip(data["texte"].as_str().unwrap_or_default(), 320), "variant": "caption"}));
     comps.push(json!({"id": "p", "component": "Row", "justify": "spaceBetween", "children": ["d", "o"]}));
     comps.push(json!({"id": "d", "component": "Text", "text": domain(url), "variant": "muted"}));
-    comps.extend(button("o", "Ouvrir la page", url));
+    comps.extend(button("o", "Lire ici", url));
     ids.extend([json!("x"), json!("p")]);
     comps.insert(0, json!({"id": "root", "component": "Column", "children": ids}));
     Some(json!({"version": "1.0", "createSurface": {"surfaceId": "page", "components": comps, "hud": {"zone": "droite", "largeur": 420}}}))
@@ -156,6 +305,18 @@ mod tests {
         let h = surface_for("bourse.historique", &json!({}), &json!({"status": "executed", "data": {"symbole": "AIR.PA", "libelles": ["a", "b"], "points": [100.0, 110.0]}})).unwrap();
         assert!(kinds(&h).iter().any(|k| matches!(k, Kind::Chart { .. })));
         assert!(surface_for("web.chercher", &json!({}), &json!({"status": "pending"})).is_none());
+        // page avec fiche produit : prix et disponibilité ; vue lecture : texte en paragraphes
+        let data = json!({"url": "https://www.apple.com/fr/airpods-pro/", "titre": "AirPods Pro", "texte": "Menu\nLes AirPods Pro offrent une réduction active du bruit jusqu'à deux fois plus efficace.\nAcheter", "image": null,
+            "fiche": {"type": "produit", "nom": "AirPods Pro 3", "prix": 249.0, "devise": "EUR", "dispo": "en stock", "note": 4.7, "avis": 1200, "image": "https://www.apple.com/a.jpg"}});
+        let f = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": data})).unwrap();
+        let UiMessage::Create { surface } = &f else { panic!() };
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Metric { .. })), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Badge { .. })), "disponibilité");
+        let r = reader(&data).unwrap();
+        let UiMessage::Create { surface } = &r else { panic!() };
+        assert_eq!(surface.id, "lecture");
+        assert!(surface.place.keep);
+        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: None, .. })).count(), 1, "seul le vrai paragraphe");
         assert!(surface_for("tasks.add", &json!({}), &out).is_none());
     }
 }

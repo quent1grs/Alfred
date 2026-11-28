@@ -5,6 +5,7 @@
 
 pub mod calendar;
 pub mod calendar_mac;
+pub mod fiche;
 pub mod github;
 pub mod gmail;
 pub mod gocardless;

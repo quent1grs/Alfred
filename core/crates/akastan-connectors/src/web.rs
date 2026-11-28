@@ -331,7 +331,10 @@ impl Web {
                 .and_then(|m| url.join(&decode(m.as_str())).ok())
                 .filter(|u| u.scheme() == "https")
                 .map(|u| u.to_string());
-            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated, "image": image}));
+            // fiche déclarée par la page (produit et prix, recette, événement, lieu…) : affichée telle quelle
+            let fiche = if ctype.contains("html") || html.contains("<html") { crate::fiche::extract(&html, &url) } else { None };
+            let image = image.or_else(|| fiche.as_ref().and_then(|f| f["image"].as_str().map(String::from)));
+            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated, "image": image, "fiche": fiche}));
         }
         Err(Error::Remote("trop de redirections".into()))
     }
@@ -445,5 +448,24 @@ mod tests {
         assert!(p["texte"].as_str().unwrap().contains("Lyon"));
         assert!(w.read("http://127.0.0.1:11434/").await.is_err());
         assert!(w.read("http://localhost/").await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod live_fiche {
+    use super::*;
+
+    /// Essai réel : `URLS="https://… https://…" cargo test -p akastan-connectors live_fiches -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_fiches() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let w = Web::new(crate::http_client(), akastan_core::secrets::Vault::in_memory(), Vec::new());
+        for u in std::env::var("URLS").unwrap_or_default().split_whitespace() {
+            match w.read(u).await {
+                Ok(p) => eprintln!("{u}\n  titre : {}\n  fiche : {}\n  texte : {} car.", p["titre"], p["fiche"], p["texte"].as_str().map_or(0, |t| t.len())),
+                Err(e) => eprintln!("{u}\n  ERREUR {e}"),
+            }
+        }
     }
 }

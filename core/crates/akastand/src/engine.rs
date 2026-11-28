@@ -1457,6 +1457,23 @@ impl Engine {
                     _ => None,
                 }
             }
+            "akastan.lire" => {
+                // la page dans le HUD (vue lecture), pas dans le navigateur ; Alfred sait ce que Monsieur lit
+                let url = context["url"].as_str().unwrap_or_default().to_string();
+                match self.web.read(&url).await {
+                    Ok(page) => {
+                        if let Some(m) = crate::shown::reader(&page) {
+                            let _ = self.hud.send(HudCommand::Ui(m));
+                        }
+                        Some(format!("[Monsieur lit dans le HUD la page « {} » ({url})]", page["titre"].as_str().unwrap_or_default()))
+                    }
+                    Err(e) => {
+                        tracing::warn!(erreur = %e, "lecture d'une page pour le HUD");
+                        let _ = self.hud.send(HudCommand::Show(Card::new("lecture-erreur", CardKind::Info, "Page illisible ici").rows(vec![Row::text(format!("{e} — ouvrez-la dans le navigateur."))])));
+                        None
+                    }
+                }
+            }
             _ => {
                 tracing::debug!(action = name, "bouton du HUD inconnu");
                 None

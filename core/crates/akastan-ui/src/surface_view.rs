@@ -796,6 +796,7 @@ fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElem
         .pt(px(14.0))
         .px(px(16.0))
         .pb(px(16.0))
-        .child(r.node(root, "", 0))
+        // contenu plus haut que la fenêtre (vue lecture) : il défile
+        .child(div().id("contenu").flex_1().min_h_0().overflow_y_scroll().child(r.node(root, "", 0)))
         .into_any_element()
 }

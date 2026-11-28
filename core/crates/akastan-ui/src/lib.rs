@@ -395,6 +395,10 @@ pub fn run(cfg: UiConfig) {
                             ui.apply(HudCommand::Clear, cx);
                             true
                         }
+                        HudEvent::Action { surface, name, .. } if name == "fermer" => {
+                            ui.apply(HudCommand::Ui(akastan_core::ui::UiMessage::Delete { surface_id: surface.clone() }), cx);
+                            false
+                        }
                         HudEvent::Action { name, context, .. } if name == "ouvrir" => {
                             if let Some(url) = context["url"].as_str() {
                                 tiles::open_url(url);
