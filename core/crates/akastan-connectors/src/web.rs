@@ -1,4 +1,5 @@
-//! Internet pour Alfred : recherche (Staan, index européen, sinon Brave Search) et lecture d'une page (texte nettoyé).
+//! Internet pour Alfred : recherche (n'importe quel moteur décrit dans les réglages, essayés dans l'ordre) et
+//! lecture d'une page (texte nettoyé).
 //!
 //! Tout ce qui vient d'ici est du **contenu externe** : la conversation devient « contaminée » et toute écriture
 //! (mail, action) demande l'accord de Monsieur. La lecture refuse les adresses de la maison (réseau local,
@@ -10,7 +11,6 @@ use std::time::Duration;
 
 use akastan_core::actions::ActionSpec;
 use akastan_core::domain::Event;
-use akastan_core::secrets::Secret;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use regex::Regex;
@@ -25,6 +25,83 @@ pub struct Web {
     http: reqwest::Client,
     /// Clés lues au moment de chercher : une clé saisie dans les réglages sert aussitôt.
     vault: akastan_core::secrets::Vault,
+    /// Moteurs des réglages (mis à jour à l'enregistrement, sans redémarrer).
+    engines: std::sync::RwLock<Vec<SearchEngine>>,
+    /// Dernière recherche : (réussie, latence, moteur ou erreur, quand).
+    last: std::sync::Mutex<Option<SearchStatus>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchStatus {
+    pub ok: bool,
+    pub latency_ms: u32,
+    pub detail: String,
+    pub at: i64,
+}
+
+use akastan_core::settings::SearchEngine;
+
+const MAX_RESULTS: usize = 6;
+const MAX_ANSWER: usize = 2 << 20;
+
+/// Valeur au bout d'un chemin pointé ; une liste traversée donne la liste des valeurs.
+fn at_path<'a>(v: &'a Value, path: &str) -> Vec<&'a Value> {
+    let mut cur = vec![v];
+    for part in path.split('.').filter(|p| !p.is_empty()) {
+        let mut next = Vec::new();
+        for c in cur {
+            match c {
+                Value::Array(a) => next.extend(a.iter().map(|x| &x[part])),
+                _ => next.push(&c[part]),
+            }
+        }
+        cur = next;
+    }
+    // une liste au bout : ses éléments
+    cur.into_iter().flat_map(|c| if let Value::Array(a) = c { a.iter().collect() } else { vec![c] }).filter(|c| !c.is_null()).collect()
+}
+
+/// Texte d'un champ (`a+b` : plusieurs champs mis bout à bout).
+fn text_at(v: &Value, spec: &str) -> String {
+    spec.split('+')
+        .flat_map(|p| at_path(v, p.trim()))
+        .filter_map(|x| match x {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Résultats d'une réponse de moteur, au format d'Alfred.
+pub fn parse_results(engine: &SearchEngine, v: &Value) -> Vec<Value> {
+    let list: Vec<&Value> = if engine.results.trim().is_empty() { v.as_array().map(|a| a.iter().collect()).unwrap_or_default() } else { at_path(v, &engine.results) };
+    list.into_iter()
+        .filter_map(|x| {
+            let url = text_at(x, &engine.link);
+            if !url.starts_with("http") {
+                return None;
+            }
+            let image = if engine.image.is_empty() { thumbnail(x) } else { Some(text_at(x, &engine.image)).filter(|u| u.starts_with("https://")).map(Value::String).unwrap_or_else(|| thumbnail(x)) };
+            let extract: String = html_to_text(&text_at(x, &engine.snippet)).1.chars().take(1200).collect();
+            Some(json!({"titre": decode(&html_to_text(&text_at(x, &engine.title)).1), "url": url, "extrait": extract, "image": image}))
+        })
+        .take(MAX_RESULTS)
+        .collect()
+}
+
+/// Anciennes clés (Staan, Brave) sans moteur déclaré : on les garde.
+fn legacy(vault: &akastan_core::secrets::Vault) -> Vec<SearchEngine> {
+    use akastan_core::secrets::names;
+    let mut v = Vec::new();
+    if vault.has(names::STAAN_API_KEY) {
+        v.push(SearchEngine::preset("staan"));
+    }
+    if vault.has(names::BRAVE_API_KEY) {
+        v.push(SearchEngine::preset("brave"));
+    }
+    v
 }
 
 /// Adresse publique (pas la maison, pas la machine elle-même).
@@ -112,85 +189,90 @@ pub fn html_to_text(html: &str) -> (String, String) {
 }
 
 impl Web {
-    pub fn new(http: reqwest::Client, vault: akastan_core::secrets::Vault) -> Arc<Self> {
-        Arc::new(Self { http, vault })
+    pub fn new(http: reqwest::Client, vault: akastan_core::secrets::Vault, engines: Vec<SearchEngine>) -> Arc<Self> {
+        Arc::new(Self { http, vault, engines: std::sync::RwLock::new(engines), last: std::sync::Mutex::new(None) })
     }
 
-    fn brave(&self) -> Option<Secret> {
-        self.vault.get(akastan_core::secrets::names::BRAVE_API_KEY)
+    pub fn set_engines(&self, engines: Vec<SearchEngine>) {
+        *self.engines.write().unwrap() = engines;
     }
 
-    fn staan(&self) -> Option<Secret> {
-        self.vault.get(akastan_core::secrets::names::STAAN_API_KEY)
+    /// Moteurs utilisables maintenant (activés, clé présente si elle est demandée), dans l'ordre.
+    pub fn usable(&self) -> Vec<SearchEngine> {
+        let declared = self.engines.read().unwrap().clone();
+        let list = if declared.is_empty() { legacy(&self.vault) } else { declared };
+        list.into_iter().filter(|e| e.enabled && (!e.needs_key || self.vault.has(&e.key_name()))).collect()
     }
 
     pub fn can_search(&self) -> bool {
-        self.brave().is_some() || self.staan().is_some()
+        !self.usable().is_empty()
     }
 
-    /// Staan (index européen, données dans l'UE) : `GET /v2/search/web`, résultats et extraits de pages.
-    async fn search_staan(&self, key: &Secret, query: &str) -> Result<Value> {
+    pub fn last(&self) -> Option<SearchStatus> {
+        self.last.lock().unwrap().clone()
+    }
+
+    /// Une requête à un moteur.
+    pub async fn search_with(&self, engine: &SearchEngine, query: &str) -> Result<Vec<Value>> {
+        engine.check().map_err(Error::Remote)?;
         let q: String = query.chars().take(400).collect();
-        let r = self
-            .http
-            .get("https://api.staan.ai/v2/search/web")
-            .query(&[("q", q.as_str()), ("market", "fr-FR"), ("extra_snippets", "true"), ("max_snippets", "2")])
-            .bearer_auth(key.expose())
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        if !r.status().is_success() {
-            return Err(Error::Remote(format!("Staan : HTTP {}", r.status())));
+        let key = if engine.needs_key || engine.url.contains("{key}") || engine.auth_value.contains("{key}") || engine.body.contains("{key}") {
+            Some(self.vault.get(&engine.key_name()).ok_or(Error::Missing("clé du moteur de recherche"))?)
+        } else {
+            None
+        };
+        let k = key.as_ref().map(|k| k.expose().to_string()).unwrap_or_default();
+        let enc = |v: &str| url::form_urlencoded::byte_serialize(v.as_bytes()).collect::<String>();
+        let url = engine.url.trim().replace("{q}", &enc(&q)).replace("{key}", &enc(&k));
+        let mut req = if engine.method == "POST" {
+            let esc = |v: &str| serde_json::to_string(v).map(|s| s[1..s.len() - 1].to_string()).unwrap_or_default();
+            let body = engine.body.replace("{q}", &esc(&q)).replace("{key}", &esc(&k));
+            self.http.post(&url).header("Content-Type", "application/json").body(body)
+        } else {
+            self.http.get(&url)
+        };
+        if !engine.auth_header.is_empty() {
+            req = req.header(engine.auth_header.as_str(), engine.auth_value.replace("{key}", &k));
         }
-        let v: Value = r.json().await?;
-        let results: Vec<Value> = v["web"]["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(6)
-            .map(|x| {
-                let mut extract = x["snippet"].as_str().unwrap_or_default().to_string();
-                for c in x["extra_snippets"].as_array().into_iter().flatten().filter_map(|e| e["chunk"].as_str()) {
-                    extract.push('\n');
-                    extract.push_str(c);
-                }
-                json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(&extract).1.chars().take(1200).collect::<String>(), "image": thumbnail(x)})
-            })
-            .collect();
-        Ok(json!(results))
-    }
-
-    pub async fn search(&self, query: &str) -> Result<Value> {
-        let brave = self.brave();
-        if let Some(k) = self.staan() {
-            match self.search_staan(&k, query).await {
-                Ok(v) => return Ok(v),
-                Err(e) if brave.is_none() => return Err(e),
-                Err(e) => tracing::warn!(erreur = %e, "Staan indisponible : Brave"),
+        let r = req.header("Accept", "application/json").header("Accept-Language", "fr,en;q=0.8").send().await?;
+        if !r.status().is_success() {
+            return Err(Error::Remote(format!("{} : HTTP {}", engine.label, r.status())));
+        }
+        let mut body = Vec::new();
+        let mut stream = r.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            body.extend_from_slice(&chunk?);
+            if body.len() > MAX_ANSWER {
+                return Err(Error::Remote(format!("{} : réponse trop longue", engine.label)));
             }
         }
-        let key = brave.as_ref().ok_or(Error::Missing("clé de recherche (Réglages > Connecteurs > Internet)"))?;
-        let q: String = query.chars().take(300).collect();
-        let r = self
-            .http
-            .get("https://api.search.brave.com/res/v1/web/search")
-            .query(&[("q", q.as_str()), ("count", "6"), ("search_lang", "fr"), ("country", "FR"), ("safesearch", "moderate")])
-            .header("X-Subscription-Token", key.expose())
-            .header("Accept", "application/json")
-            .send()
-            .await?;
-        if !r.status().is_success() {
-            return Err(Error::Remote(format!("Brave Search : HTTP {}", r.status())));
+        let v: Value = serde_json::from_slice(&body).map_err(|_| Error::Remote(format!("{} : réponse qui n'est pas du JSON", engine.label)))?;
+        Ok(parse_results(engine, &v))
+    }
+
+    /// Cherche avec le premier moteur qui répond (les suivants prennent le relais).
+    pub async fn search(&self, query: &str) -> Result<Value> {
+        let engines = self.usable();
+        if engines.is_empty() {
+            return Err(Error::Missing("moteur de recherche (Réglages > Services > Internet)"));
         }
-        let v: Value = r.json().await?;
-        let results: Vec<Value> = v["web"]["results"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .take(6)
-            .map(|x| json!({"titre": decode(x["title"].as_str().unwrap_or_default()), "url": x["url"], "extrait": html_to_text(x["description"].as_str().unwrap_or_default()).1, "image": thumbnail(x)}))
-            .collect();
-        Ok(json!(results))
+        let t0 = std::time::Instant::now();
+        let mut errors = Vec::new();
+        for e in &engines {
+            match self.search_with(e, query).await {
+                Ok(v) => {
+                    *self.last.lock().unwrap() = Some(SearchStatus { ok: true, latency_ms: t0.elapsed().as_millis() as u32, detail: e.label.clone(), at: chrono::Utc::now().timestamp_millis() });
+                    return Ok(json!(v));
+                }
+                Err(x) => {
+                    tracing::warn!(moteur = %e.label, erreur = %x, "recherche : moteur suivant");
+                    errors.push(x.to_string());
+                }
+            }
+        }
+        let msg = errors.join(" ; ");
+        *self.last.lock().unwrap() = Some(SearchStatus { ok: false, latency_ms: 0, detail: msg.clone(), at: chrono::Utc::now().timestamp_millis() });
+        Err(Error::Remote(msg))
     }
 
     /// Lit une page publique : texte nettoyé, tronqué. Redirections suivies une à une, chaque adresse vérifiée.
@@ -313,6 +395,29 @@ mod tests {
     }
 
     #[test]
+    fn any_engine() {
+        let staan = SearchEngine::preset("staan");
+        let v = json!({"web": {"results": [{"title": "Lyon &amp; co", "url": "https://a.fr", "snippet": "<b>météo</b>", "extra_snippets": [{"chunk": "pluie"}], "thumbnail": {"src": "https://i/x.jpg"}}, {"title": "sans adresse"}]}});
+        let r = parse_results(&staan, &v);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0]["titre"], "Lyon & co");
+        assert_eq!(r[0]["extrait"], "météo\npluie");
+        assert_eq!(r[0]["image"], "https://i/x.jpg");
+        let serper = SearchEngine::preset("serper");
+        let r = parse_results(&serper, &json!({"organic": [{"title": "T", "link": "https://g.fr", "snippet": "s"}]}));
+        assert_eq!(r[0]["url"], "https://g.fr");
+        let exa = SearchEngine::preset("exa");
+        let r = parse_results(&exa, &json!({"results": [{"title": "E", "url": "https://e.fr", "highlights": ["a", "b"]}]}));
+        assert_eq!(r[0]["extrait"], "a\nb");
+        for (id, _, _) in akastan_core::settings::SEARCH_PRESETS.iter().filter(|p| p.0 != "custom") {
+            assert!(SearchEngine::preset(id).check().is_ok(), "{id}");
+        }
+        let mut bad = SearchEngine::preset("custom");
+        bad.url = "http://exemple.fr/?q={q}".into();
+        assert!(bad.check().is_err());
+    }
+
+    #[test]
     fn refuses_home_addresses() {
         for ip in ["127.0.0.1", "192.168.1.1", "10.70.0.32", "172.16.0.1", "169.254.1.1", "100.64.0.1", "0.0.0.0", "::1", "fd00::1", "fe80::1", "::ffff:192.168.0.1"] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
@@ -334,7 +439,7 @@ mod tests {
     #[ignore]
     async fn live_read() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let w = Web::new(crate::http_client(), akastan_core::secrets::Vault::in_memory());
+        let w = Web::new(crate::http_client(), akastan_core::secrets::Vault::in_memory(), Vec::new());
         let p = w.read("https://fr.wikipedia.org/wiki/Lyon").await.unwrap();
         eprintln!("{} : {} caractères", p["titre"], p["texte"].as_str().unwrap().len());
         assert!(p["texte"].as_str().unwrap().contains("Lyon"));

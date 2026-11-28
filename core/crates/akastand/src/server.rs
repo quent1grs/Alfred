@@ -187,6 +187,7 @@ impl Core {
         Ok(match req {
             Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
             Request::PutSettings { settings } => {
+                settings.validate().map_err(|x| err(&x))?;
                 settings.save(&e.settings_path).map_err(|x| err(&x))?;
                 if let Err(x) = self.layout.update(&e.profile, |p| p.nickname = settings.general.user_name.clone()) {
                     tracing::warn!(erreur = %x, "surnom du profil");

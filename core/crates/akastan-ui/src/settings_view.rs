@@ -15,7 +15,7 @@ use akastan_core::notes::Note;
 use akastan_core::secrets::{self, names};
 use akastan_link::Remote;
 use akastan_link::proto::{Check, DeviceInfo, Health, MedicReport, Request, Response};
-use akastan_core::settings::{CalendarSource, McpServer, McpTransport, Provider, ProviderKind, Settings, SttMode};
+use akastan_core::settings::{CalendarSource, McpServer, McpTransport, Provider, ProviderKind, SEARCH_PRESETS, SearchEngine, Settings, SttMode};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight,
@@ -174,7 +174,7 @@ impl Page {
             Page::General => "nom surnom ville fuseau briefing heures calmes hud présence absent session mise à jour",
             Page::Brain => "fournisseur modèle claude openai ollama vigile clé api",
             Page::Mcp => "serveur outil commande http",
-            Page::Connectors => "services connecteurs gmail mail agenda ical banque gocardless github trésorerie internet recherche staan brave marchés bourse",
+            Page::Connectors => "services connecteurs gmail mail agenda ical banque gocardless github trésorerie internet recherche moteur searxng google staan brave tavily kagi marchés bourse",
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
@@ -206,7 +206,7 @@ const SERVICES: [ServiceSpec; 6] = [
     ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
     ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", "Banque", None),
-    ("internet", "Internet", "◍", 0x0a84ff, "Recherche (Staan, index européen ; Brave en secours) et lecture de pages.", "Internet", Some("internet")),
+    ("internet", "Internet", "◍", 0x0a84ff, "Recherche avec les moteurs de votre choix (essayés dans l'ordre) et lecture de pages.", "Internet", Some("internet")),
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
 ];
@@ -448,6 +448,10 @@ impl SettingsWindow {
 
     fn open_dialog(&mut self, d: Dialog) {
         self.dialog_base = Some((self.draft.clone(), self.pending_secrets.clone(), self.pending_deletes.clone()));
+        if d == Dialog::Service("internet") && self.draft.search.engines.is_empty() {
+            // anciennes clés Staan / Brave : affichées comme des moteurs (enregistrés tels quels)
+            self.draft.search.engines = self.engines_view();
+        }
         self.dialog = Some(d);
         self.toast = None;
     }
@@ -471,9 +475,9 @@ impl SettingsWindow {
         let has = |n: &str| self.secrets.contains(n) || self.pending_secrets.contains_key(n);
         match id {
             "gmail" => !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD),
-            "agenda" => true,
-            "banque" => has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY),
-            "internet" => true,
+            "agenda" => s.calendar.source == CalendarSource::Mac || has(names::CALENDAR_ICS_URL) || self.medic.as_ref().is_some_and(|m| m.checks.iter().any(|c| c.group == "connecteurs" && c.name == "Agenda")),
+            "banque" => has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY) && !s.bank.account_ids.is_empty(),
+            "internet" => self.engines_view().iter().any(|e| e.enabled && (!e.needs_key || has(&e.key_name()))),
             "marches" => !s.markets.watchlist.is_empty(),
             "github" => has(names::GITHUB_TOKEN),
             _ => false,
@@ -508,13 +512,11 @@ impl SettingsWindow {
             "banque" => (vec![
                 self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
                 self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
+                self.text_row("bank-acc", "Comptes", "Identifiants de comptes GoCardless, séparés par des virgules (obtenus en reliant la banque).", s.bank.account_ids.join(", "), |s, v| s.bank.account_ids = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(), window, cx),
                 self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
                 self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
             ], Some("Accès en lecture seule à vos comptes (GoCardless Bank Account Data).")),
-            "internet" => (vec![
-                self.secret_row(names::STAAN_API_KEY.into(), "Clé Staan", window, cx),
-                self.secret_row(names::BRAVE_API_KEY.into(), "Clé Brave Search (secours)", window, cx),
-            ], Some("Ce qui vient du web demande votre accord avant toute action ; les adresses de la maison sont refusées. La lecture de pages marche sans clé.")),
+            "internet" => (self.engine_rows(window, cx), Some("Moteurs essayés de haut en bas : si l'un échoue, le suivant prend le relais. Ce qui vient du web demande votre accord avant toute action. La lecture de pages marche sans moteur.")),
             "marches" => (vec![
                 self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
                 self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
@@ -770,16 +772,143 @@ impl SettingsWindow {
     }
 
     /// État d'un service d'après Alfred Medic (sinon d'après sa configuration).
+    /// « Connecté » seulement après un vrai échange réussi ; configuré mais pas encore joint : « Prêt ».
     fn service_state(&self, medic_name: &str, configured: bool) -> (&'static str, Rgba, String) {
+        if !configured {
+            return ("À configurer", rgb(0x8e8e93), String::new());
+        }
         if let Some(c) = self.medic.as_ref().and_then(|m| m.checks.iter().find(|c| c.group == "connecteurs" && c.name == medic_name)) {
             return match c.health {
+                Health::Ok if c.latency_ms.is_none() => ("Prêt", rgb(0x64d2ff), c.detail.clone()),
                 Health::Ok => ("Connecté", rgb(0x30d158), c.detail.clone()),
                 Health::Warn => ("À vérifier", rgb(0xff9f0a), c.detail.clone()),
                 Health::Down => ("Erreur", rgb(0xff453a), c.detail.clone()),
                 Health::Off => ("Désactivé", rgb(0x8e8e93), c.detail.clone()),
             };
         }
-        if configured { ("Configuré", rgb(0x64d2ff), String::new()) } else { ("À configurer", rgb(0x8e8e93), String::new()) }
+        ("Configuré", rgb(0x64d2ff), String::new())
+    }
+
+    /// Moteurs affichés : ceux des réglages, sinon les anciennes clés Staan / Brave.
+    fn engines_view(&self) -> Vec<SearchEngine> {
+        if !self.draft.search.engines.is_empty() {
+            return self.draft.search.engines.clone();
+        }
+        let has = |n: &str| self.secrets.contains(n) || self.pending_secrets.contains_key(n);
+        ["staan", "brave"].into_iter().map(SearchEngine::preset).filter(|e| has(&e.key_name())).collect()
+    }
+
+    /// Liste des moteurs de recherche : ordre, activation, clé, description de l'API ; ajout depuis un modèle.
+    fn engine_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let engines = self.draft.search.engines.clone();
+        let n = engines.len();
+        let mut out = Vec::new();
+        if engines.is_empty() {
+            out.push(div().px(px(14.0)).py(px(14.0)).text_size(px(12.0)).text_color(c_muted()).child("Aucun moteur : Alfred lit les pages qu'on lui donne mais ne cherche pas. Ajoutez-en un ci-dessous.").into_any_element());
+        }
+        for (i, e) in engines.iter().enumerate() {
+            let enabled = e.enabled;
+            let help = SEARCH_PRESETS.iter().find(|p| p.0 == e.id.split('-').next().unwrap_or_default()).map_or("", |p| p.2);
+            let head = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .px(px(14.0))
+                .py(px(10.0))
+                .child(div().text_size(px(12.0)).text_color(c_muted()).child(format!("{}.", i + 1)))
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(e.label.clone())).child(div().text_size(px(11.0)).text_color(c_muted()).child(help.to_string())))
+                .child(toggle(SharedString::from(format!("eng-on-{i}")), enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { e.enabled = !enabled });
+                    cx.notify();
+                })))
+                .when(i > 0, |d| {
+                    d.child(small_button(SharedString::from(format!("eng-up-{i}")), "↑", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let _ = this.edit(|s| s.search.engines.swap(i, i - 1));
+                        this.fields.retain(|k, _| !k.starts_with("eng:"));
+                        cx.notify();
+                    })))
+                })
+                .when(i + 1 < n, |d| {
+                    d.child(small_button(SharedString::from(format!("eng-down-{i}")), "↓", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let _ = this.edit(|s| s.search.engines.swap(i, i + 1));
+                        this.fields.retain(|k, _| !k.starts_with("eng:"));
+                        cx.notify();
+                    })))
+                })
+                .child(small_button(SharedString::from(format!("eng-rm-{i}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(e) = this.draft.search.engines.get(i).cloned() {
+                        this.delete_secret(&e.key_name());
+                    }
+                    let _ = this.edit(|s| {
+                        s.search.engines.remove(i);
+                    });
+                    this.fields.retain(|k, _| !k.starts_with("eng:"));
+                    cx.notify();
+                })))
+                .into_any_element();
+            let mut rows = vec![head];
+            let custom = e.id.starts_with("moteur") || e.id.starts_with("custom");
+            if custom || e.id.starts_with("searxng") || e.id.starts_with("google") {
+                rows.push(self.engine_field(i, "url", "Adresse", "HTTPS ; {q} = la requête, {key} = la clé.", &e.url, |e, v| e.url = v, window, cx));
+            }
+            if e.needs_key {
+                rows.push(self.secret_row(e.key_name(), "Clé", window, cx));
+            }
+            let mut adv = vec![
+                self.engine_field(i, "label", "Nom", "", &e.label, |e, v| e.label = v, window, cx),
+                self.engine_field(i, "method", "Méthode", "GET ou POST.", &e.method, |e, v| e.method = v.to_uppercase(), window, cx),
+                self.engine_field(i, "body", "Corps (POST)", "JSON avec {q}.", &e.body, |e, v| e.body = v, window, cx),
+                self.engine_field(i, "auth", "En-tête de la clé", "Exemple : Authorization (vide : clé dans l'adresse ou aucune).", &e.auth_header, |e, v| e.auth_header = v, window, cx),
+                self.engine_field(i, "authv", "Valeur de l'en-tête", "Exemple : Bearer {key}.", &e.auth_value, |e, v| e.auth_value = v, window, cx),
+                self.engine_field(i, "results", "Liste des résultats", "Chemin dans la réponse JSON : web.results, items, organic…", &e.results, |e, v| e.results = v, window, cx),
+                self.engine_field(i, "title", "Titre", "Champ de chaque résultat.", &e.title, |e, v| e.title = v, window, cx),
+                self.engine_field(i, "link", "Adresse du résultat", "url, link…", &e.link, |e, v| e.link = v, window, cx),
+                self.engine_field(i, "snippet", "Extrait", "snippet, content… (a+b pour plusieurs).", &e.snippet, |e, v| e.snippet = v, window, cx),
+                self.engine_field(i, "image", "Image", "Facultatif : thumbnail.src…", &e.image, |e, v| e.image = v, window, cx),
+            ];
+            if !custom && !e.id.starts_with("searxng") && !e.id.starts_with("google") {
+                adv.insert(1, self.engine_field(i, "url", "Adresse", "HTTPS ; {q} = la requête, {key} = la clé.", &e.url, |e, v| e.url = v, window, cx));
+            }
+            let needs = e.needs_key;
+            adv.push(row(
+                "Demande une clé",
+                "La clé va dans le coffre du noyau et ne part que vers ce moteur.",
+                toggle(SharedString::from(format!("eng-key-{i}")), needs).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { e.needs_key = !needs });
+                    cx.notify();
+                })),
+            ));
+            if custom {
+                rows.extend(adv);
+            } else {
+                rows.push(self.advanced(&format!("eng-{i}-{}", e.id), adv, cx));
+            }
+            out.push(div().flex().flex_col().children(rows).into_any_element());
+        }
+        let mut add = div().flex().flex_wrap().gap(px(6.0)).px(px(14.0)).py(px(12.0)).child(div().w_full().text_size(px(12.0)).text_color(c_muted()).child("Ajouter un moteur :"));
+        for (kind, label, _) in SEARCH_PRESETS {
+            add = add.child(small_button(SharedString::from(format!("eng-add-{kind}")), label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let mut e = SearchEngine::preset(kind);
+                let base = e.id.clone();
+                let mut k = 2;
+                while this.draft.search.engines.iter().any(|x| x.id == e.id) {
+                    e.id = format!("{base}-{k}");
+                    k += 1;
+                }
+                let _ = this.edit(|s| s.search.engines.push(e));
+                cx.notify();
+            })));
+        }
+        out.push(add.into_any_element());
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn engine_field(&mut self, i: usize, f: &str, title: &str, caption: &str, value: &str, write: fn(&mut SearchEngine, String), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.draft.search.engines.get(i).map(|e| e.id.clone()).unwrap_or_default();
+        let commit: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { write(e, v.trim().to_string()) }));
+        let input = self.input(&format!("eng:{id}:{f}"), value, "", false, commit, window, cx);
+        row(title, caption, div().w(px(280.0)).child(input))
     }
 
     /// Carte d'une connexion : pictogramme, nom, rôle (ou état détaillé), pastille d'état, « Configurer ».
@@ -1065,7 +1194,7 @@ impl SettingsWindow {
                 McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
             };
             let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
-            let st = if st.2.is_empty() || st.2 == "activé" { (st.0, st.1, target) } else { st };
+            let st = if st.2.is_empty() || st.2.starts_with("activé") { (st.0, st.1, target) } else { st };
             out.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, "", st, Dialog::Mcp(i), cx));
         }
         let add = |http: bool| {
@@ -1890,7 +2019,8 @@ impl SettingsWindow {
         if self.secrets.contains(names::GITHUB_TOKEN) {
             nodes.push(("GitHub".into(), s.github.login.clone(), true, Page::Connectors));
         }
-        nodes.push(("Internet".into(), if self.secrets.contains(names::STAAN_API_KEY) { "Staan + lecture".into() } else if self.secrets.contains(names::BRAVE_API_KEY) { "Brave + lecture".into() } else { "lecture de pages".into() }, true, Page::Connectors));
+        let engines: Vec<String> = self.engines_view().into_iter().filter(|e| e.enabled).map(|e| e.label).collect();
+        nodes.push(("Internet".into(), if engines.is_empty() { "lecture de pages".into() } else { format!("{} + lecture", engines.join(", ")) }, true, Page::Connectors));
         if !s.markets.watchlist.is_empty() {
             nodes.push(("Marchés".into(), format!("{} valeur(s)", s.markets.watchlist.len()), true, Page::Connectors));
         }

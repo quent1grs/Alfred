@@ -181,9 +181,33 @@ async fn write_line(stdin: &mut ChildStdin, v: &Value) -> Result<()> {
 #[derive(Default)]
 pub struct McpHub {
     clients: Mutex<HashMap<String, std::sync::Arc<McpClient>>>,
+    /// Dernier échange avec chaque serveur (Alfred Medic) : un serveur jamais joint n'est pas « connecté ».
+    status: Mutex<HashMap<String, McpStatus>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpStatus {
+    pub ok: bool,
+    pub tools: usize,
+    pub latency_ms: u32,
+    pub error: String,
+    pub at: i64,
 }
 
 impl McpHub {
+    /// Note le résultat d'un échange (connexion, liste des outils, essai).
+    pub async fn record(&self, server: &str, r: std::result::Result<usize, String>, latency_ms: u32) {
+        let st = match r {
+            Ok(tools) => McpStatus { ok: true, tools, latency_ms, error: String::new(), at: chrono::Utc::now().timestamp_millis() },
+            Err(error) => McpStatus { ok: false, tools: 0, latency_ms, error, at: chrono::Utc::now().timestamp_millis() },
+        };
+        self.status.lock().await.insert(server.to_string(), st);
+    }
+
+    pub async fn status(&self, server: &str) -> Option<McpStatus> {
+        self.status.lock().await.get(server).cloned()
+    }
+
     pub async fn client(&self, server: &McpServer, vault: &Vault) -> Result<std::sync::Arc<McpClient>> {
         let mut c = self.clients.lock().await;
         if let Some(cl) = c.get(&server.name) {

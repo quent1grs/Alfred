@@ -91,6 +91,8 @@ pub struct Engine {
     pub gmail: Option<Arc<Gmail>>,
     pub bank: Option<Arc<Bank>>,
     pub weather: Option<Arc<Weather>>,
+    /// Recherche et lecture web (moteurs mis à jour à l'enregistrement des réglages).
+    pub web: Arc<akastan_connectors::web::Web>,
     pub reminders: Reminders,
     /// Sonnerie, report, suspension des alarmes.
     pub alarms: Arc<crate::alarms::Alarms>,
@@ -634,8 +636,9 @@ impl Engine {
         if let Some(b) = &bank {
             connectors.push(b.clone());
         }
-        // Internet : lecture de pages toujours ; recherche si une clé Brave est donnée
-        connectors.push(akastan_connectors::web::Web::new(http.clone(), vault.clone()));
+        // Internet : lecture de pages toujours ; recherche avec les moteurs des réglages
+        let web = akastan_connectors::web::Web::new(http.clone(), vault.clone(), settings.search.engines.clone());
+        connectors.push(web.clone());
         if !settings.markets.watchlist.is_empty() {
             connectors.push(akastan_connectors::markets::Markets::new(http.clone(), settings.markets.watchlist.clone(), settings.markets.alert_pct));
         }
@@ -702,6 +705,7 @@ impl Engine {
             hud,
             home,
             connectors,
+            web,
             gmail,
             bank,
             weather,
@@ -855,12 +859,21 @@ impl Engine {
         let servers: Vec<_> = self.settings.read().await.mcp.iter().filter(|m| m.enabled).cloned().collect();
         let mut out = Vec::new();
         for s in servers {
-            match self.mcp.client(&s, &self.vault).await {
-                Ok(c) => match c.list_tools().await {
-                    Ok(tools) => out.extend(tools.into_iter().map(|t| (s.name.clone(), t.name, t.description, t.schema))),
-                    Err(e) => tracing::warn!(serveur = %s.name, erreur = %e, "MCP"),
-                },
-                Err(e) => tracing::warn!(serveur = %s.name, erreur = %e, "MCP"),
+            let t0 = std::time::Instant::now();
+            let r = match self.mcp.client(&s, &self.vault).await {
+                Ok(c) => c.list_tools().await,
+                Err(e) => Err(e),
+            };
+            let ms = t0.elapsed().as_millis() as u32;
+            match r {
+                Ok(tools) => {
+                    self.mcp.record(&s.name, Ok(tools.len()), ms).await;
+                    out.extend(tools.into_iter().map(|t| (s.name.clone(), t.name, t.description, t.schema)));
+                }
+                Err(e) => {
+                    tracing::warn!(serveur = %s.name, erreur = %e, "MCP");
+                    self.mcp.record(&s.name, Err(e.to_string()), ms).await;
+                }
             }
         }
         *self.mcp_catalog.write().await = out;
@@ -1370,6 +1383,7 @@ impl Engine {
             HudEvent::SettingsSaved => {
                 if let Ok(s) = Settings::load(&self.settings_path) {
                     let changed = self.settings.read().await.mcp != s.mcp;
+                    self.web.set_engines(s.search.engines.clone());
                     *self.settings.write().await = s;
                     if changed {
                         self.refresh_mcp().await; // nouveaux outils dès la conversation suivante

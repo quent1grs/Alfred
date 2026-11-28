@@ -33,6 +33,137 @@ pub struct Settings {
     pub hud: Hud,
     pub markets: Markets,
     pub alarms: Alarms,
+    pub search: Search,
+}
+
+/// Moteurs de recherche web d'Alfred, essayés dans l'ordre (le suivant prend le relais si l'un échoue).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Search {
+    pub engines: Vec<SearchEngine>,
+}
+
+/// Un moteur de recherche décrit par son API : n'importe lequel (modèles prêts pour les plus courants).
+///
+/// `{q}` est remplacé par la requête (encodée pour l'adresse, échappée pour le corps JSON), `{key}` par la clé du
+/// coffre (`search:<id>`). Les champs de résultat sont des chemins pointés (`web.results`, `title`) ; un chemin
+/// qui traverse une liste en joint les valeurs (`extra_snippets.chunk`), et `a+b` concatène plusieurs champs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SearchEngine {
+    pub id: String,
+    pub label: String,
+    pub enabled: bool,
+    /// GET ou POST.
+    pub method: String,
+    /// Adresse avec `{q}` (et éventuellement `{key}`).
+    pub url: String,
+    /// Corps JSON d'un POST (avec `{q}`).
+    pub body: String,
+    /// En-tête d'authentification (vide : aucun, ou clé dans l'adresse) et sa valeur (« Bearer {key} »).
+    pub auth_header: String,
+    pub auth_value: String,
+    /// Le moteur demande une clé.
+    pub needs_key: bool,
+    /// Chemin de la liste de résultats, puis des champs de chaque résultat.
+    pub results: String,
+    pub title: String,
+    pub link: String,
+    pub snippet: String,
+    pub image: String,
+}
+
+impl Default for SearchEngine {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            enabled: true,
+            method: "GET".into(),
+            url: "https://".into(),
+            body: String::new(),
+            auth_header: String::new(),
+            auth_value: String::new(),
+            needs_key: false,
+            results: "results".into(),
+            title: "title".into(),
+            link: "url".into(),
+            snippet: "snippet".into(),
+            image: String::new(),
+        }
+    }
+}
+
+/// Modèles prêts : (identifiant, nom, aide).
+pub const SEARCH_PRESETS: [(&str, &str, &str); 9] = [
+    ("brave", "Brave Search", "Clé : api-dashboard.search.brave.com (offre gratuite)."),
+    ("staan", "Staan", "Index européen, données dans l'UE. Clé : staan.ai."),
+    ("searxng", "SearXNG", "Métamoteur libre, sur votre instance (format JSON activé) ; sans clé."),
+    ("tavily", "Tavily", "Recherche pensée pour les assistants. Clé : app.tavily.com."),
+    ("serper", "Google (Serper)", "Résultats Google. Clé : serper.dev."),
+    ("google", "Google (Programmable Search)", "Clé et identifiant de moteur (cx) : programmablesearchengine.google.com ; remplacez VOTRE_CX dans l'adresse."),
+    ("kagi", "Kagi", "Clé : kagi.com/settings?p=api."),
+    ("exa", "Exa", "Recherche sémantique. Clé : dashboard.exa.ai."),
+    ("custom", "Autre moteur", "Décrivez son API : adresse avec {q}, authentification, chemins des résultats."),
+];
+
+impl SearchEngine {
+    /// Moteur prêt à l'emploi (sauf « custom », à décrire).
+    pub fn preset(kind: &str) -> Self {
+        let label = SEARCH_PRESETS.iter().find(|p| p.0 == kind).map_or("Autre moteur", |p| p.1).to_string();
+        let base = Self { id: kind.to_string(), label, ..Self::default() };
+        let s = |v: &str| v.to_string();
+        match kind {
+            "brave" => Self { url: s("https://api.search.brave.com/res/v1/web/search?q={q}&count=6&search_lang=fr&country=FR&safesearch=moderate"), auth_header: s("X-Subscription-Token"), auth_value: s("{key}"), needs_key: true, results: s("web.results"), snippet: s("description"), image: s("thumbnail.src"), ..base },
+            "staan" => Self { url: s("https://api.staan.ai/v2/search/web?q={q}&market=fr-FR&extra_snippets=true&max_snippets=2"), auth_header: s("Authorization"), auth_value: s("Bearer {key}"), needs_key: true, results: s("web.results"), snippet: s("snippet+extra_snippets.chunk"), image: s("thumbnail.src"), ..base },
+            "searxng" => Self { url: s("https://searx.example.org/search?q={q}&format=json&language=fr"), results: s("results"), snippet: s("content"), image: s("thumbnail"), ..base },
+            "tavily" => Self { method: s("POST"), url: s("https://api.tavily.com/search"), body: s(r#"{"query":"{q}","max_results":6}"#), auth_header: s("Authorization"), auth_value: s("Bearer {key}"), needs_key: true, results: s("results"), snippet: s("content"), ..base },
+            "serper" => Self { method: s("POST"), url: s("https://google.serper.dev/search"), body: s(r#"{"q":"{q}","gl":"fr","hl":"fr","num":6}"#), auth_header: s("X-API-KEY"), auth_value: s("{key}"), needs_key: true, results: s("organic"), link: s("link"), image: s("imageUrl"), ..base },
+            "google" => Self { url: s("https://www.googleapis.com/customsearch/v1?key={key}&cx=VOTRE_CX&q={q}&num=6&hl=fr"), needs_key: true, results: s("items"), link: s("link"), image: s("pagemap.cse_image.src"), ..base },
+            "kagi" => Self { url: s("https://kagi.com/api/v0/search?q={q}&limit=6"), auth_header: s("Authorization"), auth_value: s("Bot {key}"), needs_key: true, results: s("data"), image: s("thumbnail.url"), ..base },
+            "exa" => Self { method: s("POST"), url: s("https://api.exa.ai/search"), body: s(r#"{"query":"{q}","numResults":6,"contents":{"highlights":true}}"#), auth_header: s("x-api-key"), auth_value: s("{key}"), needs_key: true, results: s("results"), snippet: s("highlights"), image: s("image"), ..base },
+            _ => Self { id: s("moteur"), ..base },
+        }
+    }
+
+    /// Nom du secret qui porte sa clé (les anciennes clés Brave et Staan restent valables).
+    pub fn key_name(&self) -> String {
+        match self.id.as_str() {
+            "brave" => crate::secrets::names::BRAVE_API_KEY.into(),
+            "staan" => crate::secrets::names::STAAN_API_KEY.into(),
+            id => format!("search:{id}"),
+        }
+    }
+
+    /// Adresse refusée : ni HTTPS ni la machine du noyau.
+    pub fn check(&self) -> std::result::Result<(), String> {
+        if !ID.is_match(&self.id) {
+            return Err(format!("identifiant de moteur invalide : {} (minuscules, chiffres, - ou _)", self.id));
+        }
+        let url = self.url.trim();
+        if !url.starts_with("https://") && !crate::llm::is_local_url(url) {
+            return Err(format!("{} : HTTPS obligatoire", self.label));
+        }
+        if url.contains('@') {
+            return Err(format!("{} : pas d'identifiants dans l'adresse", self.label));
+        }
+        if !url.contains("{q}") && !self.body.contains("{q}") {
+            return Err(format!("{} : {{q}} (la requête) doit figurer dans l'adresse ou le corps", self.label));
+        }
+        if !matches!(self.method.as_str(), "GET" | "POST") {
+            return Err(format!("{} : méthode GET ou POST", self.label));
+        }
+        if self.method == "POST" && !self.body.trim().is_empty() && serde_json::from_str::<serde_json::Value>(&self.body.replace("{q}", "x").replace("{key}", "x")).is_err() {
+            return Err(format!("{} : corps JSON invalide", self.label));
+        }
+        if !self.auth_header.is_empty() && !self.auth_header.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+            return Err(format!("{} : nom d'en-tête invalide", self.label));
+        }
+        if self.link.trim().is_empty() {
+            return Err(format!("{} : chemin de l'adresse des résultats manquant", self.label));
+        }
+        Ok(())
+    }
 }
 
 /// Rappels et alarmes : tout couper, suspendre jusqu'à une heure, sonnerie, report, copie dans Rappels d'Apple.
@@ -102,6 +233,7 @@ impl Default for Settings {
             antispam: AntiSpam::default(),
             hud: Hud::default(),
             markets: Markets::default(),
+            search: Search::default(),
             alarms: Alarms::default(),
         }
     }
@@ -623,6 +755,13 @@ impl Settings {
                         return bad(format!("{} : en-tête invalide {h}", m.name));
                     }
                 }
+            }
+        }
+        let mut engines = std::collections::HashSet::new();
+        for g in &self.search.engines {
+            g.check().map_err(Error::Config)?;
+            if !engines.insert(&g.id) {
+                return bad(format!("moteur de recherche en double : {}", g.id));
             }
         }
         if !self.general.update_url.is_empty() && !self.general.update_url.starts_with("https://") {

@@ -78,12 +78,27 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
         };
         checks.push(check("connecteurs", label, true, if st.ok { Health::Ok } else { Health::Down }, Some(st.latency_ms), if st.ok { format!("relevé {}", ago(st.at)) } else { format!("{} · {}", ago(st.at), st.error.chars().take(120).collect::<String>()) }));
     }
-    checks.push(check("connecteurs", "Internet", true, Health::Ok, None, if e.vault.has(names::STAAN_API_KEY) { "recherche (Staan, UE) et lecture de pages" } else if e.vault.has(names::BRAVE_API_KEY) { "recherche (Brave) et lecture de pages" } else { "lecture de pages seulement (aucune clé de recherche)" }));
+    {
+        let engines: Vec<String> = e.web.usable().into_iter().map(|g| g.label).collect();
+        let (health, lat, detail) = match e.web.last() {
+            _ if engines.is_empty() => (Health::Off, None, "lecture de pages seulement (aucun moteur de recherche)".to_string()),
+            Some(l) if l.ok => (Health::Ok, Some(l.latency_ms), format!("{} · dernière recherche {} ({})", engines.join(" puis "), ago(l.at), l.detail)),
+            Some(l) => (Health::Down, None, format!("{} · {}", ago(l.at), l.detail.chars().take(120).collect::<String>())),
+            None => (Health::Ok, None, format!("{} · pas encore de recherche", engines.join(" puis "))),
+        };
+        checks.push(check("connecteurs", "Internet", true, health, lat, detail));
+    }
     if e.connectors.is_empty() {
         checks.push(check("connecteurs", "Connecteurs", false, Health::Off, None, "aucun configuré"));
     }
     for m in s.mcp.iter() {
-        checks.push(check("connecteurs", &format!("MCP {}", m.name), true, if m.enabled { Health::Ok } else { Health::Off }, None, if m.enabled { "activé" } else { "désactivé" }));
+        let (health, lat, detail) = match (m.enabled, e.mcp.status(&m.name).await) {
+            (false, _) => (Health::Off, None, "désactivé".to_string()),
+            (true, Some(st)) if st.ok => (Health::Ok, Some(st.latency_ms), format!("{} outil(s) · {}", st.tools, ago(st.at))),
+            (true, Some(st)) => (Health::Down, None, format!("{} · {}", ago(st.at), st.error.chars().take(120).collect::<String>())),
+            (true, None) => (Health::Ok, None, "activé · lancé à la première utilisation".to_string()),
+        };
+        checks.push(check("connecteurs", &format!("MCP {}", m.name), true, health, lat, detail));
     }
 
     // téléphone
@@ -238,7 +253,7 @@ pub async fn try_need(hub: &Arc<Hub>, need: &str) -> Result<Response, String> {
             }
         }
         "internet" => {
-            let w = akastan_connectors::web::Web::new(akastan_connectors::http_client(), e.vault.clone());
+            let w = e.web.clone();
             let t0 = Instant::now();
             if w.can_search() {
                 match w.search("météo Lyon").await {
@@ -271,10 +286,20 @@ pub async fn try_need(hub: &Arc<Hub>, need: &str) -> Result<Response, String> {
                 c.list_tools().await
             })
             .await;
+            let ms = t0.elapsed().as_millis() as u32;
             match r {
-                Ok(Ok(tools)) => tried(true, t0.elapsed().as_millis(), format!("{} outil(s) : {}", tools.len(), tools.iter().take(4).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", "))),
-                Ok(Err(x)) => tried(false, 0, x.to_string()),
-                Err(_) => tried(false, 0, "pas de réponse en 30 s".into()),
+                Ok(Ok(tools)) => {
+                    e.mcp.record(name, Ok(tools.len()), ms).await;
+                    tried(true, t0.elapsed().as_millis(), format!("{} outil(s) : {}", tools.len(), tools.iter().take(4).map(|t| t.name.as_str()).collect::<Vec<_>>().join(", ")))
+                }
+                Ok(Err(x)) => {
+                    e.mcp.record(name, Err(x.to_string()), ms).await;
+                    tried(false, 0, x.to_string())
+                }
+                Err(_) => {
+                    e.mcp.record(name, Err("pas de réponse en 30 s".into()), ms).await;
+                    tried(false, 0, "pas de réponse en 30 s".into())
+                }
             }
         }
         other if other.starts_with("fournisseur:") => {
