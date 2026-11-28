@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use coreaudio::audio_unit::audio_format::LinearPcmFlags;
 use coreaudio::audio_unit::render_callback::{self, data};
 use coreaudio::audio_unit::{AudioUnit, Element, IOType, SampleFormat, Scope, StreamFormat};
-use objc2_audio_toolbox::{AUVoiceIOOtherAudioDuckingConfiguration, AUVoiceIOOtherAudioDuckingLevel, kAUVoiceIOProperty_OtherAudioDuckingConfiguration, kAudioOutputUnitProperty_EnableIO};
+use objc2_audio_toolbox::{AUVoiceIOOtherAudioDuckingConfiguration, AUVoiceIOOtherAudioDuckingLevel, kAUVoiceIOProperty_BypassVoiceProcessing, kAUVoiceIOProperty_OtherAudioDuckingConfiguration, kAudioOutputUnitProperty_EnableIO};
 use tokio::sync::mpsc;
 
 use super::{Buffer, RATE};
@@ -21,6 +21,26 @@ use crate::{Error, Result};
 const UNIT_RATE: u32 = 48_000;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Traitement voulu (conversation ouverte ou Alfred qui parle) : le traitement d'Apple coûte ≈ 20 % d'un cœur,
+/// il est court-circuité le reste du temps (l'écoute du mot « Alfred » n'en a pas besoin).
+static WANT: AtomicBool = AtomicBool::new(false);
+/// Depuis quand le traitement tourne (ms depuis 1970 ; 0 = court-circuité).
+static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// Demande (ou non) le traitement de la voix.
+pub fn want(on: bool) {
+    WANT.store(on, Ordering::Relaxed);
+}
+
+/// L'écho est réellement retiré : traitement actif depuis au moins une seconde (le temps qu'il s'adapte).
+pub fn cancelling() -> bool {
+    let since = SINCE.load(Ordering::Relaxed);
+    ACTIVE.load(Ordering::Relaxed) && since > 0 && now_ms().saturating_sub(since) >= 1000
+}
 static MIC: Mutex<Option<mpsc::UnboundedSender<Vec<f32>>>> = Mutex::new(None);
 
 /// L'annulation d'écho est en service.
@@ -84,8 +104,24 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
             Ok(mut unit) => {
                 ACTIVE.store(true, Ordering::Relaxed);
                 let _ = ready_tx.send(Ok(()));
+                let mut applied: Option<bool> = None;
                 while !stop.load(Ordering::Relaxed) {
-                    std::thread::park_timeout(std::time::Duration::from_millis(200));
+                    let want = WANT.load(Ordering::Relaxed);
+                    if applied != Some(want) {
+                        let bypass: u32 = if want { 0 } else { 1 };
+                        match unit.set_property(kAUVoiceIOProperty_BypassVoiceProcessing, Scope::Global, Element::Output, Some(&bypass)) {
+                            Ok(()) => {
+                                SINCE.store(if want { now_ms() } else { 0 }, Ordering::Relaxed);
+                                applied = Some(want);
+                                tracing::debug!(actif = want, "traitement de la voix");
+                            }
+                            Err(e) => {
+                                tracing::warn!(erreur = %e, "traitement de la voix : bascule refusée");
+                                applied = Some(want); // pas de nouvel essai en boucle
+                            }
+                        }
+                    }
+                    std::thread::park_timeout(std::time::Duration::from_millis(100));
                 }
                 ACTIVE.store(false, Ordering::Relaxed);
                 let _ = unit.stop();

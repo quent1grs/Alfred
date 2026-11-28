@@ -22,12 +22,28 @@ pub const RATE: u32 = 16_000;
 #[cfg(target_os = "macos")]
 mod vpio;
 
-/// Annulation d'écho du système en service : Alfred ne s'entend pas, Monsieur peut lui couper la parole.
+/// Annulation d'écho du système en service et adaptée : Alfred ne s'entend pas, Monsieur peut lui couper la parole.
 pub fn echo_cancelled() -> bool {
+    #[cfg(target_os = "macos")]
+    return vpio::cancelling();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+/// Annulation d'écho disponible sur cet appareil (Alfred Medic).
+pub fn echo_available() -> bool {
     #[cfg(target_os = "macos")]
     return vpio::active();
     #[cfg(not(target_os = "macos"))]
     false
+}
+
+/// Traitement de la voix voulu maintenant (conversation, ou Alfred qui parle) ; coûteux, coupé sinon.
+pub fn echo_processing(on: bool) {
+    #[cfg(target_os = "macos")]
+    vpio::want(on);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
 }
 
 /// Annulation d'écho voulue (`AKASTAN_AEC=0` la désactive, pour comparer).
@@ -299,7 +315,8 @@ mod echo_tests {
     #[ignore]
     async fn voice_processing_io() {
         let sp = Speaker::open(0.5).unwrap();
-        assert!(echo_cancelled(), "annulation d'écho active");
+        assert!(echo_available(), "annulation d'écho active");
+        echo_processing(true);
         let tone: Vec<f32> = (0..24_000).map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 24_000.0).sin() * 0.3).collect();
         sp.push(&tone, 24_000);
         let (_mic, mut rx) = Mic::open().unwrap();

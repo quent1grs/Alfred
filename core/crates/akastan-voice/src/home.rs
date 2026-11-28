@@ -333,6 +333,7 @@ impl Ears {
             }
             let _ = level(&block);
             let talking = self.speaker.pending_secs() > 0.05;
+            crate::audio::echo_processing(talking || *conversation.borrow());
             let barge_in = self.barge_in.load(std::sync::atomic::Ordering::Relaxed) || crate::audio::echo_cancelled();
             if talking && !barge_in {
                 seg.reset(); // sans annulation d'écho ni casque, Alfred s'entendrait lui-même
