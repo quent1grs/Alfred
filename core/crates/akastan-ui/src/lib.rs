@@ -126,6 +126,13 @@ impl Ui {
             _ => {}
         }
         let ui = matches!(cmd, HudCommand::Ui(_) | HudCommand::Clear | HudCommand::ClearTransient);
+        // Alfred déplace une carte : sa position l'emporte sur celle où Monsieur l'avait posée
+        if let HudCommand::Ui(akastan_core::ui::UiMessage::Place { surface_id, .. }) = &cmd {
+            let id = surface_id.clone();
+            self.hud_view.update(cx, |v, _| {
+                v.moved.remove(&id);
+            });
+        }
         self.hud_view.update(cx, |v, cx| {
             if v.state.apply(cmd) {
                 cx.notify();
@@ -162,7 +169,8 @@ impl Ui {
             let events = self.events.clone();
             let id = s.id.clone();
             let mut opts = overlay_options(b, Some(display.id()));
-            opts.is_movable = true; // Monsieur peut la déplacer
+            opts.is_movable = true; // Monsieur peut la déplacer et l'agrandir
+            opts.is_resizable = true;
             if let Ok(w) = cx.open_window(opts, |window, cx| {
                 native::make_floating(window);
                 cx.new(|_| SurfaceWindow::new(s, events))

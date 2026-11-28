@@ -591,6 +591,11 @@ pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyEleme
     let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 32.0 };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let content = r.node(root, "", 0);
+    // hauteur choisie par Alfred : le contenu défile au-delà
+    let content = match s.place.height {
+        Some(h) => div().id(SharedString::from(format!("defile-{}", s.id))).h(px(h - 30.0)).overflow_y_scroll().child(content).into_any_element(),
+        None => content,
+    };
     let frame = hud_view::glass()
         .w(px(s.place.width_or_default()))
         .max_w_full()
@@ -681,7 +686,7 @@ pub fn estimate_height(s: &Surface) -> f32 {
 pub fn window_bounds(s: &Surface, screen: Bounds<Pixels>) -> Bounds<Pixels> {
     let (sw, sh) = (f32::from(screen.size.width), f32::from(screen.size.height));
     let w = s.place.width_or_default().min(sw - 40.0);
-    let h = estimate_height(s).min(sh - 80.0);
+    let h = s.place.height.unwrap_or_else(|| estimate_height(s)).min(sh - 80.0);
     let (x, y) = match s.place.zone {
         Zone::Center | Zone::Full => ((sw - w) / 2.0, (sh - h) / 2.0),
         Zone::Top => ((sw - w) / 2.0, 80.0),

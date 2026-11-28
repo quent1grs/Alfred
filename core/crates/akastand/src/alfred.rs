@@ -58,9 +58,9 @@ fn card_from(v: &Value) -> Card {
 const COMPOSER: &str = "Ton écran : compose librement ce que tu montres à Monsieur sur le HUD, au format A2UI 1.0 (messages JSON). \
 Ce que tu trouves (recherche web, page lue, cours de bourse, trajet) s'affiche déjà tout seul : n'utilise cet outil que pour montrer autre chose, ou réorganiser l'écran. \
 Une surface = une liste plate de composants {id, component, …} avec une racine id \"root\", un modèle de données (dataModel) lié par {\"@path\": \"/chemin\"}, \
-et un placement hud {zone, largeur, importance, duree, garder}. Messages : createSurface {surfaceId, components, dataModel, hud} ; \
+et un placement hud {zone, largeur, hauteur, x, y, importance, duree, garder} (zone libre : x et y entre 0 et 1, coin haut-gauche ; au-delà de la hauteur, le contenu défile). Messages : createSurface {surfaceId, components, dataModel, hud} ; \
 updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct) ; \
-updatePlacement {surfaceId, hud} (déplacer, agrandir) ; deleteSurface {surfaceId}. \
+updatePlacement {surfaceId, hud} (déplacer, agrandir, rétrécir : « agrandis la carte », « mets-la en bas à gauche ») ; deleteSurface {surfaceId}. \
 Composants : Text {text, variant: h1|h2|h3|body|caption|label|emphasis|muted|mono} ; Row/Column {children: [ids] ou {path, componentId} pour répéter un gabarit sur une liste, justify, align} ; \
 List {children, direction} ; Card {child} ; Divider ; Icon {name: alarm|calendar|mail|check|warning|info|star|euro|weather|rain|phone|home|location|person|trending_up|trending_down} ; \
 Badge {text, tone: accent|green|orange|red|muted} ; Metric {value, unit, caption} (grand chiffre) ; Chart {points: [nombres], labels, threshold, height} (courbe) ; \

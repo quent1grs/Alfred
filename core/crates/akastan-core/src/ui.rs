@@ -104,6 +104,9 @@ pub struct Placement {
     /// Largeur en points (défaut selon la zone).
     #[serde(default)]
     pub width: Option<f32>,
+    /// Hauteur en points (défaut : celle du contenu) ; au-delà, le contenu défile.
+    #[serde(default)]
+    pub height: Option<f32>,
     #[serde(default)]
     pub importance: Importance,
     /// Durée d'affichage en secondes ; sans durée, jusqu'à la fin de la conversation.
@@ -120,6 +123,7 @@ impl Placement {
         self.x = f(self.x);
         self.y = f(self.y);
         self.width = self.width.filter(|w| w.is_finite()).map(|w| w.clamp(160.0, 1400.0));
+        self.height = self.height.filter(|h| h.is_finite()).map(|h| h.clamp(80.0, 1200.0));
         self.ttl = self.ttl.map(|t| t.clamp(1, 24 * 3600));
         self
     }
@@ -609,7 +613,7 @@ impl UiMessage {
     }
 }
 
-/// Placement du HUD depuis le JSON du modèle (`zone`, `x`, `y`, `largeur`/`width`, `importance`, `duree`/`ttl`,
+/// Placement du HUD depuis le JSON du modèle (`zone`, `x`, `y`, `largeur`/`width`, `hauteur`/`height`, `importance`, `duree`/`ttl`,
 /// `garder`/`keep`).
 pub fn placement(h: &Value) -> Placement {
     let num = |a: &str, b: &str| h[a].as_f64().or(h[b].as_f64());
@@ -618,6 +622,7 @@ pub fn placement(h: &Value) -> Placement {
         x: num("x", "x").unwrap_or(0.0) as f32,
         y: num("y", "y").unwrap_or(0.0) as f32,
         width: num("largeur", "width").map(|w| w as f32),
+        height: num("hauteur", "height").map(|h| h as f32),
         importance: h["importance"].as_str().map(Importance::parse).unwrap_or_default(),
         ttl: num("duree", "ttl").filter(|t| *t > 0.0).map(|t| t as u32),
         keep: h["garder"].as_bool().or(h["keep"].as_bool()).unwrap_or(false),
