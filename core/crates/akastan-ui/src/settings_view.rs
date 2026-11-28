@@ -473,6 +473,56 @@ impl SettingsWindow {
         self.dialog_base = Some((self.draft.clone(), self.pending_secrets.clone(), self.pending_deletes.clone()));
     }
 
+    /// Enregistre tout de suite une seule chose : `f` l'applique aux réglages enregistrés (et à l'état de départ de
+    /// la fenêtre ouverte, pour qu'« Annuler » ne la défasse pas), avec ces clés seulement.
+    fn save_part(&mut self, f: impl Fn(&mut Settings), secrets: &[String], deletes: &[String]) {
+        let mut next = self.settings.clone();
+        f(&mut next);
+        let sec: HashMap<String, String> = secrets.iter().filter_map(|n| self.pending_secrets.get(n).map(|v| (n.clone(), v.clone()))).collect();
+        let del: std::collections::HashSet<String> = deletes.iter().cloned().collect();
+        for k in sec.keys().chain(del.iter()) {
+            self.pending_secrets.remove(k);
+            self.pending_deletes.remove(k);
+        }
+        if let Err((sec, del)) = self.commit(next, sec.clone(), del.clone()) {
+            self.pending_secrets.extend(sec);
+            self.pending_deletes.extend(del);
+            return;
+        }
+        if let Some(b) = self.dialog_base.as_mut() {
+            f(&mut b.0);
+            for k in sec.keys().chain(del.iter()) {
+                b.1.remove(k);
+                b.2.remove(k);
+            }
+        }
+    }
+
+    /// Anciennes clés Staan / Brave vues comme des moteurs (tant qu'aucun moteur n'est enregistré).
+    fn legacy_engines(&self) -> Vec<SearchEngine> {
+        ["staan", "brave"].into_iter().map(SearchEngine::preset).filter(|e| self.secrets.contains(&e.key_name())).collect()
+    }
+
+    /// Moteur `id` enregistré tel qu'il est dans le brouillon (ou retiré s'il n'y est plus), dans l'ordre du
+    /// brouillon ; les autres moteurs gardent leur version enregistrée.
+    fn save_engine(&mut self, id: &str, deletes: &[String]) {
+        let order: Vec<String> = self.draft.search.engines.iter().map(|e| e.id.clone()).collect();
+        let eng = self.draft.search.engines.iter().find(|e| e.id == id).cloned();
+        let legacy = self.legacy_engines();
+        let key: Vec<String> = eng.iter().map(|e| e.key_name()).collect();
+        self.save_part(
+            move |s| {
+                if s.search.engines.is_empty() {
+                    s.search.engines = legacy.clone();
+                }
+                let saved = s.search.engines.clone();
+                s.search.engines = order.iter().filter_map(|i| if eng.as_ref().is_some_and(|e| &e.id == i) { eng.clone() } else { saved.iter().find(|x| &x.id == i).cloned() }).collect();
+            },
+            &key,
+            deletes,
+        );
+    }
+
     /// Envoie au noyau des réglages vérifiés et des clés ; en cas d'erreur, rend les clés non envoyées.
     #[allow(clippy::type_complexity)]
     fn commit(&mut self, next: Settings, secrets: HashMap<String, String>, deletes: std::collections::HashSet<String>) -> Result<(), (HashMap<String, String>, std::collections::HashSet<String>)> {
@@ -607,6 +657,7 @@ impl SettingsWindow {
             }
         };
         let result = test.as_ref().and_then(|t| self.tries.get(t).cloned());
+        let dialog_dirty = self.dialog_base.as_ref().is_none_or(|b| b.0 != self.draft || b.1 != self.pending_secrets || b.2 != self.pending_deletes);
         let header = div()
             .flex()
             .items_center()
@@ -661,11 +712,13 @@ impl SettingsWindow {
                 let color = if detail.ends_with('…') { c_muted() } else if ok { rgb(0x30d158) } else { c_danger() };
                 d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
             }))
-            .child(small_button("dlg-cancel", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.close_dialog(false);
-                cx.notify();
-            })))
-            .child(small_button("dlg-save", "Enregistrer", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .when(dialog_dirty, |d| {
+                d.child(small_button("dlg-cancel", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.close_dialog(false);
+                    cx.notify();
+                })))
+            })
+            .child(small_button("dlg-save", if dialog_dirty { "Tout enregistrer" } else { "Fermer" }, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.save_dialog();
                 if !this.toast.as_ref().is_some_and(|t| t.1) {
                     this.close_dialog(true);
@@ -776,7 +829,7 @@ impl SettingsWindow {
                         cx.notify();
                     })))
                     .child(small_button(SharedString::from(format!("clr-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.delete_secret(&d);
+                        this.save_part(|_| {}, &[], std::slice::from_ref(&d));
                         cx.notify();
                     }))),
             );
@@ -787,8 +840,14 @@ impl SettingsWindow {
         let cancel = name.clone();
         row(
             title,
-            if staged { "Prête : envoyée au coffre du noyau à l'enregistrement." } else { "Envoyée au coffre du noyau, jamais réaffichée." },
-            div().flex().items_center().gap(px(8.0)).child(div().w(px(220.0)).child(input)).when(replacing, |d| {
+            if staged { "Cliquez sur Enregistrer : elle part au coffre du noyau." } else { "Envoyée au coffre du noyau, jamais réaffichée." },
+            div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).when(staged, |d| {
+                let n = name.clone();
+                d.child(small_button(SharedString::from(format!("save-{name}")), "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.save_part(|_| {}, std::slice::from_ref(&n), &[]);
+                    cx.notify();
+                })))
+            }).when(replacing, |d| {
                 d.child(small_button(SharedString::from(format!("cancel-{name}")), "Annuler", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.open.remove(&format!("replace:{cancel}"));
                     this.pending_secrets.remove(&cancel);
@@ -862,6 +921,9 @@ impl SettingsWindow {
         for (i, e) in engines.iter().enumerate() {
             let enabled = e.enabled;
             let help = SEARCH_PRESETS.iter().find(|p| p.0 == e.id.split('-').next().unwrap_or_default()).map_or("", |p| p.2);
+            let saved = { let l = if self.settings.search.engines.is_empty() { self.legacy_engines() } else { self.settings.search.engines.clone() }; l.into_iter().find(|x| x.id == e.id) };
+            let changed = saved.as_ref() != Some(e) || self.pending_secrets.contains_key(&e.key_name());
+            let eid = e.id.clone();
             let head = div()
                 .flex()
                 .items_center()
@@ -870,13 +932,30 @@ impl SettingsWindow {
                 .py(px(10.0))
                 .child(div().text_size(px(12.0)).text_color(c_muted()).child(format!("{}.", i + 1)))
                 .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(e.label.clone())).child(div().text_size(px(11.0)).text_color(c_muted()).child(help.to_string())))
-                .child(toggle(SharedString::from(format!("eng-on-{i}")), enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let _ = this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { e.enabled = !enabled });
-                    cx.notify();
-                })))
+                .child({
+                    let id = eid.clone();
+                    let known = saved.is_some();
+                    toggle(SharedString::from(format!("eng-on-{i}")), enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let _ = this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { e.enabled = !enabled });
+                        if known {
+                            // activer / couper : enregistré tout de suite
+                            let (id, legacy) = (id.clone(), this.legacy_engines());
+                            this.save_part(move |s| {
+                                if s.search.engines.is_empty() {
+                                    s.search.engines = legacy.clone();
+                                }
+                                if let Some(e) = s.search.engines.iter_mut().find(|e| e.id == id) {
+                                    e.enabled = !enabled;
+                                }
+                            }, &[], &[]);
+                        }
+                        cx.notify();
+                    }))
+                })
                 .when(i > 0, |d| {
                     d.child(small_button(SharedString::from(format!("eng-up-{i}")), "↑", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let _ = this.edit(|s| s.search.engines.swap(i, i - 1));
+                        this.save_engine("", &[]); // l'ordre seul
                         this.fields.retain(|k, _| !k.starts_with("eng:"));
                         cx.notify();
                     })))
@@ -884,20 +963,30 @@ impl SettingsWindow {
                 .when(i + 1 < n, |d| {
                     d.child(small_button(SharedString::from(format!("eng-down-{i}")), "↓", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let _ = this.edit(|s| s.search.engines.swap(i, i + 1));
+                        this.save_engine("", &[]);
                         this.fields.retain(|k, _| !k.starts_with("eng:"));
                         cx.notify();
                     })))
                 })
-                .child(small_button(SharedString::from(format!("eng-rm-{i}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(e) = this.draft.search.engines.get(i).cloned() {
-                        this.delete_secret(&e.key_name());
-                    }
-                    let _ = this.edit(|s| {
-                        s.search.engines.remove(i);
-                    });
-                    this.fields.retain(|k, _| !k.starts_with("eng:"));
-                    cx.notify();
-                })))
+                .child(if changed {
+                    let id = eid.clone();
+                    small_button(SharedString::from(format!("eng-save-{i}")), "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.save_engine(&id, &[]);
+                        cx.notify();
+                    })).into_any_element()
+                } else {
+                    pill("✓ Enregistré", rgb(0x30d158))
+                })
+                .child({
+                    let id = eid.clone();
+                    small_button(SharedString::from(format!("eng-rm-{i}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let key = this.draft.search.engines.iter().find(|e| e.id == id).map(|e| e.key_name());
+                        let _ = this.edit(|s| s.search.engines.retain(|e| e.id != id));
+                        this.save_engine(&id, key.as_slice());
+                        this.fields.retain(|k, _| !k.starts_with("eng:"));
+                        cx.notify();
+                    }))
+                })
                 .into_any_element();
             let mut rows = vec![head];
             let custom = e.id.starts_with("moteur") || e.id.starts_with("custom");
