@@ -418,32 +418,90 @@ impl SettingsWindow {
         self.draft != self.settings || !self.pending_secrets.is_empty() || !self.pending_deletes.is_empty()
     }
 
-    /// « Enregistrer » : vérifie le brouillon, l'envoie au noyau avec les secrets.
+    /// « Enregistrer » (en-tête) : vérifie tout le brouillon, l'envoie au noyau avec les secrets.
     fn save(&mut self) {
-        if let Err(e) = self.draft.validate() {
-            self.toast = Some((e.to_string(), true));
+        let next = self.draft.clone();
+        let secrets = std::mem::take(&mut self.pending_secrets);
+        let deletes = std::mem::take(&mut self.pending_deletes);
+        if let Err((secrets, deletes)) = self.commit(next, secrets, deletes) {
+            self.pending_secrets = secrets;
+            self.pending_deletes = deletes;
             return;
+        }
+        self.open.retain(|k| !k.starts_with("replace:"));
+    }
+
+    /// « Enregistrer » d'une fenêtre de service : seulement ce service (ses réglages et ses clés) ; le reste du
+    /// brouillon attend son propre enregistrement.
+    fn save_dialog(&mut self) {
+        let Some(d) = self.dialog.clone() else { return self.save() };
+        let (_, base_secrets, base_deletes) = self.dialog_base.clone().unwrap_or_default();
+        let mut next = self.settings.clone();
+        let from = &self.draft;
+        match &d {
+            Dialog::Service("gmail") => next.mail = from.mail.clone(),
+            Dialog::Service("agenda") => next.calendar = from.calendar.clone(),
+            Dialog::Service("banque") => {
+                next.bank = from.bank.clone();
+                next.finance = from.finance.clone();
+            }
+            Dialog::Service("internet") => next.search = from.search.clone(),
+            Dialog::Service("marches") => next.markets = from.markets.clone(),
+            Dialog::Service("github") => next.github = from.github.clone(),
+            Dialog::Service(_) => {}
+            Dialog::Provider(_) => {
+                next.providers = from.providers.clone();
+                next.brain = from.brain.clone();
+            }
+            Dialog::Mcp(_) => next.mcp = from.mcp.clone(),
+        }
+        // clés saisies ou retirées dans cette fenêtre
+        let secrets: HashMap<String, String> = self.pending_secrets.iter().filter(|(k, v)| base_secrets.get(*k) != Some(*v)).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let deletes: std::collections::HashSet<String> = self.pending_deletes.difference(&base_deletes).cloned().collect();
+        for k in secrets.keys() {
+            self.pending_secrets.remove(k);
+        }
+        for k in &deletes {
+            self.pending_deletes.remove(k);
+        }
+        if let Err((secrets, deletes)) = self.commit(next, secrets, deletes) {
+            self.pending_secrets.extend(secrets);
+            self.pending_deletes.extend(deletes);
+            return;
+        }
+        // la fenêtre repart de ce qui vient d'être enregistré
+        self.dialog_base = Some((self.draft.clone(), self.pending_secrets.clone(), self.pending_deletes.clone()));
+    }
+
+    /// Envoie au noyau des réglages vérifiés et des clés ; en cas d'erreur, rend les clés non envoyées.
+    #[allow(clippy::type_complexity)]
+    fn commit(&mut self, next: Settings, secrets: HashMap<String, String>, deletes: std::collections::HashSet<String>) -> Result<(), (HashMap<String, String>, std::collections::HashSet<String>)> {
+        if let Err(e) = next.validate() {
+            self.toast = Some((e.to_string(), true));
+            return Err((secrets, deletes));
         }
         let services = |s: &Settings| (s.mail.clone(), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
         let service_secret = |n: &str| [names::GMAIL_APP_PASSWORD, names::CALENDAR_ICS_URL, names::GOCARDLESS_SECRET_ID, names::GOCARDLESS_SECRET_KEY, names::GITHUB_TOKEN].contains(&n);
-        let restart = services(&self.draft) != services(&self.settings) || self.pending_secrets.keys().chain(self.pending_deletes.iter()).any(|n| service_secret(n));
-        if self.draft != self.settings {
-            self.send(Request::PutSettings { settings: Box::new(self.draft.clone()) });
+        let restart = services(&next) != services(&self.settings) || secrets.keys().chain(deletes.iter()).any(|n| service_secret(n));
+        if next != self.settings {
+            self.send(Request::PutSettings { settings: Box::new(next.clone()) });
         }
-        for (name, value) in std::mem::take(&mut self.pending_secrets) {
+        for (name, value) in secrets {
+            self.open.remove(&format!("replace:{name}"));
+            self.fields.remove(&format!("secret:{name}"));
             self.send(Request::SetSecret { name: name.clone(), value });
             self.secrets.insert(name);
         }
-        for name in std::mem::take(&mut self.pending_deletes) {
+        for name in deletes {
             self.send(Request::DeleteSecret { name: name.clone() });
             self.secrets.remove(&name);
         }
-        self.settings = self.draft.clone();
+        self.settings = next;
         self.needs_restart |= restart;
-        self.open.retain(|k| !k.starts_with("replace:"));
         self.toast = None;
         self.saved_at = Some(std::time::Instant::now());
         self.medic = None;
+        Ok(())
     }
 
     fn open_dialog(&mut self, d: Dialog) {
@@ -588,15 +646,10 @@ impl SettingsWindow {
                 d.child(small_button("dlg-test", "Tester", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     // l'essai porte sur ce qui est enregistré : on enregistre d'abord
                     if this.dirty() {
-                        this.save();
+                        this.save_dialog();
                         if this.toast.as_ref().is_some_and(|t| t.1) {
                             cx.notify();
                             return;
-                        }
-                        if let Some(b) = this.dialog_base.as_mut() {
-                            b.0 = this.draft.clone();
-                            b.1.clear();
-                            b.2.clear();
                         }
                     }
                     this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
@@ -613,7 +666,7 @@ impl SettingsWindow {
                 cx.notify();
             })))
             .child(small_button("dlg-save", "Enregistrer", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.save();
+                this.save_dialog();
                 if !this.toast.as_ref().is_some_and(|t| t.1) {
                     this.close_dialog(true);
                 }
