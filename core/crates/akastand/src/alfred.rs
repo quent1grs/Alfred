@@ -61,6 +61,7 @@ Une surface = une liste plate de composants {id, component, …} avec une racine
 et un placement hud {zone, largeur, hauteur, x, y, importance, duree, garder} (zone libre : x et y entre 0 et 1, coin haut-gauche ; au-delà de la hauteur, le contenu défile). Messages : createSurface {surfaceId, components, dataModel, hud} ; \
 updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct) ; \
 updatePlacement {surfaceId, hud} (déplacer, agrandir, rétrécir : « agrandis la carte », « mets-la en bas à gauche ») ; deleteSurface {surfaceId}. \
+Mini-outil (instantané, sans toi) : ajoute à createSurface un « script » Rhai ; un bouton d'action {\"event\": {\"name\": \"local.f\", \"context\": {…}}} appelle fn f(data, ctx) du script, qui rend le dataModel modifié, affiché aussitôt (ex. fn plus(data, ctx) { data.n += 1; data }). Sans réseau ni fichiers. \
 Composants : Text {text, variant: h1|h2|h3|body|caption|label|emphasis|muted|mono} ; Row/Column {children: [ids] ou {path, componentId} pour répéter un gabarit sur une liste, justify, align} ; \
 List {children, direction} ; Card {child} ; Divider ; Icon {name: alarm|calendar|mail|check|warning|info|star|euro|weather|rain|phone|home|location|person|trending_up|trending_down} ; \
 Badge {text, tone: accent|green|orange|red|muted} ; Metric {value, unit, caption} (grand chiffre) ; Chart {points: [nombres], labels, threshold, height} (courbe) ; \
@@ -85,6 +86,21 @@ fn compose(h: &UnboundedSender<HudCommand>, v: &Value) -> Value {
     for (i, m) in v["messages"].as_array().into_iter().flatten().take(24).enumerate() {
         match UiMessage::from_a2ui(m) {
             Ok(msg) => {
+                // mini-outil : un script Rhai pour les boutons « local.* », exécuté sur place
+                if let UiMessage::Create { surface } = &msg {
+                    let script = m["createSurface"]["script"].as_str().or(m["script"].as_str());
+                    match script {
+                        Some(code) => {
+                            if let Err(e) = crate::widgets::WIDGETS.install(&surface.id, code, m["createSurface"]["dataModel"].clone()) {
+                                problems.push(format!("message {i} : {e}"));
+                            }
+                        }
+                        None => crate::widgets::WIDGETS.remove(&surface.id),
+                    }
+                }
+                if let UiMessage::Delete { surface_id } = &msg {
+                    crate::widgets::WIDGETS.remove(surface_id);
+                }
                 if let UiMessage::Create { surface } = &msg {
                     if surface.component("root").is_none() {
                         problems.push(format!("message {i} : pas de composant « root »"));

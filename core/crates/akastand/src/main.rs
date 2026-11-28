@@ -16,6 +16,7 @@ mod devices;
 mod engine;
 mod fastpath;
 mod files;
+mod widgets;
 mod hub;
 mod medic;
 mod ollama;

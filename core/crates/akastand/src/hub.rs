@@ -218,6 +218,17 @@ impl Hub {
             HudEvent::Hush => {
                 let _ = self.home.send(HomeCommand::Hush);
             }
+            HudEvent::Action { surface, name, context, .. } if name.starts_with("local.") && crate::widgets::WIDGETS.has(&surface) => {
+                // mini-outil : son script répond sur place, sans le cerveau
+                match crate::widgets::WIDGETS.run(&surface, &name, &context) {
+                    Ok(updates) => {
+                        for u in updates {
+                            let _ = self.engine.hud.send(akastan_core::hud::HudCommand::Ui(u));
+                        }
+                    }
+                    Err(e) => tracing::warn!(surface = %surface, erreur = %e, "mini-outil"),
+                }
+            }
             HudEvent::Action { surface, component, name, context } if !name.starts_with("akastan.") => {
                 self.take_floor(id);
                 let speak = !matches!(name.as_str(), "basculer" | "ouvrir");

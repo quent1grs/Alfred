@@ -92,7 +92,7 @@ fn fail(msg: impl Into<String>) -> Box<EvalAltResult> {
 }
 
 /// Le moteur du bac à sable (sans les fonctions d'outils).
-fn sandbox() -> Engine {
+pub(crate) fn sandbox() -> Engine {
     let mut e = Engine::new();
     e.set_max_operations(500_000);
     e.set_max_call_levels(32);
