@@ -105,6 +105,8 @@ pub enum Request {
     McpOauthFinish { name: String, state: String, code: String, iss: Option<String> },
     /// Oublie la clé ou les jetons d'un serveur.
     McpSignOut { name: String },
+    /// Outils d'un serveur MCP (pour choisir ceux qui marchent sans validation).
+    McpTools { name: String },
 }
 
 /// Noyau → client.
@@ -143,6 +145,16 @@ pub enum Response {
     McpDetected { name: String, mode: String, detail: String },
     McpAuthSet { name: String, auth: akastan_core::settings::McpAuth },
     McpOauthUrl { name: String, url: String },
+    McpTools { name: String, tools: Vec<McpToolInfo> },
+}
+
+/// Un outil d'un serveur MCP, pour les réglages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpToolInfo {
+    pub name: String,
+    pub description: String,
+    /// Déclaré en lecture seule par le serveur.
+    pub read_only: bool,
 }
 
 /// Une veille, pour la page des réglages.

@@ -279,6 +279,17 @@ impl Core {
                 e.mcp.forget(&name).await;
                 Response::McpAuthSet { name, auth: akastan_core::settings::McpAuth::Oauth }
             }
+            Request::McpTools { name } => {
+                let ro = e.mcp_read_only.read().await.clone();
+                let mut tools: Vec<akastan_link::proto::McpToolInfo> = e.mcp_catalog.read().await.iter().filter(|t| t.0 == name).map(|t| akastan_link::proto::McpToolInfo { name: t.1.clone(), description: t.2.chars().take(160).collect(), read_only: ro.contains(&(t.0.clone(), t.1.clone())) }).collect();
+                if tools.is_empty() {
+                    // serveur pas encore au catalogue (ajouté, désactivé) : on le joint
+                    let server = e.settings.read().await.mcp.iter().find(|m| m.name == name).cloned().ok_or("serveur inconnu (enregistrez d'abord)")?;
+                    let c = tokio::time::timeout(std::time::Duration::from_secs(30), async { akastan_brain::mcp::McpClient::connect(&server, &e.vault).await?.list_tools().await }).await.map_err(|_| "pas de réponse en 30 s".to_string())?.map_err(|x| err(&x))?;
+                    tools = c.into_iter().map(|t| akastan_link::proto::McpToolInfo { name: t.name, description: t.description.chars().take(160).collect(), read_only: t.read_only }).collect();
+                }
+                Response::McpTools { name, tools }
+            }
             Request::McpSignOut { name } => {
                 for n in [akastan_brain::mcp_auth::key_name(&name), akastan_brain::mcp_auth::oauth_name(&name)] {
                     validate_secret_name(&n)?;

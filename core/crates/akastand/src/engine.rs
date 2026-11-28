@@ -101,6 +101,8 @@ pub struct Engine {
     pub watch_changed: Arc<tokio::sync::Notify>,
     pub mcp: Arc<McpHub>,
     pub mcp_catalog: McpCatalog,
+    /// Outils MCP que leur serveur déclare en lecture seule (serveur, outil).
+    pub mcp_read_only: RwLock<std::collections::HashSet<(String, String)>>,
     pub phone: Arc<crate::phone::Phone>,
     pub ollama: crate::ollama::OnDemand,
     pub notes: Notes,
@@ -715,6 +717,7 @@ impl Engine {
             watch_changed,
             mcp,
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
+            mcp_read_only: RwLock::new(Default::default()),
             phone,
             ollama: crate::ollama::OnDemand::new(&local.base_url),
             notes,
@@ -860,7 +863,6 @@ impl Engine {
         let s = self.settings.read().await;
         crate::code_mode::McpView {
             tools: self.mcp_catalog.read().await.clone(),
-            code_mode: s.brain.mcp_code_mode,
             autonomous: s.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect(),
         }
     }
@@ -868,6 +870,7 @@ impl Engine {
     async fn refresh_mcp(&self) {
         let servers: Vec<_> = self.settings.read().await.mcp.iter().filter(|m| m.enabled).cloned().collect();
         let mut out = Vec::new();
+        let mut read_only = std::collections::HashSet::new();
         for s in servers {
             let t0 = std::time::Instant::now();
             let r = match self.mcp.client(&s, &self.vault).await {
@@ -878,6 +881,8 @@ impl Engine {
             match r {
                 Ok(tools) => {
                     self.mcp.record(&s.name, Ok(tools.len()), ms).await;
+                    tracing::info!(serveur = %s.name, outils = tools.len(), "MCP prêt");
+                    read_only.extend(tools.iter().filter(|t| t.read_only).map(|t| (s.name.clone(), t.name.clone())));
                     out.extend(tools.into_iter().map(|t| (s.name.clone(), t.name, t.description, t.schema)));
                 }
                 Err(e) => {
@@ -887,6 +892,7 @@ impl Engine {
             }
         }
         *self.mcp_catalog.write().await = out;
+        *self.mcp_read_only.write().await = read_only;
         self.mcp.close().await; // les serveurs ne tournent pas pour rien (relancés à l'appel)
     }
 

@@ -247,6 +247,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         }));
     }
     // actions enregistrées (connecteurs, tâches, rappels)
+    let has_mcp = !mcp.tools.is_empty();
     for spec in actions.registry().tools() {
         let name = akastan_core::actions::Registry::decode_tool_name(&spec.name);
         if name == "mcp.call" {
@@ -267,6 +268,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                         }
                         out
                     }
+                    Err(e) if n == "web.chercher" && has_mcp => json!({"erreur": e.to_string(), "conseil": "cherche avec un serveur MCP de recherche (vois mcp__chercher)"}),
                     Err(e) => json!({"erreur": e.to_string()}),
                 }
             }
@@ -280,16 +282,18 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             Err(e) => json!({"erreur": e.to_string()}),
         }
     };
-    if mcp.code_mode && !mcp.tools.is_empty() {
+    // Code Mode toujours : le cerveau ne voit jamais les outils un par un
+    if !mcp.tools.is_empty() {
         use crate::code_mode::{CALL_DESC, EXEC_DESC, SEARCH_DESC};
+        let catalog = crate::code_mode::summary(&mcp);
         let view = mcp.clone();
-        tools.push(Tool::new("mcp__chercher", SEARCH_DESC, json!({"type": "object", "properties": {"requete": {"type": "string", "description": "mots-clés ; vide : tous les outils"}}}), move |v, _| {
+        tools.push(Tool::new("mcp__chercher", &format!("{SEARCH_DESC} {catalog}"), json!({"type": "object", "properties": {"requete": {"type": "string", "description": "mots-clés ; vide : tous les outils"}}}), move |v, _| {
             let r = crate::code_mode::search(&view, v["requete"].as_str().unwrap_or_default());
             async move { r }
         }));
         let (a, view) = (actions.clone(), mcp.clone());
         tools.push(
-            Tool::new("mcp__executer", EXEC_DESC, json!({"type": "object", "required": ["script"], "properties": {"script": {"type": "string"}}}), move |v, ctx| {
+            Tool::new("mcp__executer", &format!("{EXEC_DESC} {catalog}"), json!({"type": "object", "required": ["script"], "properties": {"script": {"type": "string"}}}), move |v, ctx| {
                 let (a, view) = (a.clone(), view.clone());
                 async move { crate::code_mode::execute(a, view, v["script"].as_str().unwrap_or_default().to_string(), ctx.tainted).await }
             })
@@ -303,19 +307,6 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             })
             .tainting(),
         );
-    } else {
-        for (server, tool, description, schema) in mcp.tools {
-            let a = actions.clone();
-            let (s2, t2) = (server.clone(), tool.clone());
-            let name: String = format!("{server}__{tool}").chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-').take(64).collect();
-            tools.push(
-                Tool::new(&name, &format!("[{server}] {description}"), schema, move |v, ctx| {
-                    let (a, s2, t2) = (a.clone(), s2.clone(), t2.clone());
-                    call_mcp(a, s2, t2, v, ctx.tainted)
-                })
-                .tainting(),
-            );
-        }
     }
     ToolBox::new(tools)
 }

@@ -25,7 +25,6 @@ pub type Tools = Vec<Tool>;
 #[derive(Clone, Default)]
 pub struct McpView {
     pub tools: Tools,
-    pub code_mode: bool,
     /// Outils autonomes par serveur (les autres demandent l'accord).
     pub autonomous: HashMap<String, Vec<String>>,
 }
@@ -48,6 +47,20 @@ Syntaxe Rhai : `let x = 1;` `if x > 1 { } else { }` `for v in liste { }` objets 
 La dernière expression (sans point-virgule) est le résultat. Pas de réseau ni de fichiers ; 20 appels d'outils et 30 s au plus. Un outil qui demande l'accord de Monsieur passe par mcp__appeler. En cas d'erreur, corrige le script et relance.";
 
 pub const CALL_DESC: &str = "Appeler un outil MCP directement (obligatoire pour ceux qui demandent l'accord de Monsieur : il est préparé puis validé par lui).";
+
+/// Serveurs et outils connectés, en une ligne (le cerveau sait ainsi ce qui existe sans tout voir).
+pub fn summary(view: &McpView) -> String {
+    let mut servers: Vec<&str> = view.tools.iter().map(|t| t.0.as_str()).collect();
+    servers.dedup();
+    let parts: Vec<String> = servers
+        .iter()
+        .map(|s| {
+            let names: Vec<String> = view.tools.iter().filter(|t| t.0 == *s).take(12).map(|t| if view.is_autonomous(s, &t.1) { t.1.clone() } else { format!("{}*", t.1) }).collect();
+            format!("{s} : {}", names.join(", "))
+        })
+        .collect();
+    format!("Serveurs connectés — {} (* : demande l'accord).", parts.join(" ; "))
+}
 
 /// Outils qui répondent à la requête (mots cherchés dans le nom et la description).
 pub fn search(view: &McpView, query: &str) -> Value {
@@ -183,7 +196,6 @@ mod tests {
                 ("notion".into(), "search".into(), "Chercher des pages Notion".into(), json!({"type": "object", "properties": {"query": {"type": "string"}}})),
                 ("notion".into(), "create_page".into(), "Créer une page".into(), json!({"type": "object"})),
             ],
-            code_mode: true,
             autonomous: HashMap::from([("notion".to_string(), vec!["search".to_string()])]),
         }
     }

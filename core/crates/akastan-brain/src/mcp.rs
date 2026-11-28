@@ -41,6 +41,8 @@ pub struct RemoteTool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    /// Le serveur le déclare en lecture seule (`annotations.readOnlyHint`) : une indication, pas une garantie.
+    pub read_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -169,7 +171,7 @@ impl McpClient {
                 if !hp.is_empty() {
                     headers.insert(name.clone(), hp);
                 }
-                out.push(RemoteTool { name, description: t["description"].as_str().unwrap_or_default().chars().take(500).collect(), schema });
+                out.push(RemoteTool { name, description: t["description"].as_str().unwrap_or_default().chars().take(500).collect(), schema, read_only: t["annotations"]["readOnlyHint"].as_bool() == Some(true) });
             }
             cursor = r["nextCursor"].as_str().map(String::from);
             if cursor.is_none() {

@@ -257,6 +257,8 @@ pub struct SettingsWindow {
     mcp_detect: HashMap<String, (String, String)>,
     mcp_busy: std::collections::HashSet<String>,
     mcp_keys: HashMap<String, String>,
+    /// Outils de chaque serveur MCP (demandés une fois à l'ouverture de sa fenêtre).
+    mcp_tools: HashMap<String, Vec<akastan_link::proto::McpToolInfo>>,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
     /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
@@ -334,6 +336,7 @@ impl SettingsWindow {
             mcp_detect: HashMap::new(),
             mcp_busy: Default::default(),
             mcp_keys: HashMap::new(),
+            mcp_tools: HashMap::new(),
             local,
             open: Default::default(),
             saved_at: None,
@@ -389,8 +392,13 @@ impl SettingsWindow {
                 self.mcp_keys.remove(&name);
                 self.fields.remove(&format!("mcpkey:{name}"));
                 self.set_mcp_auth(&name, auth);
+                self.mcp_tools.remove(&name);
             }
             Ok(Response::McpOauthUrl { url, .. }) => crate::tiles::open_url(&url),
+            Ok(Response::McpTools { name, tools }) => {
+                self.mcp_busy.remove(&format!("tools:{name}"));
+                self.mcp_tools.insert(name, tools);
+            }
             Ok(Response::Tried { ok, latency_ms, detail }) => {
                 if let Some(n) = try_need {
                     self.tries.insert(n, (ok, latency_ms, detail));
@@ -591,6 +599,80 @@ impl SettingsWindow {
         });
         self.mcp_busy.insert(name.clone());
         self.send(Request::McpOauthStart { name, url, port });
+    }
+
+    /// Outils d'un serveur : un interrupteur « sans validation » chacun (enregistré aussitôt).
+    fn mcp_tool_rows(&mut self, m: &McpServer, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let saved = self.settings.mcp.iter().any(|x| x.name == m.name);
+        let ready = !matches!((&m.transport, &m.auth), (McpTransport::Http { .. }, McpAuth::Auto));
+        let Some(tools) = self.mcp_tools.get(&m.name).cloned() else {
+            let ask = format!("tools:{}", m.name);
+            if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) {
+                self.mcp_busy.insert(ask);
+                self.send(Request::McpTools { name: m.name.clone() });
+            }
+            return None;
+        };
+        let name = m.name.clone();
+        let mut rows = Vec::new();
+        let ro: Vec<String> = tools.iter().filter(|t| t.read_only).map(|t| t.name.clone()).collect();
+        if !ro.is_empty() {
+            let n = name.clone();
+            rows.push(row(
+                "Outils en lecture seule",
+                "Déclarés comme tels par le serveur : les autoriser sans validation.",
+                small_button(SharedString::from(format!("ro-{name}")), "Autoriser", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let ro = ro.clone();
+                    this.set_mcp_autonomous(&n, move |list| {
+                        for t in &ro {
+                            if !list.contains(t) {
+                                list.push(t.clone());
+                            }
+                        }
+                    });
+                    cx.notify();
+                })),
+            ));
+        }
+        for (k, t) in tools.iter().enumerate() {
+            let on = m.autonomous_tools.contains(&t.name);
+            let (n, tn) = (name.clone(), t.name.clone());
+            let caption = format!("{}{}", if t.read_only { "Lecture seule. " } else { "" }, t.description);
+            rows.push(row(
+                &t.name,
+                &caption,
+                div().flex().items_center().gap(px(8.0)).child(div().text_size(px(11.0)).text_color(c_muted()).child(if on { "sans validation" } else { "avec votre accord" })).child(toggle(SharedString::from(format!("tool-{name}-{k}")), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let tn = tn.clone();
+                    this.set_mcp_autonomous(&n, move |list| {
+                        if on {
+                            list.retain(|x| *x != tn);
+                        } else if !list.contains(&tn) {
+                            list.push(tn.clone());
+                        }
+                    });
+                    cx.notify();
+                }))),
+            ));
+        }
+        Some(group(Some("Outils"), rows, Some("Un outil « avec votre accord » est préparé par Alfred puis attend votre feu vert.")))
+    }
+
+    /// Change la liste des outils autonomes d'un serveur et l'enregistre tout de suite.
+    fn set_mcp_autonomous(&mut self, name: &str, f: impl Fn(&mut Vec<String>) + 'static) {
+        if let Some(m) = self.draft.mcp.iter_mut().find(|m| m.name == name) {
+            f(&mut m.autonomous_tools);
+        }
+        let n = name.to_string();
+        self.save_part(
+            move |s| {
+                if let Some(m) = s.mcp.iter_mut().find(|m| m.name == n) {
+                    f(&mut m.autonomous_tools);
+                }
+            },
+            &[],
+            &[],
+        );
+        self.fields.retain(|k, _| !k.ends_with(":auto"));
     }
 
     /// Rangée « Connexion » d'un serveur distant : détectée d'après l'adresse, puis une clé ou « Se connecter ».
@@ -1684,7 +1766,8 @@ impl SettingsWindow {
             div().w(px(240.0)).child(self.input(&key("auto"), &m.autonomous_tools.join(", "), "search, …", false, c, window, cx)),
         ));
         let adv = self.advanced(&format!("mcp-{i}"), adv, cx);
-        let g = div().flex().flex_col().gap(px(6.0)).child(group(None, rows, None)).child(adv).into_any_element();
+        let tools = self.mcp_tool_rows(m, cx);
+        let g = div().flex().flex_col().gap(px(6.0)).child(group(None, rows, None)).when_some(tools, |d, t| d.child(t)).child(adv).into_any_element();
         if self.focus == m.name {
             div().rounded(px(12.0)).border(px(2.0)).border_color(c_accent()).child(g).into_any_element()
         } else {
