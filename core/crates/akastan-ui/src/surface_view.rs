@@ -708,23 +708,13 @@ pub struct SurfaceWindow {
     drag: Option<(Option<f32>, f32)>,
     /// Bouton appuyé ici (déplacement de la fenêtre au-delà de quelques pixels).
     press: Option<gpui_kit::Point<Pixels>>,
+    quiet_until: std::time::Instant,
+    last_swipe: std::time::Instant,
 }
 
 impl SurfaceWindow {
     pub fn new(surface: Surface, events: UnboundedSender<HudEvent>) -> Self {
-        Self { surface, events, drag: None, press: None }
-    }
-
-    /// Fin du glissé à deux doigts : la carte part si on l'a poussée assez loin vers l'extérieur de l'écran.
-    fn release(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if let Some((_, dx)) = self.drag.take() {
-            let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
-            let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
-            if dx * hud_view::outward(card, f32::from(screen.size.width)) > hud_view::SWIPE {
-                let _ = self.events.send(HudEvent::Gesture { surface: self.surface.id.clone(), gesture: "dismiss".into() });
-            }
-        }
-        cx.notify();
+        Self { surface, events, drag: None, press: None, quiet_until: std::time::Instant::now(), last_swipe: std::time::Instant::now() }
     }
 }
 
@@ -747,18 +737,34 @@ impl Render for SurfaceWindow {
             .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
                 let d = ev.delta.pixel_delta(window.line_height());
                 let (x, y) = (f32::from(d.x), f32::from(d.y));
-                match ev.touch_phase {
-                    gpui_kit::TouchPhase::Ended => this.release(window, cx),
-                    _ if x.abs() > y.abs() || this.drag.is_some() => {
-                        let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
-                        let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
-                        let out = hud_view::outward(card, f32::from(screen.size.width));
-                        let g = this.drag.get_or_insert((None, 0.0));
-                        g.1 += if x * out < 0.0 { x * 0.25 } else { x };
-                        cx.notify();
-                    }
-                    _ => {}
+                let now = std::time::Instant::now();
+                if now < this.quiet_until || (this.drag.is_none() && x.abs() <= y.abs()) {
+                    return; // élan après un congé, ou défilement vertical
                 }
+                let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
+                let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
+                let out = hud_view::outward(card, f32::from(screen.size.width));
+                let g = this.drag.get_or_insert((None, 0.0));
+                // vers l'extérieur seulement ; vers l'intérieur, rien
+                g.1 = ((g.1 * out + x * out).max(0.0)) * out;
+                this.last_swipe = now;
+                if g.1 * out > hud_view::SWIPE {
+                    this.drag = None;
+                    this.quiet_until = now + std::time::Duration::from_millis(700);
+                    let _ = this.events.send(HudEvent::Gesture { surface: this.surface.id.clone(), gesture: "dismiss".into() });
+                } else {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(std::time::Duration::from_millis(260)).await;
+                        let _ = this.update(cx, |v, cx| {
+                            if v.last_swipe.elapsed() >= std::time::Duration::from_millis(240) && v.drag.is_some() {
+                                v.drag = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
             }))
             // la fenêtre ne part qu'après quelques pixels bouton appuyé : un simple clic reste aux boutons de la carte
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| this.press = Some(ev.position)))

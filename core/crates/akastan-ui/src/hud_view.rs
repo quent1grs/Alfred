@@ -28,6 +28,10 @@ pub struct HudView {
     pub drag: Option<Drag>,
     /// Cartes que Monsieur a déplacées : leur coin haut-gauche, dans la fenêtre.
     pub moved: std::collections::HashMap<String, gpui_kit::Point<Pixels>>,
+    /// Après un congé, l'élan du trackpad est ignoré jusqu'à cet instant.
+    quiet_until: std::time::Instant,
+    /// Dernier mouvement à deux doigts (une pause ramène la carte en place).
+    last_swipe: std::time::Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -50,13 +54,66 @@ pub fn outward(card: Bounds<Pixels>, screen_width: f32) -> f32 {
 
 impl HudView {
     pub fn new() -> Self {
-        Self { state: HudState::default(), events: None, hits: Rc::new(RefCell::new(Vec::new())), drag: None, moved: Default::default() }
+        Self {
+            state: HudState::default(),
+            events: None,
+            hits: Rc::new(RefCell::new(Vec::new())),
+            drag: None,
+            moved: Default::default(),
+            quiet_until: std::time::Instant::now(),
+            last_swipe: std::time::Instant::now(),
+        }
     }
 
     fn send(&self, ev: HudEvent) {
         if let Some(e) = &self.events {
             let _ = e.send(ev);
         }
+    }
+
+    /// Glissé à deux doigts sur une carte : elle suit les doigts vers le bord d'écran le plus proche (vers
+    /// l'intérieur, rien), part dès qu'elle a dépassé le seuil, et revient en place si les doigts s'arrêtent avant.
+    /// On ne compte pas sur la fin du geste : macOS enchaîne avec de l'élan, ignoré un instant après le congé.
+    fn swipe(&mut self, id: &str, x: f32, y: f32, width: f32, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if now < self.quiet_until || self.drag.as_ref().is_some_and(|d| d.from.is_some()) {
+            return;
+        }
+        let mine = self.drag.as_ref().is_some_and(|d| d.id == id);
+        if !mine && x.abs() <= y.abs() {
+            return; // défilement vertical : pas un congé
+        }
+        let out = self.bounds_of(id).map_or(1.0, |b| outward(b, width));
+        let g = self.drag.get_or_insert(Drag { id: id.to_string(), dx: 0.0, dy: 0.0, from: None });
+        if g.id != id {
+            return;
+        }
+        // seul le chemin vers l'extérieur compte ; revenir vers l'intérieur la ramène, jamais au-delà
+        g.dx = ((g.dx * out + x * out).max(0.0)) * out;
+        self.last_swipe = now;
+        if g.dx * out > SWIPE {
+            let gone = g.id.clone();
+            self.drag = None;
+            self.quiet_until = now + std::time::Duration::from_millis(700);
+            if self.state.dismiss(&gone) {
+                self.moved.remove(&gone);
+                self.send(HudEvent::Gesture { surface: gone.clone(), gesture: "dismiss".into() });
+                self.send(HudEvent::Dismiss(gone));
+            }
+        } else {
+            // doigts arrêtés avant le seuil : la carte revient
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(std::time::Duration::from_millis(260)).await;
+                let _ = this.update(cx, |v, cx| {
+                    if v.last_swipe.elapsed() >= std::time::Duration::from_millis(240) && v.drag.as_ref().is_some_and(|d| d.from.is_none()) {
+                        v.drag = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
     fn bounds_of(&self, id: &str) -> Option<Bounds<Pixels>> {
@@ -120,19 +177,7 @@ impl HudView {
                 let delta = ev.delta.pixel_delta(window.line_height());
                 let (x, y) = (f32::from(delta.x), f32::from(delta.y));
                 let width = f32::from(window.viewport_size().width);
-                match ev.touch_phase {
-                    gpui_kit::TouchPhase::Ended => this.release(width, cx),
-                    _ if x.abs() > y.abs() || this.drag.as_ref().is_some_and(|d| d.id == b) => {
-                        let out = this.bounds_of(&b).map_or(1.0, |bb| outward(bb, width));
-                        let g = this.drag.get_or_insert(Drag { id: b.clone(), dx: 0.0, dy: 0.0, from: None });
-                        if g.id == b && g.from.is_none() {
-                            // vers l'intérieur, la carte résiste (elle ne part que vers l'extérieur)
-                            g.dx += if x * out < 0.0 { x * 0.25 } else { x };
-                        }
-                        cx.notify();
-                    }
-                    _ => {}
-                }
+                this.swipe(&b, x, y, width, cx);
             }))
             .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
                 this.drag = Some(Drag { id: c.clone(), dx: 0.0, dy: 0.0, from: Some((f32::from(ev.position.x), f32::from(ev.position.y))) });
