@@ -80,6 +80,15 @@ pub enum Request {
     Onboarded,
     /// Redémarrer le noyau (services modifiés) ; les appareils se reconnectent seuls.
     RestartCore,
+    /// Rappels et alarmes à venir.
+    Reminders,
+    /// Activer ou désactiver une alarme.
+    SetReminderActive { id: String, active: bool },
+    /// Sauter la prochaine sonnerie d'une alarme.
+    SkipReminder { id: String },
+    DeleteReminder { id: String },
+    /// Suspendre (minutes ; 0 = jusqu'à nouvel ordre) ou reprendre (`None`) alarmes et rappels.
+    PauseAlarms { minutes: Option<u32> },
 }
 
 /// Noyau → client.
@@ -107,6 +116,20 @@ pub enum Response {
     Devices { devices: Vec<DeviceInfo> },
     Medic { report: MedicReport },
     Tried { ok: bool, latency_ms: u32, detail: String },
+    Reminders { items: Vec<ReminderInfo> },
+}
+
+/// Un rappel ou une alarme, pour la page des réglages.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ReminderInfo {
+    pub id: String,
+    /// `rappel` ou `alarme`.
+    pub kind: String,
+    /// Échéance (millisecondes depuis 1970).
+    pub due: i64,
+    pub text: String,
+    pub daily: bool,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -174,6 +174,14 @@ impl RemoteHome {
             };
             match cmd {
                 HomeCommand::Heard { text, wake } => {
+                    // Monsieur parle pendant que l'alarme sonne : il est réveillé, la sonnerie s'arrête (Alfred
+                    // peut encore la reporter s'il le demande)
+                    if self.engine.alarms.is_ringing().await && conv.is_some() {
+                        self.engine.alarms.stop().await;
+                        if let Some(c) = conv.as_mut() {
+                            c.session.note("[Note d'Akastan] La sonnerie s'est arrêtée quand Monsieur a parlé ; s'il veut dormir encore, alarme__reporter.").await;
+                        }
+                    }
                     let said = if conv.is_none() {
                         if !wake {
                             continue; // hors conversation, seule une phrase commençant par « Alfred » compte
@@ -222,6 +230,23 @@ impl RemoteHome {
                     if let Some(c) = conv.as_mut() {
                         c.tools.taint(); // le contexte d'une alerte vient de l'extérieur
                         c.session.note(&context).await;
+                        self.say_text(&text).await;
+                        c.last_activity = Instant::now();
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                    }
+                }
+                HomeCommand::Ring { text, context } => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        if !context.is_empty() {
+                            c.session.note(&context).await;
+                        }
+                        self.voice.push(&crate::alarms::chime(), 24_000);
+                        while self.voice.pending_secs() > 0.05 {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
                         self.say_text(&text).await;
                         c.last_activity = Instant::now();
                         self.hud(HudCommand::Presence(Presence::Listening));

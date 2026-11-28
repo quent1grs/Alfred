@@ -17,7 +17,7 @@ pub type McpCatalog = Arc<tokio::sync::RwLock<Vec<(String, String, String, Value
 
 /// Les actions qui ramènent du contenu externe dans la conversation.
 fn taints(action: &str) -> bool {
-    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("trajet.") || action == "mcp.call"
+    action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("trajet.") || action.starts_with("lieu.") || action == "mcp.call"
 }
 
 fn card_from(v: &Value) -> Card {
@@ -153,7 +153,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         tools.push(Tool::new(
             "reglages_ouvrir",
             "Ouvre la fenêtre des réglages sur une page, quand Monsieur veut y saisir ou vérifier quelque chose (clé, compte, mémoire…).",
-            json!({"type": "object", "required": ["page"], "properties": {"page": {"type": "string", "enum": ["general", "cerveau", "mcp", "connecteurs", "voix", "telephone", "confidentialite", "memoire"]}}}),
+            json!({"type": "object", "required": ["page"], "properties": {"page": {"type": "string", "enum": ["general", "cerveau", "mcp", "connecteurs", "voix", "telephone", "confidentialite", "memoire", "rappels"]}}}),
             move |v, _| {
                 let h = h.clone();
                 async move {

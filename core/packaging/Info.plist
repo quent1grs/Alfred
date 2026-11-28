@@ -9,6 +9,8 @@
 	<string>Alfred écoute le mot « Alfred » et vos demandes. L'écoute reste locale ; rien n'est enregistré.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Alfred lit votre agenda pour vous prévenir de vos rendez-vous.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Si vous l'activez, Alfred copie ses rappels dans l'app Rappels pour qu'ils arrivent aussi sur votre iPhone.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

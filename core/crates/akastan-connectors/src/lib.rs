@@ -11,6 +11,7 @@ pub mod gocardless;
 pub mod ics;
 pub mod imap;
 pub mod markets;
+pub mod reminders_mac;
 pub mod route;
 pub mod weather;
 pub mod web;

@@ -72,6 +72,7 @@ enum Page {
     Voice,
     Phone,
     Memory,
+    Reminders,
     Privacy,
     Models,
     Map,
@@ -80,11 +81,11 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 13] = [Page::Home, Page::General, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Voice, Page::Phone, Page::Medic, Page::Devices, Page::Privacy];
+    const ALL: [Page; 14] = [Page::Home, Page::General, Page::Reminders, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Voice, Page::Phone, Page::Medic, Page::Devices, Page::Privacy];
 
     /// Barre latérale par intention (et non par technique).
     const SECTIONS: [(&'static str, &'static [Page]); 5] = [
-        ("Alfred", &[Page::Home, Page::General, Page::Memory]),
+        ("Alfred", &[Page::Home, Page::General, Page::Reminders, Page::Memory]),
         ("Intelligence", &[Page::Models, Page::Brain]),
         ("Connexions", &[Page::Connectors, Page::Mcp, Page::Map]),
         ("Voix et téléphone", &[Page::Voice, Page::Phone]),
@@ -102,6 +103,7 @@ impl Page {
             "voix" => Page::Voice,
             "telephone" => Page::Phone,
             "memoire" => Page::Memory,
+            "rappels" | "alarmes" => Page::Reminders,
             "confidentialite" => Page::Privacy,
             "modeles" => Page::Models,
             "connexions" => Page::Map,
@@ -121,6 +123,7 @@ impl Page {
             Page::Voice => "Voix",
             Page::Phone => "Téléphone",
             Page::Memory => "Mémoire d'Alfred",
+            Page::Reminders => "Rappels et alarmes",
             Page::Privacy => "Confidentialité",
             Page::Models => "Modèles par besoin",
             Page::Map => "Connexions",
@@ -138,6 +141,7 @@ impl Page {
             Page::Voice => "◉",
             Page::Phone => "☏",
             Page::Memory => "✎",
+            Page::Reminders => "⏰",
             Page::Privacy => "⛨",
             Page::Models => "◈",
             Page::Map => "◎",
@@ -156,6 +160,7 @@ impl Page {
             Page::Voice => rgb(0xff9f0a),
             Page::Phone => rgb(0x30d158),
             Page::Memory => rgb(0xff375f),
+            Page::Reminders => rgb(0xff9f0a),
             Page::Privacy => rgb(0x64d2ff),
             Page::Models => rgb(0xac8e68),
             Page::Map => rgb(0x0a84ff),
@@ -173,6 +178,7 @@ impl Page {
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
+            Page::Reminders => "rappel alarme réveil sonnerie ne pas déranger pause suspendre reporter sauter",
             Page::Models => "modèle besoin préréglage local qualité transcription fin de parole nuit téléphone",
             Page::Map => "carte connexions schéma cloud local",
             Page::Devices => "appareil appairage code mac windows linux retirer",
@@ -237,6 +243,7 @@ pub struct SettingsWindow {
     fields: HashMap<String, Field>,
     toast: Option<(String, bool)>,
     notes_cache: Option<(Vec<Note>, Vec<Episode>)>,
+    reminders_cache: Option<Vec<akastan_link::proto::ReminderInfo>>,
     devices: Option<Vec<DeviceInfo>>,
     pair_code: Option<String>,
     medic: Option<MedicReport>,
@@ -302,6 +309,7 @@ impl SettingsWindow {
             fields: HashMap::new(),
             toast: None,
             notes_cache: None,
+            reminders_cache: None,
             devices: None,
             pair_code: None,
             medic: None,
@@ -339,6 +347,7 @@ impl SettingsWindow {
                     }
             }
             Ok(Response::Memory { notes, episodes }) => self.notes_cache = Some((notes, episodes)),
+            Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
             Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
             Ok(Response::Medic { report }) => self.medic = Some(report),
@@ -358,6 +367,7 @@ impl SettingsWindow {
         }
         self.focus = focus.to_string();
         self.notes_cache = None;
+        self.reminders_cache = None;
         if !focus.is_empty() {
             self.toast = Some((format!("Alfred a préparé « {focus} » : renseignez l'adresse ou la commande et la clé, puis activez-le."), false));
         }
@@ -1369,6 +1379,115 @@ impl SettingsWindow {
         ]
     }
 
+    fn reminders_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use chrono::Timelike as _;
+        let s = self.draft.clone();
+        let now = chrono::Utc::now();
+        let status = if !s.alarms.enabled {
+            "Coupées : rien ne sonne ; les rappels sont gardés pour le débrief.".to_string()
+        } else if let Some(t) = s.alarms.paused(now) {
+            format!("En pause jusqu'au {}", t.with_timezone(&chrono::Local).format("%d/%m à %H:%M"))
+        } else {
+            "Actives".to_string()
+        };
+        // demain 7 h (ou aujourd'hui, avant 7 h)
+        let local = chrono::Local::now();
+        let seven = local.date_naive().and_hms_opt(7, 0, 0).unwrap_or_default();
+        let seven = if local.hour() < 7 { seven } else { seven + chrono::Duration::days(1) };
+        let until_seven = seven.and_local_timezone(chrono::Local).earliest().map(|t| t.with_timezone(&chrono::Utc)).unwrap_or(now + chrono::Duration::hours(8));
+        let pause = |this: &mut Self, until: Option<chrono::DateTime<chrono::Utc>>| {
+            let _ = this.edit(|s| {
+                s.alarms.enabled = true;
+                s.alarms.paused_until = until.map(|t| t.to_rfc3339()).unwrap_or_default();
+            });
+        };
+        let controls = div()
+            .flex()
+            .gap(px(6.0))
+            .child(small_button("pause-1h", "1 h", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                pause(this, Some(chrono::Utc::now() + chrono::Duration::hours(1)));
+                cx.notify();
+            })))
+            .child(small_button("pause-7h", "Jusqu'à 7 h", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                pause(this, Some(until_seven));
+                cx.notify();
+            })))
+            .child(small_button("pause-off", "Reprendre", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                pause(this, None);
+                cx.notify();
+            })));
+        let mut out = vec![
+            group(Some("Alarmes et rappels"), vec![
+                self.toggle_row("alarms-on", "Activés", &status, s.alarms.enabled, |s, v| s.alarms.enabled = v, cx),
+                row("Ne pas déranger", "Rien ne sonne pendant la pause ; les rappels attendent le débrief.", controls),
+            ], Some("À la voix aussi : « Alfred, pas d'alarme demain », « suspends les alarmes jusqu'à 9 h », « reporte de 10 minutes ».")),
+            group(Some("Sonnerie"), vec![
+                self.stepper_row("snooze", "Report", "Proposé par le bouton « Reporter ».", s.alarms.snooze_min as f64, 1.0, 60.0, 1.0, " min", |s, v| s.alarms.snooze_min = v as u32, cx),
+                self.stepper_row("repeats", "Sonneries", "Une par minute, jusqu'à ce que vous répondiez.", s.alarms.repeats as f64, 1.0, 10.0, 1.0, "", |s, v| s.alarms.repeats = v as u8, cx),
+                self.toggle_row("call-unanswered", "Appeler sans réponse", "Après la dernière sonnerie, Alfred vous appelle.", s.alarms.call_if_unanswered, |s, v| s.alarms.call_if_unanswered = v, cx),
+            ], None),
+            group(Some("Rappels d'Apple"), vec![
+                self.toggle_row("apple-reminders", "Copier dans Rappels", "Chaque rappel d'Alfred arrive aussi dans l'app Rappels, donc sur votre iPhone et votre montre, même Alfred éteint.", s.alarms.apple_reminders, |s, v| s.alarms.apple_reminders = v, cx),
+            ], Some("Noyau sur un Mac seulement. macOS demande l'autorisation au premier rappel ; c'est iCloud qui synchronise. Les alarmes quotidiennes restent chez Alfred.")),
+        ];
+        let Some(items) = self.reminders_cache.clone() else {
+            self.send(Request::Reminders);
+            out.push(loading("Lecture des rappels sur le noyau…"));
+            return out;
+        };
+        let today = chrono::Local::now().date_naive();
+        let mut rows: Vec<AnyElement> = items
+            .iter()
+            .map(|r| {
+                let at = akastan_core::store::from_ms(r.due).with_timezone(&chrono::Local);
+                let when = if at.date_naive() == today { at.format("%H:%M").to_string() } else if at.date_naive() == today.succ_opt().unwrap_or(today) { format!("demain {}", at.format("%H:%M")) } else { at.format("%d/%m %H:%M").to_string() };
+                let alarm = r.kind == "alarme";
+                let title = if r.text.is_empty() { if alarm { "Alarme".to_string() } else { "Rappel".to_string() } } else { r.text.clone() };
+                let caption = format!("{}{}{}", if alarm { "Alarme" } else { "Rappel" }, if r.daily { " · tous les jours" } else { "" }, if r.active { "" } else { " · désactivée" });
+                let (id1, id2, id3) = (r.id.clone(), r.id.clone(), r.id.clone());
+                let active = r.active;
+                let mut buttons = div().flex().gap(px(6.0)).flex_none();
+                if alarm {
+                    buttons = buttons.child(small_button(SharedString::from(format!("act-{}", r.id)), if active { "Désactiver" } else { "Activer" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.send(Request::SetReminderActive { id: id1.clone(), active: !active });
+                        this.reminders_cache = None;
+                        cx.notify();
+                    })));
+                }
+                if r.daily {
+                    buttons = buttons.child(small_button(SharedString::from(format!("skip-{}", r.id)), "Sauter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.send(Request::SkipReminder { id: id2.clone() });
+                        this.reminders_cache = None;
+                        this.toast = Some(("Prochaine sonnerie sautée".into(), false));
+                        cx.notify();
+                    })));
+                }
+                buttons = buttons.child(small_button(SharedString::from(format!("del-{}", r.id)), "Supprimer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(Request::DeleteReminder { id: id3.clone() });
+                    if let Some(l) = this.reminders_cache.as_mut() {
+                        l.retain(|x| x.id != id3);
+                    }
+                    cx.notify();
+                })));
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(div().flex_none().w(px(84.0)).text_size(px(13.0)).text_color(if alarm && active { c_accent() } else { c_muted() }).child(when))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).truncate().child(title)).child(div().text_size(px(11.0)).text_color(c_muted()).child(caption)))
+                    .child(buttons)
+                    .into_any_element()
+            })
+            .collect();
+        if rows.is_empty() {
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun rappel. Dites « Alfred, mets une alarme à 7 h 30 » ou « rappelle-moi dans 10 minutes de… ».").into_any_element());
+        }
+        out.push(group(Some("À venir"), rows, None));
+        out
+    }
+
     fn memory(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some((notes, episodes)) = self.notes_cache.clone() else {
             self.send(Request::Memory);
@@ -1976,6 +2095,7 @@ impl Render for SettingsWindow {
             Page::Voice => self.voice(window, cx),
             Page::Phone => self.phone(window, cx),
             Page::Memory => self.memory(cx),
+            Page::Reminders => self.reminders_page(cx),
             Page::Privacy => self.privacy(cx),
             Page::Models => self.models(cx),
             Page::Map => self.map(cx),

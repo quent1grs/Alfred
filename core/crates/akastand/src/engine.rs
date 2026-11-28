@@ -22,7 +22,7 @@ use akastan_core::journal::Journal;
 use akastan_core::notes::Notes;
 use akastan_core::pipeline::{Escalation, Pipeline, Presence};
 use akastan_core::profiles::Layout;
-use akastan_core::scheduler::{Reminders, next_daily};
+use akastan_core::scheduler::{Reminder, Reminders, next_daily};
 use akastan_core::secrets::{Vault, names};
 use akastan_core::settings::{CalendarSource, Settings};
 use akastan_core::store::{Db, new_id, now_ms};
@@ -92,6 +92,8 @@ pub struct Engine {
     pub bank: Option<Arc<Bank>>,
     pub weather: Option<Arc<Weather>>,
     pub reminders: Reminders,
+    /// Sonnerie, report, suspension des alarmes.
+    pub alarms: Arc<crate::alarms::Alarms>,
     pub mcp: Arc<McpHub>,
     pub mcp_catalog: McpCatalog,
     pub phone: Arc<crate::phone::Phone>,
@@ -206,6 +208,11 @@ async fn push_reminders_card(r: &Reminders, hud: &mpsc::UnboundedSender<HudComma
     });
 }
 
+/// Carte des rappels à jour (après une modification depuis les réglages).
+pub async fn refresh_reminders_card(e: &Engine) {
+    push_reminders_card(&e.reminders, &e.hud, e.settings.read().await.tz()).await;
+}
+
 pub async fn reminders_card(r: &Reminders, tz: chrono_tz::Tz) -> Option<Card> {
     let list = r.upcoming(&["rappel", "alarme"]).await.ok()?;
     if list.is_empty() {
@@ -220,13 +227,14 @@ pub async fn reminders_card(r: &Reminders, tz: chrono_tz::Tz) -> Option<Card> {
             let day = local.date_naive();
             let label = if day == today { local.format("%H:%M").to_string() } else if day == today.succ_opt().unwrap_or(today) { format!("dem. {}", local.format("%H:%M")) } else { local.format("%d/%m %H:%M").to_string() };
             let text = x.payload["texte"].as_str().unwrap_or_default();
+            let off = x.payload["actif"].as_bool() == Some(false);
             let text = if x.kind == "alarme" {
                 let daily = if x.payload["tous_les_jours"].as_bool() == Some(true) { " · tous les jours" } else { "" };
-                format!("⏰ Alarme{daily}{}", if text.is_empty() { String::new() } else { format!(" — {text}") })
+                format!("⏰ Alarme{daily}{}{}", if off { " (désactivée)" } else { "" }, if text.is_empty() { String::new() } else { format!(" — {text}") })
             } else {
                 text.to_string()
             };
-            Row { label, text, emphasis: x.kind == "alarme" }
+            Row { label, text, emphasis: x.kind == "alarme" && !off }
         })
         .collect();
     Some(Card::new("rappels", CardKind::Task, "Rappels et alarmes").meta(format!("{}", list.len())).rows(rows))
@@ -253,8 +261,34 @@ pub fn route_surface(r: &akastan_connectors::route::Route) -> Option<akastan_cor
     akastan_core::ui::UiMessage::from_a2ui(&msg).ok()
 }
 
-fn route_action(http: reqwest::Client, settings: Arc<RwLock<Settings>>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
-    let router = Arc::new(akastan_connectors::route::Router::new(http));
+fn place_action(router: Arc<akastan_connectors::route::Router>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
+    ActionSpec::new(
+        "lieu.afficher",
+        "Montre un lieu (adresse, monument, commerce, ville) sur une vraie carte au centre du HUD. Renvoie son adresse complète.",
+        json!({"type": "object", "required": ["lieu"], "properties": {"lieu": {"type": "string", "description": "avec la ville"}, "zoom": {"type": "integer", "description": "15 rue, 12 ville, 6 région"}}}),
+        move |p: Value| {
+            let (router, hud) = (router.clone(), hud.clone());
+            async move {
+                let place = router.geocode(p["lieu"].as_str().unwrap_or_default()).await.map_err(|e| akastan_core::error::Error::InvalidParams(e.to_string()))?;
+                let zoom = p["zoom"].as_u64().unwrap_or(15).clamp(3, 18);
+                let msg = json!({"version": "1.0", "createSurface": {"surfaceId": "lieu", "hud": {"zone": "centre", "largeur": 600},
+                    "components": [
+                        {"id": "root", "component": "Column", "children": ["t", "m", "a"]},
+                        {"id": "t", "component": "Text", "text": place.name.split(", ").next().unwrap_or_default(), "variant": "h3"},
+                        {"id": "m", "component": "Map", "center": place.at, "zoom": zoom, "height": 320, "markers": [{"at": place.at, "color": "accent"}]},
+                        {"id": "a", "component": "Text", "text": place.name, "variant": "caption"}
+                    ]}});
+                if let Ok(m) = akastan_core::ui::UiMessage::from_a2ui(&msg) {
+                    let _ = hud.send(HudCommand::Ui(m));
+                }
+                Ok(json!({"ok": true, "adresse": place.name, "affiche": "carte au centre du HUD (surface « lieu »)"}))
+            }
+        },
+    )
+    .read_only()
+}
+
+fn route_action(router: Arc<akastan_connectors::route::Router>, settings: Arc<RwLock<Settings>>, hud: mpsc::UnboundedSender<HudCommand>) -> ActionSpec {
     ActionSpec::new(
         "trajet.afficher",
         "Calcule un trajet (voiture, vélo ou à pied ; pas les transports en commun) et l'affiche sur le HUD avec une vraie carte. Sans départ : de chez Monsieur. Renvoie durée et distance à annoncer.",
@@ -286,8 +320,9 @@ fn route_action(http: reqwest::Client, settings: Arc<RwLock<Settings>>, hud: mps
     .read_only()
 }
 
-fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>>, hud: &mpsc::UnboundedSender<HudCommand>) -> Vec<ActionSpec> {
+fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>>, hud: &mpsc::UnboundedSender<HudCommand>, alarms: &Arc<crate::alarms::Alarms>) -> Vec<ActionSpec> {
     let (d1, d2, d3, r) = (db.clone(), db.clone(), db.clone(), reminders.clone());
+    let (al1, al2, al3) = (alarms.clone(), alarms.clone(), alarms.clone());
     let (r2, r3, r4) = (reminders.clone(), reminders.clone(), reminders.clone());
     let (st1, st2, st3, st4) = (settings.clone(), settings.clone(), settings.clone(), settings.clone());
     let (hud1, hud2, hud3, hud4) = (hud.clone(), hud.clone(), hud.clone(), hud.clone());
@@ -332,12 +367,14 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
             "Programmer un rappel : dans N minutes, ou à une date et heure précises (ISO 8601 avec fuseau, ou HH:MM pour la prochaine occurrence).",
             json!({"type": "object", "required": ["texte"], "properties": {"texte": {"type": "string"}, "minutes": {"type": "integer"}, "quand": {"type": "string", "description": "2026-11-28T09:00:00+01:00, ou 09:00"}}}),
             move |p: Value| {
-                let (r, st, hud) = (r.clone(), st1.clone(), hud1.clone());
+                let (r, st, hud, al) = (r.clone(), st1.clone(), hud1.clone(), al1.clone());
                 async move {
                     let tz = st.read().await.tz();
                     let due = when(&p, tz)?;
                     let text: String = p["texte"].as_str().unwrap_or_default().chars().take(300).collect();
                     let id = r.add("rappel", "rappel", due, json!({"texte": text})).await?;
+                    al.changed.notify_one();
+                    al.mirror(&id, &text, due).await;
                     push_reminders_card(&r, &hud, tz).await;
                     Ok(json!({"ok": true, "id": &id[..8], "le": due.with_timezone(&tz).format("%d/%m %H:%M").to_string()}))
                 }
@@ -350,14 +387,18 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
             "Mettre une alarme à une heure (HH:MM, prochaine occurrence), une seule fois ou tous les jours. Elle sonne (Alfred parle) sur l'appareil où se trouve Monsieur ; sans appareil allumé, Alfred l'appelle.",
             json!({"type": "object", "required": ["heure"], "properties": {"heure": {"type": "string", "description": "07:30"}, "texte": {"type": "string"}, "tous_les_jours": {"type": "boolean"}}}),
             move |p: Value| {
-                let (r, st, hud) = (r2.clone(), st2.clone(), hud2.clone());
+                let (r, st, hud, al) = (r2.clone(), st2.clone(), hud2.clone(), al2.clone());
                 async move {
                     let tz = st.read().await.tz();
                     let hhmm = p["heure"].as_str().unwrap_or_default().to_string();
                     let due = next_daily(&hhmm, tz, Utc::now())?;
                     let daily = p["tous_les_jours"].as_bool().unwrap_or(false);
                     let text: String = p["texte"].as_str().unwrap_or_default().chars().take(200).collect();
-                    let id = r.add("alarme", "alarme", due, json!({"heure": hhmm, "texte": text, "tous_les_jours": daily})).await?;
+                    let id = r.add("alarme", "alarme", due, json!({"heure": hhmm, "texte": text, "tous_les_jours": daily, "actif": true})).await?;
+                    al.changed.notify_one();
+                    if !daily {
+                        al.mirror(&id, &format!("⏰ {}", if text.is_empty() { "Alarme" } else { &text }), due).await;
+                    }
                     push_reminders_card(&r, &hud, tz).await;
                     Ok(json!({"ok": true, "id": &id[..8], "sonne": due.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "tous_les_jours": daily}))
                 }
@@ -385,9 +426,9 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
             "Annuler un rappel ou une alarme (identifiant donné par rappels__lister).",
             json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}),
             move |p: Value| {
-                let (r, st, hud) = (r4.clone(), st4.clone(), hud4.clone());
+                let (r, st, hud, al) = (r4.clone(), st4.clone(), hud4.clone(), al3.clone());
                 async move {
-                    let ok = r.cancel(p["id"].as_str().unwrap_or_default()).await?;
+                    let ok = al.cancel(p["id"].as_str().unwrap_or_default()).await.map_err(akastan_core::error::Error::Other)?;
                     push_reminders_card(&r, &hud, st.read().await.tz()).await;
                     Ok(json!({"ok": ok}))
                 }
@@ -395,6 +436,55 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
         )
         .autonomous()
         .taint_safe(),
+    ]
+}
+
+type AlarmFn = fn(Arc<crate::alarms::Alarms>, Arc<RwLock<Settings>>, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = akastan_core::error::Result<Value>> + Send>>;
+
+fn alarm_actions(alarms: &Arc<crate::alarms::Alarms>, settings: &Arc<RwLock<Settings>>) -> Vec<ActionSpec> {
+    use akastan_core::error::Error as E;
+    let push = |name: &str, desc: &str, schema: Value, f: AlarmFn| {
+        let (a, s) = (alarms.clone(), settings.clone());
+        ActionSpec::new(name, desc, schema, move |p: Value| f(a.clone(), s.clone(), p)).autonomous().taint_safe()
+    };
+    vec![
+        push("alarme.arreter", "Arrêter l'alarme qui sonne (Monsieur dit « stop », « c'est bon », « je suis levé »).", json!({"type": "object", "properties": {}}), |a, _, _| {
+            Box::pin(async move { Ok(json!({"ok": a.stop().await.is_some()})) })
+        }),
+        push("alarme.reporter", "Reporter l'alarme qui sonne (ou celle qui vient de sonner) de quelques minutes.", json!({"type": "object", "properties": {"minutes": {"type": "integer"}}}), |a, s, p| {
+            Box::pin(async move {
+                let tz = s.read().await.tz();
+                let next = a.snooze(p["minutes"].as_u64().map(|m| m as u32)).await.map_err(E::Other)?;
+                Ok(match next {
+                    Some(t) => json!({"ok": true, "sonne": t.with_timezone(&tz).format("%H:%M").to_string()}),
+                    None => json!({"ok": false, "raison": "aucune alarme n'a sonné"}),
+                })
+            })
+        }),
+        push("alarmes.suspendre", "Suspendre toutes les alarmes et les rappels (« ne pas déranger ») jusqu'à une heure (HH:MM), « demain », un nombre d'heures (« 3h ») ; sans durée : jusqu'à ce que Monsieur demande de les reprendre.", json!({"type": "object", "properties": {"jusqu_a": {"type": "string"}}}), |a, s, p| {
+            Box::pin(async move {
+                let tz = s.read().await.tz();
+                let until = crate::alarms::until(p["jusqu_a"].as_str().unwrap_or_default(), tz, Utc::now());
+                a.pause(until).await.map_err(E::Other)?;
+                Ok(json!({"ok": true, "jusqu_a": until.map(|t| t.with_timezone(&tz).format("%d/%m %H:%M").to_string()).unwrap_or_else(|| "nouvel ordre".into())}))
+            })
+        }),
+        push("alarmes.reprendre", "Réactiver les alarmes et les rappels après une suspension.", json!({"type": "object", "properties": {}}), |a, _, _| {
+            Box::pin(async move {
+                a.resume().await.map_err(E::Other)?;
+                Ok(json!({"ok": true}))
+            })
+        }),
+        push("alarme.activer", "Activer ou désactiver une alarme sans la supprimer (identifiant donné par rappels__lister).", json!({"type": "object", "required": ["id", "actif"], "properties": {"id": {"type": "string"}, "actif": {"type": "boolean"}}}), |a, _, p| {
+            Box::pin(async move { Ok(json!({"ok": a.set_active(p["id"].as_str().unwrap_or_default(), p["actif"].as_bool().unwrap_or(true)).await.map_err(E::Other)?})) })
+        }),
+        push("alarme.sauter", "Sauter la prochaine sonnerie d'une alarme (« pas d'alarme demain ») : une alarme quotidienne reprend le jour suivant.", json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}), |a, s, p| {
+            Box::pin(async move {
+                let tz = s.read().await.tz();
+                let next = a.skip(p["id"].as_str().unwrap_or_default()).await.map_err(E::Other)?;
+                Ok(json!({"ok": true, "prochaine": next.map(|t| t.with_timezone(&tz).format("%d/%m %H:%M").to_string())}))
+            })
+        }),
     ]
 }
 
@@ -491,10 +581,16 @@ impl Engine {
                 registry.register(a)?;
             }
         }
-        for a in tasks_actions(&db, &reminders, &settings, &hud) {
+        let alarms = crate::alarms::Alarms::new(reminders.clone(), hud.clone(), settings.clone(), settings_path.clone());
+        for a in tasks_actions(&db, &reminders, &settings, &hud, &alarms) {
             registry.register(a)?;
         }
-        registry.register(route_action(http.clone(), settings.clone(), hud.clone()))?;
+        for a in alarm_actions(&alarms, &settings) {
+            registry.register(a)?;
+        }
+        let router = Arc::new(akastan_connectors::route::Router::new(http.clone()));
+        registry.register(route_action(router.clone(), settings.clone(), hud.clone()))?;
+        registry.register(place_action(router, hud.clone()))?;
         let notes = Notes::new(db.clone());
         let journal = Journal::new(db.clone());
         for a in notes.actions() {
@@ -531,6 +627,7 @@ impl Engine {
             bank,
             weather,
             reminders,
+            alarms,
             mcp,
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
             phone,
@@ -686,53 +783,99 @@ impl Engine {
         self.mcp.close().await; // les serveurs ne tournent pas pour rien (relancés à l'appel)
     }
 
-    async fn reminder_loop(&self) {
+    async fn reminder_loop(self: Arc<Self>) {
         loop {
             let next = self.reminders.next_due().await.ok().flatten();
-            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(300)).min(Duration::from_secs(300));
-            tokio::time::sleep(wait).await;
-            let tz = self.settings.read().await.tz();
+            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            // un rappel ajouté (ou retiré) pendant l'attente recale aussitôt l'échéance
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.alarms.changed.notified() => continue,
+            }
+            let (tz, silenced) = {
+                let s = self.settings.read().await;
+                (s.tz(), s.alarms.silenced(Utc::now()))
+            };
             let due = self.reminders.take_due(Utc::now()).await.unwrap_or_default();
             let fired = !due.is_empty();
             for r in &due {
                 if r.kind != "alarme" {
                     continue;
                 }
-                let text = r.payload["texte"].as_str().unwrap_or_default().to_string();
                 if r.payload["tous_les_jours"].as_bool() == Some(true) {
                     let _ = self.reminders.add("alarme", "alarme", r.due_at + chrono::Duration::days(1), r.payload.clone()).await;
                 }
-                let hour = r.due_at.with_timezone(&tz).format("%H h %M").to_string();
-                let said = format!("Il est {hour}, Monsieur : votre alarme.{}", if text.is_empty() { String::new() } else { format!(" {text}.") });
-                let _ = self.hud.send(HudCommand::Show(Card::new(format!("alarme-{}", r.id), CardKind::Alert, "Alarme").meta(hour.clone()).rows(vec![Row { label: hour.replace(" h ", ":"), text: if text.is_empty() { "C'est l'heure.".into() } else { text.clone() }, emphasis: true }])));
-                if self.devices_online.load(std::sync::atomic::Ordering::Relaxed) > 0 {
-                    if let Some(h) = self.home.lock().await.as_ref() {
-                        let _ = h.send(HomeCommand::Announce { text: said, context: format!("[Note d'Akastan] L'alarme de {hour} vient de sonner{}. Monsieur peut demander de la reporter (nouvelle alarme ou rappel).", if text.is_empty() { String::new() } else { format!(" (« {text} »)") }) });
-                    }
-                } else {
-                    // aucun appareil allumé : l'alarme devient un appel
-                    let mut a = Alert::new(format!("alarme:{}", r.id), Level::Call, "alarme", format!("Alarme de {hour}"), text.clone());
-                    a.public_title = Some(format!("votre alarme de {hour}"));
-                    a.reason = "alarme".into();
-                    let phone = self.phone.clone();
-                    tokio::spawn(async move { phone.alert(a).await });
+                if silenced || r.payload["actif"].as_bool() == Some(false) {
+                    tracing::info!(id = %&r.id[..8], "alarme muette (désactivée ou en pause)");
+                    continue;
                 }
+                let me = self.clone();
+                let r = r.clone();
+                tokio::spawn(async move { me.ring(r).await });
             }
             for r in due.into_iter().filter(|r| r.kind != "alarme") {
                 let text = r.payload["texte"].as_str().unwrap_or("un rappel").to_string();
-                if self.presence.is_home() {
+                if self.presence.is_home() && !silenced {
                     if let Some(h) = self.home.lock().await.as_ref() {
                         let _ = h.send(HomeCommand::Ask(format!("Rappelle maintenant à Monsieur, en une phrase : {text}")));
                     }
                     let _ = self.hud.send(HudCommand::Show(Card::new(format!("rappel-{}", r.id), CardKind::Task, "Rappel").rows(vec![Row::text(text)])));
                 } else {
-                    // absent : gardé pour le débrief du soir
+                    // absent ou « ne pas déranger » : gardé pour le débrief
                     let _ = self.pipeline.emit(Alert::new(format!("rappel:{}", r.id), Level::Dashboard, "rappel", format!("Rappel : {text}"), ""), None).await;
                 }
             }
             if fired {
                 push_reminders_card(&self.reminders, &self.hud, tz).await; // la carte suit (rappel échu retiré)
             }
+        }
+    }
+
+    /// Une alarme sonne : carillon et voix chaque minute sur l'appareil, carte urgente avec « Arrêter » et
+    /// « Reporter » ; sans réponse (ou sans appareil), Alfred appelle.
+    async fn ring(self: Arc<Self>, r: Reminder) {
+        let (tz, cfg) = {
+            let s = self.settings.read().await;
+            (s.tz(), s.alarms.clone())
+        };
+        let text = r.payload["texte"].as_str().unwrap_or_default().to_string();
+        let hour = r.due_at.with_timezone(&tz).format("%H h %M").to_string();
+        let call = |me: Arc<Self>| {
+            let mut a = Alert::new(format!("alarme:{}", r.id), Level::Call, "alarme", format!("Alarme de {hour}"), text.clone());
+            a.public_title = Some(format!("votre alarme de {hour}"));
+            a.reason = "alarme".into();
+            tokio::spawn(async move { me.phone.alert(a).await });
+        };
+        if self.devices_online.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return call(self.clone()); // aucun appareil allumé : l'alarme devient un appel
+        }
+        let token = self.alarms.start(r.clone()).await;
+        if let Some(m) = crate::alarms::Alarms::ringing_surface(&r.due_at.with_timezone(&tz).format("%H:%M").to_string(), &text, cfg.snooze_min) {
+            let _ = self.hud.send(HudCommand::Ui(m));
+        }
+        for i in 0..cfg.repeats.max(1) {
+            let said = if i == 0 {
+                format!("Il est {hour}, Monsieur : votre alarme.{}", if text.is_empty() { String::new() } else { format!(" {text}.") })
+            } else {
+                format!("Monsieur, votre alarme de {hour}.")
+            };
+            let context = if i == 0 {
+                format!("[Note d'Akastan] L'alarme de {hour} sonne{}. Si Monsieur dit stop ou qu'il est levé : alarme__arreter ; s'il veut dormir encore : alarme__reporter.", if text.is_empty() { String::new() } else { format!(" (« {text} »)") })
+            } else {
+                String::new()
+            };
+            if let Some(h) = self.home.lock().await.as_ref() {
+                let _ = h.send(HomeCommand::Ring { text: said, context });
+            }
+            tokio::select! {
+                _ = token.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+        }
+        // personne n'a répondu
+        self.alarms.stop().await;
+        if cfg.call_if_unanswered {
+            call(self.clone());
         }
     }
 
@@ -1064,7 +1207,26 @@ impl Engine {
 
     /// Boutons des surfaces d'Akastan lui-même (`akastan.…`) : alarme qui sonne, rappels.
     async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
-        tracing::debug!(action = name, contexte = %context, "bouton du HUD");
+        let note = match name {
+            "akastan.alarme.arreter" => self.alarms.stop().await.map(|_| "[Monsieur a arrêté l'alarme depuis le HUD]".to_string()),
+            "akastan.alarme.reporter" => {
+                let tz = self.settings.read().await.tz();
+                match self.alarms.snooze(context["minutes"].as_u64().map(|m| m as u32)).await {
+                    Ok(Some(t)) => Some(format!("[Monsieur a reporté l'alarme à {} depuis le HUD]", t.with_timezone(&tz).format("%H h %M"))),
+                    _ => None,
+                }
+            }
+            _ => {
+                tracing::debug!(action = name, "bouton du HUD inconnu");
+                None
+            }
+        };
+        if let Some(text) = note {
+            push_reminders_card(&self.reminders, &self.hud, self.settings.read().await.tz()).await;
+            if let Some(h) = self.home.lock().await.as_ref() {
+                let _ = h.send(HomeCommand::Act { text, speak: false });
+            }
+        }
     }
 }
 

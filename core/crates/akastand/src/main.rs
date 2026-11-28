@@ -8,6 +8,7 @@
 //! - `akastand selftest [net]`, `akastand migrate [dossier]`, `akastand --test-call[=linphone|ovh]`.
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
+mod alarms;
 mod alfred;
 mod call;
 mod devices;

@@ -253,6 +253,46 @@ impl Core {
                 self.layout.update(&e.profile, |p| p.onboarded = true).map_err(|x| err(&x))?;
                 Response::Done
             }
+            Request::Reminders => {
+                let list = e.reminders.upcoming(&["rappel", "alarme"]).await.map_err(|x| err(&x))?;
+                Response::Reminders {
+                    items: list
+                        .into_iter()
+                        .take(100)
+                        .map(|r| akastan_link::proto::ReminderInfo {
+                            text: r.payload["texte"].as_str().unwrap_or_default().to_string(),
+                            daily: r.payload["tous_les_jours"].as_bool().unwrap_or(false),
+                            active: r.payload["actif"].as_bool().unwrap_or(true),
+                            due: r.due_at.timestamp_millis(),
+                            kind: r.kind,
+                            id: r.id,
+                        })
+                        .collect(),
+                }
+            }
+            Request::SetReminderActive { id, active } => {
+                e.alarms.set_active(&id, active).await?;
+                crate::engine::refresh_reminders_card(e).await;
+                Response::Done
+            }
+            Request::SkipReminder { id } => {
+                e.alarms.skip(&id).await?;
+                crate::engine::refresh_reminders_card(e).await;
+                Response::Done
+            }
+            Request::DeleteReminder { id } => {
+                e.alarms.cancel(&id).await?;
+                crate::engine::refresh_reminders_card(e).await;
+                Response::Done
+            }
+            Request::PauseAlarms { minutes } => {
+                match minutes {
+                    None => e.alarms.resume().await?,
+                    Some(0) => e.alarms.pause(None).await?,
+                    Some(m) => e.alarms.pause(Some(chrono::Utc::now() + chrono::Duration::minutes(m.min(60 * 24 * 30) as i64))).await?,
+                }
+                Response::Done
+            }
         })
     }
 }
