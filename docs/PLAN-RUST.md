@@ -263,3 +263,17 @@ Reste : essais avec Monsieur (interface, conversation complète, présence, mém
 - **Annulation d'écho sobre** : le traitement d'Apple (≈ 20 % d'un cœur) ne tourne que pendant une conversation ;
   client au repos ≈ 5 % (≈ 1,5 % sans annulation d'écho).
 - **Liaison** : la fin de l'ancienne liaison d'un client relancé ne retire plus la nouvelle.
+
+## 18. Veilles, aiguillage, mémoire auto-organisée (28/11/2026)
+
+- **Veilles** (`akastand::watches`, l'équivalent sûr du « heartbeat » d'OpenClaw) : consignes que Monsieur dicte
+  (« préviens-moi si… », « chaque lundi à 8 h… »), exécutées seules par le cerveau avec des outils **en lecture
+  seule** (contexte contaminé d'office, ni HUD ni réglages ni MCP), compte rendu seulement si c'est nouveau (sinon
+  « RIEN ») : à la voix à la maison, au débrief ou en alerte ailleurs. 30 min au moins entre deux passages,
+  20 veilles et 48 passages par jour au plus (coût de l'abonnement). Réglages > Rappels, alarmes, veilles.
+- **Aiguillage** (`akastand::fastpath`) : l'heure, la date et les minuteurs répondus sans le cerveau (aucune attente,
+  aucun tour d'abonnement) ; une phrase longue ou ambiguë va toujours au cerveau. Minuteur = alarme courte avec
+  compte à rebours dans le HUD.
+- **Mémoire à la Letta** (`akastan-core::blocks`) : six blocs de mémoire de travail toujours dans le contexte,
+  réécrits par Alfred (`memoire.bloc`, validation après contenu externe) et rangés chaque nuit par le modèle local ;
+  notes datées en archives (80 plus récentes dans le contexte), `memoire.chercher` sur notes et conversations.
