@@ -205,7 +205,7 @@ type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str,
 const SERVICES: [ServiceSpec; 8] = [
     ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
-    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", "Banque", None),
+    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (Enable Banking ou GoCardless, lecture seule).", "Banque", None),
     ("internet", "Internet", "◍", 0x0a84ff, "Recherche avec les moteurs de votre choix (essayés dans l'ordre) et lecture de pages.", "Internet", Some("internet")),
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
@@ -263,6 +263,12 @@ pub struct SettingsWindow {
     mcp_tools: HashMap<String, Vec<akastan_link::proto::McpToolInfo>>,
     /// Listes d'outils déjà demandées (un échec n'est pas redemandé en boucle ; l'accès modifié efface la marque).
     mcp_tools_asked: std::collections::HashSet<String>,
+    /// Banques reliées par Enable Banking (demandées une fois à l'ouverture de la page).
+    bank_links: Option<Vec<akastan_link::proto::BankLinkInfo>>,
+    bank_name: String,
+    bank_return: String,
+    /// Autorisation ouverte dans le navigateur (en attente de l'adresse de retour).
+    bank_waiting: Option<String>,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
     /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
@@ -342,6 +348,10 @@ impl SettingsWindow {
             mcp_keys: HashMap::new(),
             mcp_tools: HashMap::new(),
             mcp_tools_asked: Default::default(),
+            bank_links: None,
+            bank_name: String::new(),
+            bank_return: String::new(),
+            bank_waiting: None,
             local,
             open: Default::default(),
             saved_at: None,
@@ -381,6 +391,13 @@ impl SettingsWindow {
                 self.blocks_cache = blocks;
             }
             Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
+            Ok(Response::BankLinks { items }) => self.bank_links = Some(items),
+            Ok(Response::BankLinkUrl { url, bank }) => {
+                crate::tiles::open_url(&url);
+                self.bank_waiting = Some(bank);
+                self.bank_return.clear();
+                self.fields.remove("bank-return");
+            }
             Ok(Response::Watches { items }) => self.watches_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
             Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
@@ -888,7 +905,7 @@ impl SettingsWindow {
         match id {
             "gmail" => !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD),
             "agenda" => s.calendar.source == CalendarSource::Mac || has(names::CALENDAR_ICS_URL) || self.medic.as_ref().is_some_and(|m| m.checks.iter().any(|c| c.group == "connecteurs" && c.name == "Agenda")),
-            "banque" => has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY) && !s.bank.account_ids.is_empty(),
+            "banque" => (has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY) && !s.bank.account_ids.is_empty()) || (!s.bank.enablebanking_app_id.is_empty() && has(names::ENABLEBANKING_KEY)),
             "internet" => self.engines_view().iter().any(|e| e.enabled && (!e.needs_key || has(&e.key_name()))),
             "marches" => !s.markets.watchlist.is_empty(),
             "github" => has(names::GITHUB_TOKEN),
@@ -896,6 +913,52 @@ impl SettingsWindow {
             "petkit" => has(names::PETKIT_EMAIL) && has(names::PETKIT_PASSWORD),
             _ => false,
         }
+    }
+
+    /// Banques Enable Banking : celles reliées (fin de l'accès), et en relier ou renouveler une.
+    fn bank_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.bank_links.is_none() {
+            self.bank_links = Some(Vec::new());
+            self.send(Request::BankLinks);
+        }
+        let mut rows: Vec<AnyElement> = self
+            .bank_links
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| row(&b.bank, &format!("{} compte{} · accès jusqu'au {}", b.accounts, if b.accounts > 1 { "s" } else { "" }, fr_date(&b.until)), div()))
+            .collect();
+        let commit: Commit = Rc::new(|this, v| {
+            this.bank_name = v.trim().to_string();
+            Ok(())
+        });
+        let input = self.input("bank-name", "", "Revolut, Société Générale…", false, commit, window, cx);
+        let link = small_button("bank-link", "Relier…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if !this.bank_name.is_empty() {
+                this.send(Request::BankLink { bank: this.bank_name.clone(), country: "FR".into() });
+            }
+            cx.notify();
+        }));
+        rows.push(row("Relier ou renouveler une banque", "Son nom tel qu'Enable Banking le connaît ; l'accord s'ouvre dans le navigateur.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(link)));
+        if let Some(bank) = self.bank_waiting.clone() {
+            let commit: Commit = Rc::new(|this, v| {
+                this.bank_return = v.trim().to_string();
+                Ok(())
+            });
+            let input = self.input("bank-return", "", "https://localhost/akastan?…", true, commit, window, cx);
+            let done = small_button("bank-code", "Valider", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if !this.bank_return.is_empty() {
+                    this.send(Request::BankCode { url: this.bank_return.clone() });
+                    this.bank_waiting = None;
+                    this.bank_links = None; // relue après l'enregistrement
+                }
+                cx.notify();
+            }));
+            rows.push(row(&format!("Adresse de retour ({bank})"), "À la fin, la page « localhost » ne s'affiche pas : copiez son adresse ici.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(done)));
+        }
+        rows.push(self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", self.draft.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx));
+        rows.push(self.stepper_row("horizon", "Horizon", "Jours de projection.", self.draft.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx));
+        rows
     }
 
     /// Champs d'un service intégré (dans sa fenêtre de configuration).
@@ -923,6 +986,7 @@ impl SettingsWindow {
                     self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
                 ], Some("L'adresse iCal secrète se trouve dans les réglages de partage de votre agenda."))
             }
+            "banque" if !s.bank.enablebanking_app_id.is_empty() => (self.bank_rows(window, cx), Some("Accès en lecture seule à vos comptes (Enable Banking, DSP2). Chaque banque donne son accord pour 180 jours environ ; renouvelez-le ici.")),
             "banque" => (vec![
                 self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
                 self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
@@ -2962,4 +3026,10 @@ pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalCheck
         ..Default::default()
     };
     gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsWindow::new(remote, events, local, window, cx))).ok()
+}
+
+/// « 2027-05-28 » → « 28/05/2027 ».
+fn fr_date(iso: &str) -> String {
+    let p: Vec<&str> = iso.split('-').collect();
+    if p.len() == 3 { format!("{}/{}/{}", p[2], p[1], p[0]) } else { iso.to_string() }
 }

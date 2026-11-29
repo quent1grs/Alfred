@@ -1006,6 +1006,13 @@ impl Engine {
         }
     }
 
+    /// Relevé bancaire tout de suite (banque tout juste reliée).
+    pub async fn poll_bank_now(&self) {
+        if let Some(c) = self.connectors.iter().find(|c| c.name() == "bank").cloned() {
+            self.poll_one(&c).await;
+        }
+    }
+
     async fn poll_one(&self, c: &Arc<dyn Connector>) {
         let t0 = std::time::Instant::now();
         let r = c.poll().await;

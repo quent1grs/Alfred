@@ -86,6 +86,12 @@ pub enum Request {
     RestartCore,
     /// Rappels et alarmes à venir.
     Reminders,
+    /// Banques reliées par Enable Banking.
+    BankLinks,
+    /// Ouvrir l'autorisation d'une banque (nom tel qu'Enable Banking le connaît, pays « FR »…).
+    BankLink { bank: String, country: String },
+    /// Adresse de retour de la banque (contient le code) : l'accès est enregistré.
+    BankCode { url: String },
     /// Activer ou désactiver une alarme.
     SetReminderActive { id: String, active: bool },
     /// Sauter la prochaine sonnerie d'une alarme.
@@ -143,6 +149,8 @@ pub enum Response {
     Medic { report: MedicReport },
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
+    BankLinks { items: Vec<BankLinkInfo> },
+    BankLinkUrl { url: String, bank: String },
     Watches { items: Vec<WatchInfo> },
     /// `mode` : none, key ou oauth.
     McpDetected { name: String, mode: String, detail: String },
@@ -170,6 +178,14 @@ pub struct WatchInfo {
     pub next: i64,
     pub last: String,
     pub active: bool,
+}
+
+/// Une banque reliée : son nom, la fin de l'accès (AAAA-MM-JJ), le nombre de comptes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BankLinkInfo {
+    pub bank: String,
+    pub until: String,
+    pub accounts: usize,
 }
 
 /// Un rappel ou une alarme, pour la page des réglages.

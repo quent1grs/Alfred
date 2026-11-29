@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc = "0.2.191"
 akastan-brain = { version = "0.2.0", path = "../akastan-brain" }
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 base64 = "0.23.1"

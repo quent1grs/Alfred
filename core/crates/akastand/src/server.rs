@@ -328,6 +328,57 @@ impl Core {
                 self.layout.update(&e.profile, |p| p.onboarded = true).map_err(|x| err(&x))?;
                 Response::Done
             }
+            Request::BankLinks => {
+                let stored = e.vault.get(akastan_core::secrets::names::ENABLEBANKING_SESSION);
+                let items = stored
+                    .map(|s| akastan_connectors::enablebanking::sessions(s.expose()))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|v| akastan_link::proto::BankLinkInfo {
+                        bank: v["banque"].as_str().unwrap_or("Banque").to_string(),
+                        until: v["valid_until"].as_str().and_then(|d| d.get(..10)).unwrap_or_default().to_string(),
+                        accounts: v["accounts"].as_array().map_or(0, |a| a.len()),
+                    })
+                    .collect();
+                Response::BankLinks { items }
+            }
+            Request::BankLink { bank, country } => {
+                let eb = enable_banking(e).await?;
+                let country = if country.trim().is_empty() { "FR".to_string() } else { country.trim().to_uppercase() };
+                let banks = eb.banks(&country).await.map_err(|x| err(&x))?;
+                let want = akastan_voice::text::normalize(&bank);
+                let found: Vec<&(String, i64)> = banks.iter().filter(|(n, _)| akastan_voice::text::normalize(n).contains(&want)).collect();
+                let (name, max) = match found.as_slice() {
+                    [one] => (*one).clone(),
+                    [] => return Err(format!("banque « {bank} » introuvable ({country})")),
+                    many => many
+                        .iter()
+                        .find(|(n, _)| akastan_voice::text::normalize(n) == want)
+                        .map(|x| (*x).clone())
+                        .ok_or_else(|| format!("plusieurs banques : {}", many.iter().take(6).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")))?,
+                };
+                let mut b = [0u8; 16];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).map_err(|_| "aléa indisponible".to_string())?;
+                let state: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                e.vault.set(akastan_core::secrets::names::ENABLEBANKING_STATE, &state).map_err(|x| err(&x))?;
+                let url = eb.start(&name, &country, max, &state).await.map_err(|x| err(&x))?;
+                Response::BankLinkUrl { url, bank: name }
+            }
+            Request::BankCode { url } => {
+                let eb = enable_banking(e).await?;
+                let (code, state) = akastan_connectors::enablebanking::code_from_url(&url).ok_or("aucun code dans cette adresse (autorisation refusée ou adresse incomplète)")?;
+                // l'état doit être celui de notre demande : une adresse venue d'ailleurs est refusée
+                if e.vault.get(akastan_core::secrets::names::ENABLEBANKING_STATE).is_none_or(|s| s.expose() != state) {
+                    return Err("cette adresse ne correspond pas à l'autorisation demandée : recommencez".into());
+                }
+                let sess = eb.session(&code).await.map_err(|x| err(&x))?;
+                let all = akastan_connectors::enablebanking::add_session(e.vault.get(akastan_core::secrets::names::ENABLEBANKING_SESSION).as_ref().map(|s| s.expose()), sess);
+                e.vault.set(akastan_core::secrets::names::ENABLEBANKING_SESSION, &all.to_string()).map_err(|x| err(&x))?;
+                let _ = e.vault.delete(akastan_core::secrets::names::ENABLEBANKING_STATE);
+                let en = e.clone();
+                tokio::spawn(async move { en.poll_bank_now().await });
+                Response::Done
+            }
             Request::Reminders => {
                 let list = e.reminders.upcoming(&["rappel", "alarme"]).await.map_err(|x| err(&x))?;
                 Response::Reminders {
@@ -401,4 +452,11 @@ fn validate_secret_name(name: &str) -> Result<(), String> {
     }
     let ok = name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_:-.".contains(c));
     if ok { Ok(()) } else { Err("nom de secret invalide".into()) }
+}
+
+/// Client Enable Banking du profil (identifiant d'application des réglages, clé privée du trousseau).
+async fn enable_banking(e: &crate::engine::Engine) -> Result<akastan_connectors::enablebanking::EnableBanking, String> {
+    let app = e.settings.read().await.bank.enablebanking_app_id.clone();
+    let key = e.vault.get(akastan_core::secrets::names::ENABLEBANKING_KEY).filter(|_| !app.is_empty()).ok_or("Enable Banking n'est pas configuré (identifiant et clé de l'application)")?;
+    Ok(akastan_connectors::enablebanking::EnableBanking::new(akastan_connectors::http_client(), &app, key))
 }

@@ -18,6 +18,22 @@ pub struct Whisper {
 }
 
 /// Coupe le journal de whisper.cpp (bavard, et jamais de texte dans nos journaux).
+/// À la fin du processus, sortie immédiate avant que ggml/Metal ne se détruise : avec un modèle encore chargé,
+/// sa destruction échoue (`GGML_ASSERT([rsets->data count] == 0)`) et le processus plante en quittant.
+/// Enregistré après le premier chargement : les fonctions de fin s'exécutent dans l'ordre inverse, celle-ci
+/// passe donc avant celle de ggml. Le système libère la mémoire et la carte graphique.
+fn exit_before_ggml() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        extern "C" fn quick_exit() {
+            unsafe { libc::_exit(0) }
+        }
+        unsafe {
+            libc::atexit(quick_exit);
+        }
+    });
+}
+
 pub fn quiet() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(whisper_rs::install_logging_hooks);
@@ -29,6 +45,7 @@ impl Whisper {
         let mut p = WhisperContextParameters::default();
         p.use_gpu(true);
         let ctx = WhisperContext::new_with_params(model, p).map_err(|e| Error::Model(e.to_string()))?;
+        exit_before_ggml();
         let threads = std::thread::available_parallelism().map(|n| n.get().min(8) as i32).unwrap_or(4);
         Ok(Self { ctx: Arc::new(Mutex::new(ctx)), threads })
     }
@@ -168,6 +185,7 @@ impl Vad {
         p.set_n_threads(1);
         p.set_use_gpu(false);
         let ctx = WhisperVadContext::new(&model.to_string_lossy(), p).map_err(|e| Error::Model(e.to_string()))?;
+        exit_before_ggml();
         Ok(Self { ctx })
     }
 
