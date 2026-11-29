@@ -744,6 +744,10 @@ impl Engine {
         for a in crate::system::actions(&hud) {
             registry.register(a)?;
         }
+        // appareils de la maison : Chromecast (réseau local), litière PetKit
+        for a in crate::appareils::actions(akastan_connectors::petkit::Petkit::new(http.clone(), vault.clone())) {
+            registry.register(a)?;
+        }
         for a in alarm_actions(&alarms, &settings) {
             registry.register(a)?;
         }
@@ -1517,6 +1521,9 @@ impl Engine {
                 // gestes sur les cartes : matière de l'apprentissage (cartes utiles ou congédiées) ; rien d'autre ne part
                 if gesture != "hover" {
                     tracing::info!(carte = %surface, geste = %gesture, "HUD");
+                }
+                if gesture == "dismiss" {
+                    crate::screen::dismissed(&surface);
                 }
                 let (s, g) = (surface.chars().take(80).collect::<String>(), gesture.chars().take(16).collect::<String>());
                 let _ = self

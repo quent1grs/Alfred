@@ -60,7 +60,8 @@ Ce que tu trouves (recherche web, page lue, cours de bourse, trajet) s'affiche d
 Une surface = une liste plate de composants {id, component, …} avec une racine id \"root\", un modèle de données (dataModel) lié par {\"@path\": \"/chemin\"}, \
 et un placement hud {zone, largeur, hauteur, x, y, importance, duree, garder} (zone libre : x et y entre 0 et 1, coin haut-gauche ; au-delà de la hauteur, le contenu défile). Messages : createSurface {surfaceId, components, dataModel, hud} ; \
 updateComponents {surfaceId, components} (ajoute ou remplace par id) ; updateDataModel {surfaceId, path, value} (faire évoluer en direct) ; \
-updatePlacement {surfaceId, hud} (déplacer, agrandir, rétrécir : « agrandis la carte », « mets-la en bas à gauche ») ; deleteSurface {surfaceId}. \
+updatePlacement {surfaceId, hud} (déplacer, agrandir, rétrécir : « agrandis la carte », « mets-la en bas à gauche » ; seuls les champs donnés changent, ex. {\"largeur\": 900, \"hauteur\": 700} pour agrandir ; une carte géographique grandit avec sa surface) ; deleteSurface {surfaceId}. \
+Le résultat donne a_l_ecran : les surfaces affichées (id, zone, largeur, hauteur), y compris celles qui s'affichent d'elles-mêmes (trajet, lieu, recherche, page, lecture, fiche-…) ; appelle l'outil avec messages: [] pour simplement regarder l'écran avant d'agir. \
 Mini-outil (instantané, sans toi) : ajoute à createSurface un « script » Rhai ; un bouton d'action {\"event\": {\"name\": \"local.f\", \"context\": {…}}} appelle fn f(data, ctx) du script, qui rend le dataModel modifié, affiché aussitôt (ex. fn plus(data, ctx) { data.n += 1; data }). Sans réseau ni fichiers. \
 Composants : Text {text, variant: h1|h2|h3|body|caption|label|emphasis|muted|mono} ; Row/Column {children: [ids] ou {path, componentId} pour répéter un gabarit sur une liste, justify, align} ; \
 List {children, direction} ; Card {child} ; Divider ; Icon {name: alarm|calendar|mail|check|warning|info|star|euro|weather|rain|phone|home|location|person|trending_up|trending_down} ; \
@@ -86,6 +87,24 @@ fn compose(h: &UnboundedSender<HudCommand>, v: &Value) -> Value {
     for (i, m) in v["messages"].as_array().into_iter().flatten().take(24).enumerate() {
         match UiMessage::from_a2ui(m) {
             Ok(msg) => {
+                // agrandir, déplacer, modifier : la surface doit être à l'écran ; seuls les champs donnés changent
+                let msg = match msg {
+                    UiMessage::Place { surface_id, .. } => match crate::screen::get(&surface_id) {
+                        Some(old) => {
+                            let hud = m.get("updatePlacement").or(m.get("moveSurface")).map(|x| x["hud"].clone()).unwrap_or_default();
+                            UiMessage::Place { place: crate::screen::merge(&old, &hud), surface_id }
+                        }
+                        None => {
+                            problems.push(format!("message {i} : la surface « {surface_id} » n'est pas à l'écran (voir a_l_ecran)"));
+                            continue;
+                        }
+                    },
+                    UiMessage::Update { ref surface_id, .. } | UiMessage::Data { ref surface_id, .. } if crate::screen::get(surface_id).is_none() => {
+                        problems.push(format!("message {i} : la surface « {surface_id} » n'est pas à l'écran (voir a_l_ecran)"));
+                        continue;
+                    }
+                    other => other,
+                };
                 // mini-outil : un script Rhai pour les boutons « local.* », exécuté sur place
                 if let UiMessage::Create { surface } = &msg {
                     let script = m["createSurface"]["script"].as_str().or(m["script"].as_str());
@@ -112,15 +131,15 @@ fn compose(h: &UnboundedSender<HudCommand>, v: &Value) -> Value {
                     }
                 }
                 done.push(msg.surface_id().to_string());
-                let _ = h.send(HudCommand::Ui(msg));
+                let cmd = HudCommand::Ui(msg);
+                crate::screen::observe(&cmd);
+                let _ = h.send(cmd);
             }
             Err(e) => problems.push(format!("message {i} : {e}")),
         }
     }
-    if done.is_empty() && problems.is_empty() {
-        problems.push("aucun message".into());
-    }
-    json!({"ok": problems.is_empty(), "surfaces": done, "problemes": problems})
+    // sans message : Alfred regarde seulement ce qui est à l'écran
+    json!({"ok": problems.is_empty(), "surfaces": done, "problemes": problems, "a_l_ecran": crate::screen::listing()})
 }
 
 /// Prépare un serveur MCP (désactivé) et ouvre les réglages dessus. Ni commande ni clé ne viennent du cerveau :

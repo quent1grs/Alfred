@@ -23,6 +23,7 @@ pub mod mouth;
 pub mod stt;
 pub mod tts;
 pub mod turn;
+pub mod kws;
 pub mod media;
 pub mod scribe;
 pub mod sip;

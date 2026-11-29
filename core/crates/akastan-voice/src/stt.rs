@@ -59,7 +59,7 @@ impl Whisper {
         let mut text = String::new();
         for i in 0..state.full_n_segments() {
             if let Some(seg) = state.get_segment(i) {
-                if seg.no_speech_probability() > 0.8 {
+                if seg.no_speech_probability() > 0.6 {
                     continue;
                 }
                 if let Ok(t) = seg.to_str_lossy() {
@@ -75,11 +75,44 @@ impl Whisper {
     }
 }
 
-/// Phrases que Whisper invente sur du silence ou du bruit (sous-titres de vidéos d'entraînement).
-fn clean_hallucinations(t: &str) -> String {
-    let n = crate::text::normalize(t);
-    const BOGUS: [&str; 6] = ["sous titres realises par la communaute d amara org", "merci d avoir regarde", "sous titrage st 501", "abonnez vous", "merci", "musique"];
-    if BOGUS.iter().any(|b| n == *b || n.starts_with("sous titres")) { String::new() } else { t.to_string() }
+/// Ce que Whisper invente sur du silence, de la musique ou du bruit (une télé, un film) : annotations entre
+/// crochets ou parenthèses (« [Musique] », « (Générique) »), notes de musique, et formules de fin de vidéo tirées
+/// des sous-titres qui ont servi à l'entraîner. Rendu vide si rien de parlé ne reste.
+pub fn clean_hallucinations(t: &str) -> String {
+    // annotations : [Musique], (Applaudissements), *rires*, ♪ …
+    static NOTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫🎵🎶]").unwrap());
+    let t = NOTES.replace_all(t, " ");
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = crate::text::normalize(&t);
+    if n.chars().filter(|c| c.is_alphanumeric()).count() < 2 {
+        return String::new();
+    }
+    // formules de vidéos (n'importe où dans la phrase)
+    const ANYWHERE: [&str; 12] = [
+        "sous titre", "amara", "merci d avoir regarde", "merci de votre attention", "abonnez vous", "n oubliez pas de vous abonner",
+        "generique", "st 501", "radio canada", "a la prochaine pour une nouvelle video", "like et abonne", "cliquez sur la cloche",
+    ];
+    // mots seuls qu'il sort sur du bruit
+    const ALONE: [&str; 9] = ["merci", "merci beaucoup", "musique", "applaudissements", "rires", "silence", "bruit", "fin", "bonne journee"];
+    if ANYWHERE.iter().any(|b| n.contains(b)) || ALONE.contains(&n.as_str()) {
+        return String::new();
+    }
+    t
+}
+
+#[cfg(test)]
+mod hallucination_tests {
+    use super::clean_hallucinations;
+
+    #[test]
+    fn noise_phrases_are_dropped_and_speech_kept() {
+        for bogus in ["[Musique]", "(Générique de fin)", "♪ ♪ ♪", "Sous-titres réalisés par la communauté d'Amara.org", "Merci d'avoir regardé cette vidéo !", "Générique", "Merci.", "..."] {
+            assert_eq!(clean_hallucinations(bogus), "", "{bogus}");
+        }
+        assert_eq!(clean_hallucinations("Quelle heure est-il ?"), "Quelle heure est-il ?");
+        assert_eq!(clean_hallucinations("[Musique] allume la lumière"), "allume la lumière");
+        assert_eq!(clean_hallucinations("merci Alfred, c'est parfait"), "merci Alfred, c'est parfait");
+    }
 }
 
 /// Détecteur de voix : probabilité de parole par fenêtre de 32 ms.

@@ -89,6 +89,18 @@ pub fn wake_request(transcript: &str) -> Option<String> {
     })
 }
 
+/// Mot bref qui fait taire Alfred pendant qu'il parle : « stop », « chut », « arrête », « tais-toi »…
+pub fn is_stop(said: &str) -> bool {
+    let n = normalize(said);
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    const STOP: [&str; 12] = ["stop", "chut", "arrete", "arretez", "arrete toi", "tais toi", "taisez vous", "silence", "ca suffit", "pause", "attends", "attendez"];
+    let joined = words.join(" ");
+    STOP.iter().any(|s| joined == *s || joined.starts_with(&format!("{s} ")) || joined.ends_with(&format!(" {s}")) || words.contains(s))
+}
+
 /// « Je confirme » / « annulez » dits par Monsieur (phrase courte, sans autre demande).
 pub fn decision(said: &str) -> Option<bool> {
     let n = normalize(said);
@@ -185,6 +197,11 @@ pub fn to_spoken(text: &str) -> String {
         LazyLock::new(|| Regex::new(r"(?P<neg>[-−–]\s?)?(?P<int>\d{1,3}(?:[  .]\d{3})+|\d+)(?:,(?P<dec>\d{1,2}))?\s?(?:€|EUR\b|euros?\b)").unwrap());
     static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?P<d>[0-3]?\d)/(?P<m>[01]?\d)(?:/(?P<y>\d{2,4}))?\b").unwrap());
     static NEG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w\d])[-−–](\d)").unwrap());
+    // « 10 h », « 10h30 », « 10 h 30 » (pas « km/h ») ; « 5 min »
+    static HOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w/])(?P<h>[0-2]?\d)\s?h(?:\s?(?P<m>[0-5]\d))?\b").unwrap());
+    static MINUTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?P<n>\d+)\s?min\b\.?").unwrap());
+    // apostrophes typographiques (que les modèles de langage emploient) : la voix les lit mal (« cesste »)
+    let text = &text.replace(['’', '‘', 'ʼ'], "'");
     let t = STAGE.replace_all(text, "");
     let t = AMOUNT.replace_all(&t, |c: &regex::Captures| {
         let n: u64 = c["int"].chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
@@ -208,6 +225,23 @@ pub fn to_spoken(text: &str) -> String {
             Some(y) => format!("{day} {} {}", MONTHS[m - 1], y.as_str()),
             None => format!("{day} {}", MONTHS[m - 1]),
         }
+    });
+    let t = HOURS.replace_all(&t, |c: &regex::Captures| {
+        let h: u32 = c["h"].parse().unwrap_or(0);
+        if h > 24 {
+            return c[0].to_string();
+        }
+        let hours = match h {
+            0 => "minuit".to_string(),
+            1 => "une heure".to_string(),
+            _ => format!("{h} heures"),
+        };
+        let minutes = c.name("m").map(|m| m.as_str().trim_start_matches('0')).filter(|m| !m.is_empty()).map(|m| format!(" {m}")).unwrap_or_default();
+        format!("{}{hours}{minutes}", &c[1])
+    });
+    let t = MINUTES.replace_all(&t, |c: &regex::Captures| {
+        let n: u64 = c["n"].parse().unwrap_or(0);
+        format!("{n} {}", if n <= 1 { "minute" } else { "minutes" })
     });
     let t = NEG.replace_all(&t, "${1}moins ${2}");
     t.replace("Akastan", "Akastane").replace("dashboard", "tableau de bord")
@@ -245,6 +279,36 @@ impl Sentences {
     pub fn finish(&mut self) -> Option<String> {
         let s = std::mem::take(&mut self.buf).trim().to_string();
         (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod spoken_tests {
+    use super::to_spoken;
+
+    #[test]
+    fn hours_minutes_and_apostrophes() {
+        assert_eq!(to_spoken("Rendez-vous à 10 h."), "Rendez-vous à 10 heures.");
+        assert_eq!(to_spoken("Départ 10h30, arrivée 11 h 05"), "Départ 10 heures 30, arrivée 11 heures 5");
+        assert_eq!(to_spoken("à 1 h du matin"), "à une heure du matin");
+        assert_eq!(to_spoken("dans 5 min"), "dans 5 minutes");
+        assert_eq!(to_spoken("vent à 30 km/h"), "vent à 30 km/h");
+        assert_eq!(to_spoken("C’est prêt"), "C'est prêt");
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::is_stop;
+
+    #[test]
+    fn short_stop_words() {
+        for w in ["Stop.", "chut", "Arrête !", "tais-toi", "Alfred, stop", "attends"] {
+            assert!(is_stop(w), "{w}");
+        }
+        for w in ["arrête de chercher les prix et donne-moi la météo", "quelle heure est-il", ""] {
+            assert!(!is_stop(w), "{w}");
+        }
     }
 }
 

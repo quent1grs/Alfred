@@ -66,6 +66,9 @@ pub mod names {
     pub const NAVITIA_API_KEY: &str = "navitia_api_key";
     /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
     pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
+    /// Litière PetKit : compte (de préférence dédié à Alfred, la litière lui étant partagée).
+    pub const PETKIT_EMAIL: &str = "petkit_email";
+    pub const PETKIT_PASSWORD: &str = "petkit_password";
 
     /// Liste affichée dans les réglages (nom, libellé).
     pub const KNOWN: &[(&str, &str)] = &[
@@ -79,6 +82,8 @@ pub mod names {
         (GOCARDLESS_SECRET_ID, "GoCardless : identifiant"),
         (GOCARDLESS_SECRET_KEY, "GoCardless : clé"),
         (NAVITIA_API_KEY, "Navitia (transports en commun)"),
+        (PETKIT_EMAIL, "PetKit : e-mail du compte"),
+        (PETKIT_PASSWORD, "PetKit : mot de passe"),
     ];
 }
 

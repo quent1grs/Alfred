@@ -202,7 +202,7 @@ enum Dialog {
 /// (identifiant, titre, pictogramme, couleur, rôle, nom dans Alfred Medic, essai)
 type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str, &'static str, Option<&'static str>);
 
-const SERVICES: [ServiceSpec; 7] = [
+const SERVICES: [ServiceSpec; 8] = [
     ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
     ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", "Banque", None),
@@ -210,6 +210,7 @@ const SERVICES: [ServiceSpec; 7] = [
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
     ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets et lieux autour (OpenStreetMap) ; transports en commun (Navitia).", "Cartes", None),
+    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état (niveau, bac plein, passages du chat) et commandes (nettoyer, désodoriser…).", "PetKit", None),
 ];
 
 struct Field {
@@ -846,6 +847,7 @@ impl SettingsWindow {
             "marches" => !s.markets.watchlist.is_empty(),
             "github" => has(names::GITHUB_TOKEN),
             "cartes" => true, // serveurs publics sans clé ; Navitia en plus
+            "petkit" => has(names::PETKIT_EMAIL) && has(names::PETKIT_PASSWORD),
             _ => false,
         }
     }
@@ -894,6 +896,10 @@ impl SettingsWindow {
                 self.text_row("maps-osrm", "Serveur d'itinéraires (OSRM)", "{profil} devient car, bike ou foot.", s.maps.osrm_url.clone(), |s, v| s.maps.osrm_url = v.trim().to_string(), window, cx),
                 self.text_row("maps-overpass", "Serveur de lieux (Overpass)", "", s.maps.overpass_url.clone(), |s, v| s.maps.overpass_url = v.trim().to_string(), window, cx),
             ], Some("OpenStreetMap fonctionne sans clé. Clé Navitia gratuite sur navitia.io (SNCF, TCL et la plupart des réseaux). Seules les adresses demandées partent.")),
+            "petkit" => (vec![
+                self.secret_row(names::PETKIT_EMAIL.into(), "E-mail du compte PetKit", window, cx),
+                self.secret_row(names::PETKIT_PASSWORD.into(), "Mot de passe PetKit", window, cx),
+            ], Some("Conseil : créez un compte PetKit pour Alfred et partagez-lui la litière depuis l'application (Partage familial) ; se connecter avec votre compte principal peut déconnecter votre téléphone. Le mot de passe part haché, en HTTPS, vers le serveur européen de PetKit.")),
             "github" => (vec![
                 self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
                 self.secret_row(names::GITHUB_TOKEN.into(), "Jeton d'accès", window, cx),
@@ -1381,6 +1387,7 @@ impl SettingsWindow {
             }
             "marches" => vec![if s.markets.watchlist.is_empty() { "Aucune valeur suivie".into() } else { format!("{} · alerte à {} %", s.markets.watchlist.iter().take(4).cloned().collect::<Vec<_>>().join(", "), s.markets.alert_pct) }],
             "github" => vec![if s.github.login.is_empty() { "Aucun compte".into() } else { format!("@{}", s.github.login) }],
+            "petkit" => vec![if has(names::PETKIT_EMAIL) { "Compte renseigné".into() } else { "Aucun compte".into() }],
             "cartes" => vec![if has(names::NAVITIA_API_KEY) { "OpenStreetMap · transports en commun".into() } else { "OpenStreetMap · sans transports en commun".into() }],
             _ => Vec::new(),
         }

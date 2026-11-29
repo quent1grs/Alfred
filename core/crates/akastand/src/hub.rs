@@ -68,6 +68,7 @@ impl Hub {
         let h = hub.clone();
         tokio::spawn(async move {
             while let Some(cmd) = hud_rx.recv().await {
+                crate::screen::observe(&cmd);
                 h.route(ToClient::Hud(cmd));
             }
         });

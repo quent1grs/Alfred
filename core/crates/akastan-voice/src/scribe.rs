@@ -99,7 +99,7 @@ impl Scribe {
             let Message::Text(t) = msg.map_err(ws_err)? else { continue };
             let v: Value = serde_json::from_str(&t).unwrap_or(Value::Null);
             match v["message_type"].as_str().unwrap_or_default() {
-                "committed_transcript" | "committed_transcript_with_timestamps" => return Ok(Some(v["text"].as_str().unwrap_or_default().trim().to_string())),
+                "committed_transcript" | "committed_transcript_with_timestamps" => return Ok(Some(crate::stt::clean_hallucinations(v["text"].as_str().unwrap_or_default().trim()))),
                 // erreurs connues (liste d'ElevenLabs) : on ne journalise que le type, jamais le texte
                 e @ ("error" | "auth_error" | "quota_exceeded" | "transcriber_error" | "input_error" | "invalid_request" | "commit_throttled" | "unaccepted_terms" | "rate_limited" | "queue_overflow" | "resource_exhausted" | "session_time_limit_exceeded" | "chunk_size_exceeded" | "insufficient_audio_activity") => {
                     return Err(Error::Audio(format!("Scribe : {e}")));

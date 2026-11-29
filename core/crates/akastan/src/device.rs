@@ -188,7 +188,10 @@ impl Device {
                 }
             };
             let t0 = Instant::now();
-            match transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone())).await {
+            // une tentative bloquée (réveil de veille, réseau qui change) ne doit pas figer la reconnexion
+            let attempt = tokio::time::timeout(Duration::from_secs(10), transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone()))).await;
+            let attempt = attempt.unwrap_or_else(|_| Err(akastan_link::transport::LinkError::Io("délai de connexion dépassé".into())));
+            match attempt {
                 Ok((_endpoint, conn)) => {
                     backoff = Duration::from_secs(1);
                     local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), cfg.core.clone());
@@ -370,9 +373,11 @@ impl Device {
                 }
             }
         });
+        let kws = akastan_voice::models::kws().await;
         let ears = Ears {
             vad,
             wake,
+            kws: kws.clone(),
             stt_path,
             stt: std::sync::Mutex::new(Some(stt)),
             unload_idle: self.unload_idle.clone(),
@@ -383,6 +388,7 @@ impl Device {
             wake_word: self.wake_word.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
+        local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });
         if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
             local_check(&self.local, "Micro", Health::Down, None, e.to_string());
         }

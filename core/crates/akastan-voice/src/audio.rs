@@ -130,12 +130,23 @@ impl Mic {
     pub fn open() -> Result<(Self, mpsc::UnboundedReceiver<Vec<f32>>)> {
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
+        // avec l'annulation d'écho, le micro passe par elle quand elle tourne, et par le micro ordinaire sinon
         #[cfg(target_os = "macos")]
-        if vpio::active() {
-            vpio::attach_mic(Some(tx));
-            tracing::info!("micro : annulation d'écho du Mac");
-            return Ok((Self { stop, thread: None, echo: true }, rx));
+        let echo = vpio::active();
+        #[cfg(not(target_os = "macos"))]
+        let echo = false;
+        #[cfg(target_os = "macos")]
+        if echo {
+            vpio::attach_mic(Some(tx.clone()));
+            tracing::info!("micro : annulation d'écho du Mac pendant les conversations, micro ordinaire sinon");
         }
+        // le micro ordinaire se tait quand l'unité d'annulation d'écho fournit le son
+        let quiet = move || {
+            #[cfg(target_os = "macos")]
+            return echo && vpio::running();
+            #[cfg(not(target_os = "macos"))]
+            false
+        };
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let s = stop.clone();
         let thread = std::thread::Builder::new()
@@ -150,8 +161,8 @@ impl Mic {
                     let (rate, ch) = (config.sample_rate, config.channels as usize);
                     let err = |e| tracing::warn!(erreur = %e, "micro");
                     let stream = match format {
-                        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(config, move |d, _| { let _ = tx.send(resample(&mono(d, ch, |x| x), rate, RATE)); }, err, None),
-                        SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(config, move |d, _| { let _ = tx.send(resample(&mono(d, ch, |x| x as f32 / 32768.0), rate, RATE)); }, err, None),
+                        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(config, move |d, _| { if !quiet() { let _ = tx.send(resample(&mono(d, ch, |x| x), rate, RATE)); } }, err, None),
+                        SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(config, move |d, _| { if !quiet() { let _ = tx.send(resample(&mono(d, ch, |x| x as f32 / 32768.0), rate, RATE)); } }, err, None),
                         f => return Err(Error::Audio(format!("format de micro non pris en charge : {f:?}"))),
                     }
                     .map_err(|e| Error::Audio(e.to_string()))?;
@@ -173,7 +184,7 @@ impl Mic {
             })
             .map_err(|e| Error::Audio(e.to_string()))?;
         ready_rx.recv().map_err(|_| Error::Audio("micro".into()))??;
-        Ok((Self { stop, thread: Some(thread), echo: false }, rx))
+        Ok((Self { stop, thread: Some(thread), echo }, rx))
     }
 }
 

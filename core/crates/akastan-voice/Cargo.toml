@@ -21,6 +21,7 @@ rsipstack = { version = "0.8.8", features = ["srv_lookup"] }
 rustfft = "6.4.1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 strsim = "0.11.1"

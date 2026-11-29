@@ -31,7 +31,12 @@ const START_PROB: f32 = 0.6;
 const STOP_PROB: f32 = 0.35;
 const END_SILENCE: Duration = Duration::from_millis(700);
 /// Avec Smart Turn : silence à partir duquel on demande au modèle si la phrase est finie.
-const SEMANTIC_PAUSE: Duration = Duration::from_millis(200);
+const SEMANTIC_PAUSE: Duration = Duration::from_millis(400);
+/// Avec Smart Turn : certitude exigée que la phrase est finie (en dessous, on attend encore).
+const COMPLETE_PROB: f32 = 0.7;
+/// Pendant qu'Alfred parle, il faut au moins cela de parole continue pour l'interrompre (un bruit, un reste
+/// d'écho ne suffisent pas).
+const BARGE_IN_SPEECH: f32 = 0.6;
 /// Avec Smart Turn, en conversation : attente maximale quand Monsieur hésite (phrase jugée inachevée).
 pub const PATIENCE: Duration = Duration::from_millis(1800);
 const MAX_SEGMENT: f32 = 15.0;
@@ -158,7 +163,7 @@ impl Segmenter {
                         None => self.silent >= samples(END_SILENCE),
                         Some(t) => {
                             self.silent >= self.patience
-                                || (self.silent >= samples(SEMANTIC_PAUSE) && t.complete(c).map(|p| p >= 0.5).unwrap_or(self.silent >= samples(END_SILENCE)))
+                                || (self.silent >= samples(SEMANTIC_PAUSE) && t.complete(c).map(|p| p >= COMPLETE_PROB).unwrap_or(self.silent >= samples(END_SILENCE)))
                         }
                     };
                 if done { Seg::Done(self.current.take().unwrap_or_default()) } else { Seg::None }
@@ -274,6 +279,9 @@ pub enum Heard {
 pub struct Ears {
     pub vad: std::path::PathBuf,
     pub wake: Arc<Whisper>,
+    /// Détecteur dédié du mot « Alfred », appris sur la voix de Monsieur (voir [`crate::kws`]). Sans lui, le mot
+    /// est cherché par le petit modèle Whisper.
+    pub kws: Option<Arc<crate::kws::Detector>>,
     /// Modèle de transcription (chargé à la demande s'il a été libéré au repos).
     pub stt_path: std::path::PathBuf,
     pub stt: std::sync::Mutex<Option<Arc<Whisper>>>,
@@ -321,6 +329,9 @@ impl Ears {
         let mut smart = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
         let mut seg = Segmenter::new(Vad::load(&self.vad)?).with_turn(if smart { turn.clone() } else { None });
         let mut last_use = std::time::Instant::now();
+        // parole commencée pendant qu'Alfred parlait : elle ne l'interrompt qu'une fois confirmée
+        let mut barging = false;
+        let confirm = ((PRE_ROLL + BARGE_IN_SPEECH) * RATE as f32) as usize;
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
             let want = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
@@ -342,11 +353,18 @@ impl Ears {
             let active = *conversation.borrow();
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
             match seg.push(&block) {
-                Seg::Started if talking => {
-                    self.speaker.flush();
-                    let _ = out.send(Heard::Interrupt);
+                Seg::Started if talking => barging = true,
+                Seg::Done(rec) if barging && rec.len() < confirm => {
+                    // parole brève pendant qu'Alfred parlait : un « stop », « chut », « arrête » le fait taire ;
+                    // sinon c'est un bruit ou un reste d'écho (ni interruption, ni phrase)
+                    barging = false;
+                    if self.speaker.pending_secs() > 0.05 && crate::text::is_stop(&self.full(rec).await) {
+                        self.speaker.flush();
+                        let _ = out.send(Heard::Interrupt);
+                    }
                 }
                 Seg::Done(rec) => {
+                    barging = false;
                     last_use = std::time::Instant::now();
                     if active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed) {
                         if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
@@ -357,6 +375,23 @@ impl Ears {
                         if !said.trim().is_empty() {
                             let _ = out.send(Heard::Utterance { text: said, wake: !active });
                         }
+                    } else if let Some(det) = self.kws.clone() {
+                        // détecteur dédié : quelques millisecondes, aucun modèle Whisper réveillé si ce n'est pas « Alfred »
+                        if rec.len() as f32 / RATE as f32 > MAX_SEGMENT {
+                            continue;
+                        }
+                        let pcm = rec.clone();
+                        if !tokio::task::spawn_blocking(move || det.heard(&pcm)).await.unwrap_or(false) {
+                            continue;
+                        }
+                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                            continue;
+                        }
+                        let said = self.full(rec).await;
+                        // le noyau cherche « Alfred » dans la phrase : on le remet si la transcription l'a avalé
+                        let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
+                        let _ = out.send(Heard::Utterance { text, wake: true });
                     } else if rec.len() as f32 / RATE as f32 <= MAX_WAKE_SEGMENT || *conversation.borrow() {
                         // « Alfred » : petit modèle d'abord ; le grand seulement si une demande suit le mot d'appel
                         let heard = Self::transcribe(&self.wake, rec.clone(), WAKE_PROMPT).await;
@@ -381,6 +416,13 @@ impl Ears {
                     }
                 }
                 Seg::Started | Seg::None => {}
+            }
+            if barging && seg.current().len() >= confirm {
+                barging = false;
+                if self.speaker.pending_secs() > 0.05 {
+                    self.speaker.flush();
+                    let _ = out.send(Heard::Interrupt);
+                }
             }
         }
         Err(Error::Audio("micro fermé".into()))

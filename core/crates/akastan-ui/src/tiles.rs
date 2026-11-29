@@ -1,6 +1,7 @@
-//! Tuiles de carte pour le composant `Map` du HUD : fond OpenStreetMap au style sombre de CARTO (accordé au HUD),
-//! téléchargées en arrière-plan, gardées en mémoire et sur disque (30 jours). Ce qui sort : les numéros de
-//! tuiles de la zone affichée, rien d'autre. Attribution affichée sur chaque carte.
+//! Tuiles de carte pour le composant `Map` du HUD : la carte standard d'OpenStreetMap (sans clé ; CARTO en
+//! exige une désormais), téléchargées en arrière-plan, gardées en mémoire et sur disque (30 jours), comme le
+//! demande le règlement des serveurs d'OpenStreetMap (usage modéré, identifié, avec cache). Ce qui sort : les
+//! numéros de tuiles de la zone affichée, rien d'autre. Attribution affichée sur chaque carte.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui_kit::{Image, ImageFormat};
 
 pub const SIZE: f64 = 256.0;
-pub const ATTRIBUTION: &str = "© OpenStreetMap · © CARTO";
+pub const ATTRIBUTION: &str = "© les contributeurs d'OpenStreetMap";
 
 enum Tile {
     Loading,
@@ -37,7 +38,7 @@ static HTTP: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
 
 fn disk_path(z: u8, x: u32, y: u32) -> Option<std::path::PathBuf> {
     let d = directories::ProjectDirs::from("fr", "Akastan", "Akastan")?;
-    Some(d.cache_dir().join("tiles").join(z.to_string()).join(x.to_string()).join(format!("{y}.png")))
+    Some(d.cache_dir().join("tiles-osm").join(z.to_string()).join(x.to_string()).join(format!("{y}.png")))
 }
 
 async fn fetch(z: u8, x: u32, y: u32) -> Option<Vec<u8>> {
@@ -49,8 +50,7 @@ async fn fetch(z: u8, x: u32, y: u32) -> Option<Vec<u8>> {
     {
         return Some(b);
     }
-    let sub = ["a", "b", "c", "d"][((x + y) % 4) as usize];
-    let url = format!("https://{sub}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}@2x.png");
+    let url = format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
     let r = HTTP.as_ref()?.get(url).send().await.ok()?.error_for_status().ok()?;
     let bytes = r.bytes().await.ok()?.to_vec();
     if !bytes.starts_with(b"\x89PNG") {

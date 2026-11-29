@@ -40,6 +40,16 @@ struct VoiceState {
 /// La voix d'Alfred, encodée en Opus et envoyée à l'appareil. L'attente de lecture est estimée à l'horloge.
 pub struct RemoteVoice {
     st: Mutex<VoiceState>,
+    /// Ce qu'Alfred a dit récemment : une « phrase de Monsieur » qui le reprend est l'écho de sa propre voix.
+    said: Mutex<std::collections::VecDeque<(Instant, String)>>,
+}
+
+/// Durée pendant laquelle ce qu'Alfred a dit peut revenir en écho.
+const ECHO_MEMORY: Duration = Duration::from_secs(60);
+
+/// Mots significatifs d'une phrase (minuscules, sans accents ni ponctuation, trois lettres au moins).
+fn words(t: &str) -> Vec<String> {
+    akastan_voice::text::normalize(t).split(' ').filter(|w| w.chars().count() >= 3).map(String::from).collect()
 }
 
 impl RemoteVoice {
@@ -50,7 +60,31 @@ impl RemoteVoice {
         }
         Arc::new(Self {
             st: Mutex::new(VoiceState { target: None, encoder, leftover: Vec::new(), last_push: Instant::now(), playback_end: Instant::now(), generation: 1 }),
+            said: Mutex::new(std::collections::VecDeque::new()),
         })
+    }
+
+    /// Note une phrase qu'Alfred va dire.
+    pub fn remember(&self, sentence: &str) {
+        let mut g = self.said.lock().unwrap();
+        g.retain(|(t, _)| t.elapsed() < ECHO_MEMORY);
+        g.push_back((Instant::now(), sentence.to_string()));
+    }
+
+    /// La phrase « entendue » reprend surtout des mots qu'Alfred vient de dire : c'est sa propre voix revenue par
+    /// le micro (annulation d'écho imparfaite), pas Monsieur.
+    pub fn echo_of(&self, heard: &str) -> bool {
+        let heard = words(heard);
+        if heard.len() < 2 {
+            return false;
+        }
+        let g = self.said.lock().unwrap();
+        let recent: std::collections::HashSet<String> = g.iter().filter(|(t, _)| t.elapsed() < ECHO_MEMORY).flat_map(|(_, s)| words(s)).collect();
+        if recent.is_empty() {
+            return false;
+        }
+        let shared = heard.iter().filter(|w| recent.contains(*w)).count();
+        shared as f32 / heard.len() as f32 >= 0.7
     }
 
     /// Appareil qui reçoit la voix (et les états de conversation).
@@ -192,10 +226,14 @@ impl RemoteHome {
                         text
                     };
                     let Some(c) = conv.as_mut() else { continue };
-                    c.last_activity = Instant::now();
                     if said.trim().is_empty() {
                         continue;
                     }
+                    if self.voice.echo_of(&said) {
+                        tracing::info!("écho de la voix d'Alfred ignoré");
+                        continue;
+                    }
+                    c.last_activity = Instant::now();
                     // aiguillage : l'heure, la date, un minuteur, sans le cerveau
                     let tz = self.engine.settings.read().await.tz();
                     if let Some(f) = crate::fastpath::answer(&said, chrono::Utc::now(), tz) {
@@ -379,6 +417,7 @@ impl RemoteHome {
         let mut parts = s.push(text);
         parts.extend(s.finish());
         for p in parts {
+            self.voice.remember(&p);
             if let Err(e) = tts.speak(&p, self.voice.as_ref(), &cancel).await {
                 tracing::warn!(erreur = %e, "voix");
             }
@@ -418,6 +457,7 @@ impl RemoteHome {
                         let _ = hud.send(HudCommand::Presence(Presence::Speaking));
                         spoke = true;
                     }
+                    voice.remember(&p);
                     let Some(t) = &tts else { continue };
                     if stream.is_none() && !fallback {
                         let opened = match opening.take() {
@@ -447,6 +487,7 @@ impl RemoteHome {
             if let Some(p) = s.finish()
                 && !cancel_v.is_cancelled()
                 && let Some(t) = &tts {
+                    voice.remember(&p);
                     match &stream {
                         Some(st) => {
                             st.say(p);
@@ -494,5 +535,21 @@ impl RemoteHome {
         c.last_activity = Instant::now();
         self.hud(HudCommand::Presence(Presence::Listening));
         end
+    }
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+
+    #[test]
+    fn own_voice_is_recognised_but_monsieur_is_not() {
+        let v = RemoteVoice::new();
+        v.remember("Vous m'avez demandé le prix des Bose QuietComfort, Monsieur.");
+        v.remember("Je l'affiche à droite de l'écran.");
+        assert!(v.echo_of("le prix des Bose QuietComfort"), "sa propre phrase, revenue par le micro");
+        assert!(v.echo_of("je l'affiche à droite de l'écran"));
+        assert!(!v.echo_of("et combien coûtent les Sony ?"), "une vraie question de Monsieur");
+        assert!(!v.echo_of("merci"), "trop court pour juger");
     }
 }

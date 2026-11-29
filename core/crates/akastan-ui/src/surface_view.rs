@@ -47,6 +47,17 @@ struct R<'a> {
     nodes: Cell<usize>,
     /// Largeur intérieure du cadre (cartes).
     width: f32,
+    /// Hauteur en plus donnée à la première carte géographique quand la surface est plus haute que son contenu
+    /// (Alfred ou Monsieur l'ont agrandie) : la carte grandit au lieu de laisser un vide.
+    map_extra: Cell<f32>,
+}
+
+/// Hauteur gagnée par la carte géographique d'une surface agrandie.
+fn map_extra(s: &Surface, height: Option<f32>) -> f32 {
+    match height {
+        Some(h) => (h - estimate_height(s)).max(0.0),
+        None => 0.0,
+    }
 }
 
 fn key(s: &Surface, id: &str, base: &str, what: &str) -> SharedString {
@@ -299,7 +310,8 @@ impl R<'_> {
             Kind::Map { center, zoom, markers, route, height } => {
                 let path = ui::geo_path(route, sc);
                 let marks: Vec<(f64, f64, Rgba, String)> = markers.iter().map(|m| (m.at[0], m.at[1], color(m.color.as_deref().or(Some("accent"))), m.label.clone())).collect();
-                map_el(*center, *zoom, &path, &marks, self.width as f64, height.unwrap_or(300.0) as f64)
+                let extra = self.map_extra.replace(0.0);
+                map_el(key(self.s, id, base, "map").to_string(), *center, *zoom, &path, &marks, self.width as f64, (height.unwrap_or(300.0) + extra) as f64)
             }
             Kind::Unsupported => div().into_any_element(),
         }
@@ -307,7 +319,64 @@ impl R<'_> {
 }
 
 /// Carte réelle : tuiles, tracé, repères et leurs noms, attribution.
-fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: &[(f64, f64, Rgba, String)], w: f64, h: f64) -> AnyElement {
+/// Vue d'une carte réglée par Monsieur : niveaux de zoom ajoutés, décalage (pixels au zoom courant), glissé en
+/// cours, défilement accumulé.
+#[derive(Default, Clone, Copy)]
+struct MapView {
+    dz: i32,
+    pan: (f64, f64),
+    drag: Option<(f32, f32)>,
+    wheel: f32,
+}
+
+static MAP_VIEWS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, MapView>>> = std::sync::LazyLock::new(Default::default);
+
+fn map_view(key: &str) -> MapView {
+    MAP_VIEWS.lock().unwrap().get(key).copied().unwrap_or_default()
+}
+
+fn map_update(key: &str, f: impl FnOnce(&mut MapView)) {
+    let mut g = MAP_VIEWS.lock().unwrap();
+    if g.len() > 200 {
+        g.clear();
+    }
+    f(g.entry(key.to_string()).or_default());
+}
+
+/// Zoom d'un cran (+1 ou -1) autour du centre affiché.
+fn map_zoom(key: &str, step: i32) {
+    map_update(key, |v| {
+        let dz = (v.dz + step).clamp(-10, 10);
+        let k = 2f64.powi(dz - v.dz);
+        v.pan = (v.pan.0 * k, v.pan.1 * k);
+        v.dz = dz;
+    });
+}
+
+/// Bouton rond de la carte (+ / −).
+fn map_button(key: String, label: &'static str, step: i32) -> AnyElement {
+    div()
+        .size(px(26.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme::RADIUS_XS))
+        .bg(theme::plaque())
+        .border(px(1.0))
+        .border_color(theme::alpha(theme::accent(), 0.35))
+        .text_size(px(16.0))
+        .text_color(theme::text())
+        .cursor_pointer()
+        .child(label)
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+            map_zoom(&key, step);
+            cx.stop_propagation();
+            window.refresh();
+        })
+        .into_any_element()
+}
+
+fn map_el(key: String, center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: &[(f64, f64, Rgba, String)], w: f64, h: f64) -> AnyElement {
     use crate::tiles;
     let mut pts: Vec<[f64; 2]> = path.to_vec();
     pts.extend(marks.iter().map(|m| [m.0, m.1]));
@@ -323,6 +392,11 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         }
         _ => tiles::fit(&pts, w, h),
     };
+    // réglages de Monsieur : zoom en plus ou en moins, carte déplacée
+    let view = map_view(&key);
+    let z2 = (z as i32 + view.dz).clamp(2, 19) as u8;
+    let k = 2f64.powi(z2 as i32 - z as i32);
+    let (z, c) = (z2, (c.0 * k - view.pan.0, c.1 * k - view.pan.1));
     let (left, top) = (c.0 - w / 2.0, c.1 - h / 2.0);
     let n = 2u32.pow(z as u32) as i64;
     let mut layer = div().absolute().inset_0();
@@ -398,6 +472,7 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
             .whitespace_nowrap()
             .child(m.3.clone())
     });
+    let (k_down, k_move, k_up, k_wheel) = (key.clone(), key.clone(), key.clone(), key.clone());
     div()
         .relative()
         .w(px(w as f32))
@@ -405,6 +480,47 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         .overflow_hidden()
         .rounded(px(theme::RADIUS_SM))
         .bg(theme::well())
+        .cursor_grab()
+        // glisser pour déplacer la carte (la carte du HUD, elle, ne bouge pas)
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |ev, _, cx| {
+            map_update(&k_down, |v| v.drag = Some((f32::from(ev.position.x), f32::from(ev.position.y))));
+            cx.stop_propagation();
+        })
+        .on_mouse_move(move |ev, window, _| {
+            let Some((x0, y0)) = map_view(&k_move).drag else { return };
+            if ev.pressed_button != Some(gpui_kit::MouseButton::Left) {
+                map_update(&k_move, |v| v.drag = None);
+                return;
+            }
+            let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
+            map_update(&k_move, |v| {
+                v.pan = (v.pan.0 + (x - x0) as f64, v.pan.1 + (y - y0) as f64);
+                v.drag = Some((x, y));
+            });
+            window.refresh();
+        })
+        .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, _| map_update(&k_up, |v| v.drag = None))
+        // molette ou défilement vertical à deux doigts : zoom (l'horizontal reste au geste de congé)
+        .on_scroll(move |ev, window, cx| {
+            let d = ev.delta.pixel_delta(window.line_height());
+            let (dx, dy) = (f32::from(d.x), f32::from(d.y));
+            if dy.abs() <= dx.abs() {
+                return;
+            }
+            cx.stop_propagation();
+            let mut step = 0;
+            map_update(&k_wheel, |v| {
+                v.wheel += dy;
+                if v.wheel.abs() >= 40.0 {
+                    step = if v.wheel > 0.0 { 1 } else { -1 };
+                    v.wheel = 0.0;
+                }
+            });
+            if step != 0 {
+                map_zoom(&k_wheel, step);
+                window.refresh();
+            }
+        })
         .child(layer)
         .child(overlay)
         .children(labels.collect::<Vec<_>>())
@@ -415,6 +531,8 @@ fn map_el(center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64; 2]], marks: 
         .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(12.0)).h(px(1.0)).bg(theme::accent()))
         .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(1.0)).h(px(12.0)).bg(theme::accent()))
         .child(div().absolute().bottom(px(6.0)).right(px(6.0)).px(px(6.0)).py(px(1.0)).rounded(px(theme::RADIUS_XS)).bg(theme::plaque()).text_size(px(9.5)).text_color(theme::muted()).child(tiles::ATTRIBUTION))
+        // zoom
+        .child(div().absolute().top(px(8.0)).right(px(8.0)).flex().flex_col().gap(px(4.0)).child(map_button(key.clone(), "+", 1)).child(map_button(key, "−", -1)))
         .into_any_element()
 }
 
@@ -635,7 +753,7 @@ fn tone(s: &Surface) -> hud_view::Tone {
 
 /// Une surface dans son cadre (verre, liseré selon l'importance).
 pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD, map_extra: Cell::new(map_extra(s, s.place.height)) };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let content = r.node(root, "", 0);
     // hauteur choisie par Alfred : le contenu défile au-delà
@@ -753,9 +871,12 @@ impl SurfaceWindow {
 }
 
 impl Render for SurfaceWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut s = self.surface.clone();
-        s.place.width = None; // la fenêtre a déjà la bonne largeur
+        // la surface prend la taille de sa fenêtre (agrandie par Alfred ou à la main) : sa carte suit
+        let vp = window.viewport_size();
+        s.place.width = Some(f32::from(vp.width) - 2.0 * WINDOW_MARGIN);
+        s.place.height = Some(f32::from(vp.height) - 2.0 * WINDOW_MARGIN);
         let dx = self.drag.map_or(0.0, |d| d.1);
         div()
             .id("surface")
@@ -822,7 +943,7 @@ impl Render for SurfaceWindow {
 
 /// Le cadre remplit la fenêtre (surface cliquable).
 fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD };
+    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD, map_extra: Cell::new(map_extra(s, s.place.height)) };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let plate = hud_view::frame(tone(s))
         .size_full()

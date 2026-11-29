@@ -9,6 +9,7 @@
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
 mod alarms;
+mod appareils;
 mod alfred;
 mod call;
 mod code_mode;
@@ -22,6 +23,7 @@ mod medic;
 mod ollama;
 mod phone;
 mod remote_home;
+mod screen;
 mod server;
 mod service;
 mod shown;
@@ -143,7 +145,30 @@ fn main() {
             tracing::info!(code = %core.new_pairing_code(), "aucun appareil : code d'appairage (10 min)");
         }
         let c = core.clone();
-        tokio::spawn(async move { c.serve(ep).await });
+        let owner = core.clone();
+        tokio::spawn(async move {
+            // l'écoute peut se fermer (veille du Mac, réseau qui change) : elle est recréée sur le même port, sinon
+            // le noyau continuerait de tourner sans plus accepter aucun appareil
+            let mut ep = ep;
+            loop {
+                c.clone().serve(ep.clone()).await;
+                tracing::warn!(adresse = %listen, "écoute du noyau interrompue : relance");
+                ep.close(0u32.into(), b"relance");
+                drop(ep);
+                let mut wait = std::time::Duration::from_secs(1);
+                ep = loop {
+                    tokio::time::sleep(wait).await;
+                    match akastan_link::transport::server(&owner.identity, listen) {
+                        Ok(e) => break e,
+                        Err(e) => {
+                            tracing::warn!(erreur = %e, "écoute du noyau : nouvel essai");
+                            wait = (wait * 2).min(std::time::Duration::from_secs(30));
+                        }
+                    }
+                };
+                tracing::info!(adresse = %listen, "écoute du noyau rétablie");
+            }
+        });
         let restart = tokio::select! {
             _ = terminated() => false,
             _ = core.restart.notified() => true,

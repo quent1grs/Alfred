@@ -51,6 +51,39 @@ pub const TURN: Model = Model {
     sha256: Some("ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"),
 };
 
+/// Détecteur du mot « Alfred » : spectre mel et empreintes de parole d'openWakeWord v0.5.1 (Apache-2.0),
+/// révision et empreintes figées.
+pub const KWS_MEL: Model = Model {
+    file: "oww-melspectrogram-0.5.1.onnx",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx",
+    min_bytes: 900_000,
+    sha256: Some("ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f"),
+};
+pub const KWS_EMB: Model = Model {
+    file: "oww-embedding-0.5.1.onnx",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx",
+    min_bytes: 1_200_000,
+    sha256: Some("70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
+};
+
+/// Les deux modèles du détecteur « Alfred », téléchargés si besoin.
+pub async fn kws_features() -> Result<crate::kws::Features> {
+    let (mel, emb) = (ensure(KWS_MEL).await?, ensure(KWS_EMB).await?);
+    tokio::task::spawn_blocking(move || crate::kws::Features::load(&mel, &emb)).await.map_err(|e| Error::Model(e.to_string()))?
+}
+
+/// Le détecteur « Alfred », si Monsieur a appris sa voix ; sinon `None` (le mot est cherché par Whisper).
+pub async fn kws() -> Option<std::sync::Arc<crate::kws::Detector>> {
+    let voice = crate::kws::Voiceprint::load_saved()?;
+    match kws_features().await {
+        Ok(features) => Some(std::sync::Arc::new(crate::kws::Detector { features, voice })),
+        Err(e) => {
+            tracing::warn!(erreur = %e, "détecteur « Alfred » indisponible : le mot est cherché par Whisper");
+            None
+        }
+    }
+}
+
 pub fn dir() -> Result<PathBuf> {
     let d = akastan_core::settings::Settings::data_dir().map_err(|e| Error::Model(e.to_string()))?.join("models");
     std::fs::create_dir_all(&d).map_err(|e| Error::Model(e.to_string()))?;

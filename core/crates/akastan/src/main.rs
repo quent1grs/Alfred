@@ -31,6 +31,9 @@ fn main() {
     if arg(0) == Some("selftest") && arg(1) == Some("voice") {
         std::process::exit(selftest_voice(args.get(2).cloned().unwrap_or_default()));
     }
+    if arg(0) == Some("apprendre-alfred") {
+        std::process::exit(learn_alfred());
+    }
     // AKASTAN_CLIENT_DIR : dossier propre à une instance (essais, plusieurs clients sur une machine)
     let dirs = match std::env::var_os("AKASTAN_CLIENT_DIR") {
         Some(d) => Ok((std::path::PathBuf::from(&d), std::path::PathBuf::from(&d))),
@@ -165,6 +168,70 @@ async fn medic(dev: Arc<device::Device>) -> i32 {
 
 /// `akastan selftest voice <fichier.wav>` : chaîne d'écoute sur un enregistrement (16 kHz mono, 16 bits),
 /// sans micro ni haut-parleur : détecteur de voix → mot « Alfred » → transcription complète.
+/// Apprentissage du mot « Alfred » sur la voix de Monsieur : six « Alfred » au micro, empreintes enregistrées sur ce
+/// Mac (pas le son). Le détecteur dédié remplace ensuite le petit modèle Whisper pour le mot d'appel.
+fn learn_alfred() -> i32 {
+    const TIMES: usize = 6;
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async {
+        println!("Préparation du détecteur…");
+        let features = match akastan_voice::models::kws_features().await {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("détecteur indisponible : {e}");
+                return 1;
+            }
+        };
+        let vad = match akastan_voice::models::ensure(akastan_voice::models::VAD).await.and_then(|p| akastan_voice::stt::Vad::load(&p)) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("détecteur de voix indisponible : {e}");
+                return 1;
+            }
+        };
+        let (_mic, mut audio) = match akastan_voice::audio::Mic::open() {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("micro indisponible : {e}");
+                return 1;
+            }
+        };
+        let mut seg = akastan_voice::home::Segmenter::new(vad);
+        let mut samples = Vec::new();
+        println!("Dites « Alfred » {TIMES} fois, comme vous l'appelez d'habitude, avec une courte pause entre chaque.");
+        println!("({}/{TIMES}) « Alfred »…", 1);
+        while samples.len() < TIMES {
+            let Some(block) = audio.recv().await else { break };
+            if let akastan_voice::home::Seg::Done(rec) = seg.push(&block) {
+                let secs = rec.len() as f32 / 16_000.0;
+                if !(0.25..=2.5).contains(&secs) {
+                    println!("   trop {} ({secs:.1} s), recommencez : « Alfred »…", if secs < 0.25 { "court" } else { "long" });
+                    continue;
+                }
+                match features.word(&rec) {
+                    Ok(e) if e.len() >= 2 => {
+                        samples.push(e);
+                        if samples.len() < TIMES {
+                            println!("   bien. ({}/{TIMES}) « Alfred »…", samples.len() + 1);
+                        }
+                    }
+                    _ => println!("   mal entendu, recommencez : « Alfred »…"),
+                }
+            }
+        }
+        match akastan_voice::kws::Voiceprint::learn(samples).and_then(|v| v.save().map(|_| v)) {
+            Ok(v) => {
+                println!("C'est noté, Monsieur (seuil {:.3}). Relancez Akastan : Alfred répondra à votre voix.", v.threshold);
+                0
+            }
+            Err(e) => {
+                eprintln!("apprentissage impossible : {e}");
+                1
+            }
+        }
+    })
+}
+
 fn selftest_voice(path: String) -> i32 {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     rt.block_on(async {
