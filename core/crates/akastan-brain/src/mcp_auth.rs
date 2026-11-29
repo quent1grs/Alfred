@@ -70,6 +70,43 @@ async fn knock(http: &reqwest::Client, url: &str, header: Option<(&str, &str)>) 
     req.send().await.map_err(|e| err(e.without_url().to_string()))
 }
 
+/// Frappe à la porte avec la version moderne ; un serveur qui ne la comprend pas (erreur autre qu'un refus
+/// d'accès : 400, 404, 502…) est interrogé à l'ancienne (`initialize`), pour juger de l'authentification.
+async fn probe(http: &reqwest::Client, url: &str, header: Option<(&str, &str)>) -> Result<reqwest::Response> {
+    let r = knock(http, url, header).await?;
+    let s = r.status().as_u16();
+    if s < 400 || s == 401 || s == 403 {
+        return Ok(r);
+    }
+    legacy(http, url, header).await
+}
+
+/// Poignée de main à l'ancienne (`initialize`), que tous les serveurs comprennent.
+async fn legacy(http: &reqwest::Client, url: &str, header: Option<(&str, &str)>) -> Result<reqwest::Response> {
+    let mut req = http
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "akastan", "version": env!("CARGO_PKG_VERSION")}}}));
+    if let Some((k, v)) = header {
+        req = req.header(k, v);
+    }
+    req.send().await.map_err(|e| err(e.without_url().to_string()))
+}
+
+/// Liste des outils (version moderne) : certains serveurs se présentent sans clé mais la réclament ici.
+async fn tools_probe(http: &reqwest::Client, url: &str, header: Option<(&str, &str)>) -> Result<reqwest::Response> {
+    let mut req = http
+        .post(url)
+        .header("Accept", "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", crate::mcp::MODERN)
+        .header("Mcp-Method", "tools/list")
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"_meta": crate::mcp::meta(crate::mcp::MODERN)}}));
+    if let Some((k, v)) = header {
+        req = req.header(k, v);
+    }
+    req.send().await.map_err(|e| err(e.without_url().to_string()))
+}
+
 fn param<'a>(www: &'a str, name: &str) -> Option<&'a str> {
     let i = www.find(&format!("{name}=\""))? + name.len() + 2;
     let rest = &www[i..];
@@ -115,8 +152,16 @@ pub enum Detected {
 pub async fn detect(url: &str) -> Result<(Detected, String)> {
     let u = safe_url(url)?;
     let http = http()?;
-    let r = knock(&http, u.as_str(), None).await?;
-    let status = r.status().as_u16();
+    let mut r = probe(&http, u.as_str(), None).await?;
+    let mut status = r.status().as_u16();
+    if status < 400 {
+        // présentation libre : la liste des outils dit si une clé est exigée
+        let t = tools_probe(&http, u.as_str(), None).await?;
+        if matches!(t.status().as_u16(), 401 | 403) {
+            status = t.status().as_u16();
+            r = t;
+        }
+    }
     if status != 401 && status != 403 {
         return Ok((Detected::None, "le serveur répond sans authentification".into()));
     }
@@ -137,8 +182,11 @@ pub async fn try_key(url: &str, key: &str) -> Result<McpAuth> {
     }
     for (header, prefix) in [("Authorization", "Bearer "), ("x-api-key", ""), ("Authorization", "")] {
         let v = format!("{prefix}{key}");
-        let r = knock(&http, u.as_str(), Some((header, &v))).await?;
-        if !matches!(r.status().as_u16(), 401 | 403) {
+        let h = Some((header, v.as_str()));
+        // acceptée si le serveur l'admet à l'ancienne, ou en moderne jusqu'à la liste des outils
+        let old_ok = legacy(&http, u.as_str(), h).await?.status().as_u16() < 400;
+        let new_ok = !old_ok && knock(&http, u.as_str(), h).await?.status().as_u16() < 400 && tools_probe(&http, u.as_str(), h).await?.status().as_u16() < 400;
+        if old_ok || new_ok {
             return Ok(McpAuth::Key { header: header.into(), prefix: prefix.into() });
         }
     }
@@ -388,5 +436,18 @@ mod live {
         assert_eq!(flow.redirect, "http://127.0.0.1:47999/callback");
         let (d, why) = detect("https://mcp.exa.ai/mcp").await.unwrap();
         eprintln!("exa : {d:?} ({why})");
+    }
+}
+
+#[cfg(test)]
+mod live_detect {
+    /// Détection réelle d'un serveur distant : `AKASTAN_MCP_URL=… cargo test -p akastan-brain live_detect -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn detect_remote() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let url = std::env::var("AKASTAN_MCP_URL").unwrap();
+        let r = super::detect(&url).await;
+        eprintln!("détection : {:?}", r.map(|(d, s)| (format!("{d:?}"), s)));
     }
 }

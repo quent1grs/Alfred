@@ -530,7 +530,7 @@ fn map_el(key: String, center: Option<[f64; 2]>, zoom: Option<u8>, path: &[[f64;
         .child(div().absolute().top(px(6.0)).left(px(6.0)).w(px(1.0)).h(px(12.0)).bg(theme::accent()))
         .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(12.0)).h(px(1.0)).bg(theme::accent()))
         .child(div().absolute().bottom(px(6.0)).left(px(6.0)).w(px(1.0)).h(px(12.0)).bg(theme::accent()))
-        .child(div().absolute().bottom(px(6.0)).right(px(6.0)).px(px(6.0)).py(px(1.0)).rounded(px(theme::RADIUS_XS)).bg(theme::plaque()).text_size(px(9.5)).text_color(theme::muted()).child(tiles::ATTRIBUTION))
+        .child(div().absolute().bottom(px(6.0)).right(px(6.0)).px(px(6.0)).py(px(1.0)).rounded(px(theme::RADIUS_XS)).bg(theme::plaque()).text_size(px(9.5)).text_color(theme::muted()).child(tiles::attribution()))
         // zoom
         .child(div().absolute().top(px(8.0)).right(px(8.0)).flex().flex_col().gap(px(4.0)).child(map_button(key.clone(), "+", 1)).child(map_button(key, "−", -1)))
         .into_any_element()
@@ -549,6 +549,18 @@ fn justify_row(d: gpui_kit::Div, j: Option<&str>) -> gpui_kit::Div {
 /// Styles de texte : Barlow Condensed partout, comme le reste du HUD ; SF Mono pour le technique seulement.
 fn text_el(_id: SharedString, t: String, variant: Option<&str>) -> AnyElement {
     let v = variant.unwrap_or("body");
+    // l'heure de l'alarme qui sonne : très grande, fine, et qui respire lentement
+    if v == "clock" {
+        return div()
+            .font_family(theme::DISPLAY)
+            .text_size(px(72.0))
+            .line_height(px(76.0))
+            .font_weight(FontWeight::LIGHT)
+            .text_color(theme::text())
+            .child(t)
+            .with_animation(SharedString::from(format!("clock-{_id}")), Animation::new(std::time::Duration::from_millis(1600)).repeat(), |d, t| d.opacity(0.775 + 0.225 * (t * std::f32::consts::TAU).cos()))
+            .into_any_element();
+    }
     let t = if v == "label" { t.to_uppercase() } else { t };
     let d = div().min_w_0();
     let d = match v {

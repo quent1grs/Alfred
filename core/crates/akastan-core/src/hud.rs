@@ -113,6 +113,8 @@ pub enum Body {
         threshold: Option<f64>,
         items: Vec<Movement>,
     },
+    /// Alarmes et rappels, façon Réveil : grandes heures, répétition, interrupteur par alarme.
+    Alarms { items: Vec<AlarmItem> },
     /// La réponse à une question de Monsieur, seule, mise en forme (le reste reste dans la source).
     Answer {
         answer: String,
@@ -121,6 +123,24 @@ pub enum Body {
         #[serde(default)]
         source: String,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlarmItem {
+    /// Identifiant court (8 caractères), renvoyé par l'interrupteur.
+    pub id: String,
+    /// Alarme (sonne) ou simple rappel.
+    pub alarm: bool,
+    /// « 07:00 ».
+    pub time: String,
+    /// Vide aujourd'hui, « demain », « sam. 6 déc. »…
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub daily: bool,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -292,6 +312,15 @@ impl Card {
                     for m in items.iter_mut() {
                         m.date = clip(&m.date, 10);
                         m.label = clip(&m.label, 60);
+                    }
+                }
+                Body::Alarms { items } => {
+                    items.truncate(MAX_ROWS);
+                    for a in items.iter_mut() {
+                        a.id = clip(&a.id, 8);
+                        a.time = clip(&a.time, 5);
+                        a.when = clip(&a.when, 16);
+                        a.label = clip(&a.label, 60);
                     }
                 }
                 Body::Answer { answer, detail, source } => {
@@ -589,6 +618,14 @@ pub fn demo_cards() -> Vec<Card> {
                 Movement { date: "1 déc.".into(), label: "Loyer".into(), amount: -900.0 },
                 Movement { date: "2 déc.".into(), label: "EDF".into(), amount: -95.0 },
                 Movement { date: "4 déc.".into(), label: "Remboursement mutuelle".into(), amount: 480.0 },
+            ],
+        }),
+        Card::new("rappels", CardKind::Task, "Alarmes et rappels").meta("4").with(Body::Alarms {
+            items: vec![
+                AlarmItem { id: "a1".into(), alarm: true, time: "07:00".into(), when: String::new(), label: "Travail".into(), daily: true, active: true },
+                AlarmItem { id: "a2".into(), alarm: true, time: "09:30".into(), when: "sam. 6 déc.".into(), label: "Week-end".into(), daily: false, active: false },
+                AlarmItem { id: "r1".into(), alarm: false, time: "14:00".into(), when: String::new(), label: "Appeler le garage".into(), daily: false, active: true },
+                AlarmItem { id: "r2".into(), alarm: false, time: "09:00".into(), when: "demain".into(), label: "Sortir les poubelles".into(), daily: false, active: true },
             ],
         }),
         Card::new("reponse", CardKind::Info, "Musée des Confluences").with(Body::Answer {

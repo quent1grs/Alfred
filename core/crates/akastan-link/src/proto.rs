@@ -60,6 +60,8 @@ pub enum ProfileChoice {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
     Settings,
+    /// Clé MapTiler, pour dessiner la carte sombre sur l'appareil (appareils appairés seulement).
+    MapKey,
     PutSettings { settings: Box<Settings> },
     SetSecret { name: String, value: String },
     DeleteSecret { name: String },
@@ -128,6 +130,7 @@ pub enum ToClient {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
     Done,
+    MapKey { key: Option<String> },
     Settings { settings: Box<Settings>, secrets: Vec<String> },
     Memory {
         notes: Vec<Note>,

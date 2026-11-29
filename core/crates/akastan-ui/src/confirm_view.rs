@@ -1,8 +1,11 @@
-//! Demande de validation : petite fenêtre flottante cliquable (le reste du HUD laisse passer les clics).
+//! Demande de validation : petite fenêtre flottante cliquable en haut à gauche (le reste du HUD laisse passer
+//! les clics), avec 15 secondes pour accepter ; sans réponse, l'action est annulée (rien ne part sans un oui).
 //! Monsieur peut aussi répondre « je confirme » à voix haute.
 
+use std::time::{Duration, Instant};
+
 use akastan_core::hud::{Confirm, HudEvent};
-use gpui_kit::{Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div, px};
+use gpui_kit::{Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div, px, relative};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{hud_view, theme};
@@ -10,16 +13,21 @@ use crate::{hud_view, theme};
 /// Marge autour de la carte dans sa fenêtre (son arête reste nette).
 pub const MARGIN: f32 = 2.0;
 pub const WIDTH: f32 = 440.0 + 2.0 * MARGIN;
-pub const HEIGHT: f32 = 168.0 + 2.0 * MARGIN;
+pub const HEIGHT: f32 = 184.0 + 2.0 * MARGIN;
+/// Temps laissé pour accepter.
+pub const TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct ConfirmView {
     pub confirm: Confirm,
     events: UnboundedSender<HudEvent>,
+    opened: Instant,
+    ticking: bool,
+    expired: bool,
 }
 
 impl ConfirmView {
     pub fn new(confirm: Confirm, events: UnboundedSender<HudEvent>) -> Self {
-        Self { confirm, events }
+        Self { confirm, events, opened: Instant::now(), ticking: false, expired: false }
     }
 }
 
@@ -45,7 +53,31 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui_kit::Sta
 }
 
 impl Render for ConfirmView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // compte à rebours : un rafraîchissement par 100 ms pendant 15 s, puis plus rien
+        if !self.ticking {
+            self.ticking = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(100)).await;
+                    let alive = this.update(cx, |v, cx| {
+                        cx.notify();
+                        !v.expired
+                    });
+                    if !matches!(alive, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        let left = TIMEOUT.saturating_sub(self.opened.elapsed());
+        if left.is_zero() && !self.expired {
+            // délai écoulé : refus (jamais d'action sans accord explicite)
+            self.expired = true;
+            let _ = self.events.send(HudEvent::Decide { action_id: self.confirm.action_id.clone(), approve: false });
+        }
+        let frac = left.as_secs_f32() / TIMEOUT.as_secs_f32();
         let id = self.confirm.action_id.clone();
         let (yes_tx, no_tx) = (self.events.clone(), self.events.clone());
         let (yes_id, no_id) = (id.clone(), id.clone());
@@ -57,7 +89,15 @@ impl Render for ConfirmView {
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(theme::accent_light(), 0.75)).child("CONFIRMATION"))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(theme::accent_light(), 0.75)).child("CONFIRMATION"))
+                    .child(div().text_size(px(12.0)).line_height(px(13.0)).text_color(theme::faint()).child(format!("{} s", left.as_secs_f32().ceil() as u32))),
+            )
+            // barre qui se vide : le temps restant pour accepter
+            .child(div().h(px(2.0)).w_full().rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.15)).child(div().h_full().w(relative(frac)).rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.8))))
             .child(div().flex_1().text_size(px(15.0)).line_height(px(22.0)).child(self.confirm.text.clone()))
             .child(
                 div()

@@ -258,6 +258,9 @@ impl ActionService {
                 )?)
             })
             .await?;
+        if n == 1 {
+            tracing::info!(id = %id, via = %via, "action refusée");
+        }
         if let Some(nt) = &self.notifier {
             nt.done(id);
         }
@@ -271,6 +274,14 @@ impl ActionService {
     }
 
     /// Actions en attente (id, résumé), les plus récentes d'abord.
+    /// Une action attend-elle l'accord de Monsieur depuis moins de `max_age_ms` ?
+    pub async fn pending_recent(&self, max_age_ms: i64) -> Result<bool> {
+        let since = crate::store::now_ms() - max_age_ms;
+        self.db
+            .call(move |c| Ok(c.query_row("SELECT COUNT(*) FROM pending_actions WHERE status='pending' AND created_at >= ?1", params![since], |r| r.get::<_, i64>(0))? > 0))
+            .await
+    }
+
     pub async fn pending(&self) -> Result<Vec<(String, String)>> {
         self.db
             .call(|c| {
@@ -297,6 +308,10 @@ impl ActionService {
                 (Status::Failed, None, Some(e.to_string().chars().take(500).collect::<String>()))
             }
         };
+        // l'issue dans le journal (nom de l'action seulement, jamais son contenu)
+        if status == Status::Executed {
+            tracing::info!(action = %name, id = %id, "action exécutée");
+        }
         let result = json!({"ok": status == Status::Executed, "data": data, "error": error}).to_string();
         let (i, st) = (id.to_string(), if status == Status::Executed { "executed" } else { "failed" });
         self.db.call(move |c| Ok(c.execute("UPDATE pending_actions SET status=?2, result=?3 WHERE id=?1", params![i, st, result])?)).await?;

@@ -52,7 +52,22 @@ async fn resolve_number(p: &Value) -> Result<Result<(String, String), Value>, Er
     }
 }
 
-pub fn actions(hud: &UnboundedSender<HudCommand>) -> Vec<ActionSpec> {
+/// Le contact est-il dans la liste « toujours en SMS » (nom ou numéro) ?
+async fn sms_listed(settings: &Settings, name: &str, number: &str) -> bool {
+    let list = settings.read().await.messages.sms_contacts.clone();
+    let norm = |t: &str| akastan_voice::text::normalize(t);
+    let digits = |t: &str| t.chars().filter(|c| c.is_ascii_digit()).collect::<String>();
+    let (n, d) = (norm(name), digits(number));
+    list.iter().any(|x| {
+        let (xn, xd) = (norm(x), digits(x));
+        (!xn.is_empty() && (n == xn || n.starts_with(&format!("{xn} ")))) || (xd.len() >= 8 && d.ends_with(&xd[xd.len() - 8..]))
+    })
+}
+
+type Settings = std::sync::Arc<tokio::sync::RwLock<akastan_core::settings::Settings>>;
+
+pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_path: &std::path::Path) -> Vec<ActionSpec> {
+    let (st_msg, st_list, path) = (settings.clone(), settings.clone(), settings_path.to_path_buf());
     let send = |h: &UnboundedSender<HudCommand>, c: SystemCommand| {
         let _ = h.send(HudCommand::System(c));
     };
@@ -94,13 +109,14 @@ pub fn actions(hud: &UnboundedSender<HudCommand>) -> Vec<ActionSpec> {
         .autonomous(),
         ActionSpec::new(
             "message.envoyer",
-            "Envoyer un iMessage / SMS par l'app Messages du Mac à quelqu'un des contacts (ou à un numéro dicté). Monsieur valide toujours le texte avant l'envoi.",
+            "Envoyer un message par l'app Messages du Mac à quelqu'un des contacts (ou à un numéro dicté) : iMessage par défaut ; SMS (sms: true) quand Monsieur le demande. Les contacts retenus sans iPhone (message__contact_sms) partent d'office en SMS. Monsieur valide toujours le texte avant l'envoi.",
             json!({"type": "object", "required": ["texte"], "properties": {
                 "qui": {"type": "string"}, "numero": {"type": "string", "description": "ou adresse iMessage"}, "libelle": {"type": "string"},
+                "sms": {"type": "boolean", "description": "envoyer en SMS (contact sans iPhone) plutôt qu'en iMessage"},
                 "texte": {"type": "string", "description": "le message exact, tel que Monsieur l'a voulu"}
             }}),
             move |p: Value| {
-                let h = h2.clone();
+                let (h, st) = (h2.clone(), st_msg.clone());
                 async move {
                     let (to, name) = match p["numero"].as_str().filter(|n| n.contains('@')) {
                         Some(mail) => (system::recipient(mail).map_err(Error::InvalidParams)?, p["qui"].as_str().unwrap_or(mail).to_string()),
@@ -109,12 +125,42 @@ pub fn actions(hud: &UnboundedSender<HudCommand>) -> Vec<ActionSpec> {
                             Err(choices) => return Ok(choices),
                         },
                     };
-                    send(&h, SystemCommand::Message { to, body: p["texte"].as_str().unwrap_or_default().to_string() });
-                    Ok(json!({"ok": true, "envoye_a": name}))
+                    // SMS demandé, ou contact connu pour ne pas avoir d'iPhone (liste des réglages)
+                    let listed = sms_listed(&st, &name, &to).await;
+                    let sms = p["sms"].as_bool().unwrap_or(false) || listed;
+                    send(&h, SystemCommand::Message { to, body: p["texte"].as_str().unwrap_or_default().to_string(), sms });
+                    Ok(json!({"ok": true, "envoye_a": name, "par": if sms { "SMS" } else { "iMessage" }}))
                 }
             },
         )
-        .summary(|p| format!("Envoyer à {} : « {} »", p["qui"].as_str().or(p["numero"].as_str()).unwrap_or("?"), p["texte"].as_str().unwrap_or_default().chars().take(160).collect::<String>())),
+        .summary(|p| format!("Envoyer {}à {} : « {} »", if p["sms"].as_bool() == Some(true) { "par SMS " } else { "" }, p["qui"].as_str().or(p["numero"].as_str()).unwrap_or("?"), p["texte"].as_str().unwrap_or_default().chars().take(160).collect::<String>())),
+        ActionSpec::new(
+            "message.contact_sms",
+            "Retenir qu'un contact n'a pas d'iPhone (sms: true) : ses messages partiront toujours en SMS ; ou l'oublier (sms: false). À appeler dès que Monsieur le dit.",
+            json!({"type": "object", "required": ["qui", "sms"], "properties": {"qui": {"type": "string", "description": "nom du contact ou numéro"}, "sms": {"type": "boolean"}}}),
+            move |p: Value| {
+                let (st, path) = (st_list.clone(), path.clone());
+                async move {
+                    let who: String = p["qui"].as_str().unwrap_or_default().trim().chars().take(80).collect();
+                    if who.is_empty() {
+                        return Err(Error::InvalidParams("qui ?".into()));
+                    }
+                    let on = p["sms"].as_bool().unwrap_or(true);
+                    // fichier relu : une modification faite dans la fenêtre des réglages n'est pas écrasée
+                    let mut s = akastan_core::settings::Settings::load(&path).map_err(|e| Error::Other(e.to_string()))?;
+                    let key = akastan_voice::text::normalize(&who);
+                    s.messages.sms_contacts.retain(|x| akastan_voice::text::normalize(x) != key);
+                    if on {
+                        s.messages.sms_contacts.push(who.clone());
+                    }
+                    s.messages.sms_contacts.truncate(200);
+                    s.save(&path).map_err(|e| Error::Other(e.to_string()))?;
+                    *st.write().await = s;
+                    Ok(json!({"ok": true, "qui": who, "toujours_en_sms": on}))
+                }
+            },
+        )
+        .autonomous(),
         ActionSpec::new(
             "app.ouvrir",
             "Ouvrir une application du Mac par son nom (Notes, Safari, Musique, Plans…). Sans nom exact : app__lister.",

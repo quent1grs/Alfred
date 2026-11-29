@@ -264,6 +264,7 @@ impl Device {
             if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                 apply_listening(&settings, &flags);
             }
+            refresh_map_key(&remote).await;
         });
         tracing::info!("liaison avec le noyau établie");
         loop {
@@ -282,6 +283,9 @@ impl Device {
                 Ok(Some(ToClient::Reply { id, result })) => {
                     if let Ok(Response::Settings { settings, .. }) = &result {
                         apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone()));
+                        // clé MapTiler peut-être ajoutée ou retirée dans les réglages
+                        let remote = self.remote.clone();
+                        tokio::spawn(async move { refresh_map_key(&remote).await });
                     }
                     self.remote.resolve(id, result);
                 }
@@ -396,6 +400,13 @@ impl Device {
 }
 
 type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>, Arc<AtomicBool>);
+
+/// Clé MapTiler du noyau : la carte du HUD passe en sombre avec elle, en OpenStreetMap standard sans elle.
+async fn refresh_map_key(remote: &Remote) {
+    if let Ok(Response::MapKey { key }) = remote.call(Request::MapKey).await {
+        akastan_ui::tiles::set_maptiler_key(key);
+    }
+}
 
 fn apply_listening(s: &Settings, f: &Flags) {
     f.0.store(s.voice.local_barge_in, Ordering::Relaxed);

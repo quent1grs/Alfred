@@ -35,6 +35,15 @@ pub struct Settings {
     pub alarms: Alarms,
     pub search: Search,
     pub maps: Maps,
+    pub messages: Messages,
+}
+
+/// Messages envoyés par Alfred (app Messages du Mac).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Messages {
+    /// Contacts sans iPhone (noms ou numéros) : toujours en SMS, jamais en iMessage.
+    pub sms_contacts: Vec<String>,
 }
 
 /// Cartes : serveurs OpenStreetMap pour les adresses (Nominatim), les itinéraires (OSRM) et les lieux autour
@@ -261,6 +270,7 @@ impl Default for Settings {
             markets: Markets::default(),
             search: Search::default(),
             maps: Maps::default(),
+            messages: Messages::default(),
             alarms: Alarms::default(),
         }
     }
@@ -481,13 +491,15 @@ impl Default for Calendar {
 #[serde(default)]
 pub struct Bank {
     pub account_ids: Vec<String>,
+    /// Identifiant de l'application Enable Banking (sa clé privée est dans le trousseau).
+    pub enablebanking_app_id: String,
     /// DSP2 : la plupart des banques limitent à 4 lectures par jour et par compte.
     pub poll_minutes: u32,
 }
 
 impl Default for Bank {
     fn default() -> Self {
-        Self { account_ids: Vec::new(), poll_minutes: 360 }
+        Self { account_ids: Vec::new(), enablebanking_app_id: String::new(), poll_minutes: 360 }
     }
 }
 

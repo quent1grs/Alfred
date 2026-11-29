@@ -11,7 +11,31 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui_kit::{Image, ImageFormat};
 
 pub const SIZE: f64 = 256.0;
-pub const ATTRIBUTION: &str = "© les contributeurs d'OpenStreetMap";
+const ATTRIBUTION_OSM: &str = "© les contributeurs d'OpenStreetMap";
+const ATTRIBUTION_MAPTILER: &str = "© MapTiler © les contributeurs d'OpenStreetMap";
+
+/// Clé MapTiler (reçue du noyau) : avec elle, fond sombre « dataviz-dark » ; sans elle, OpenStreetMap standard.
+static MAPTILER: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+
+/// Fixe (ou retire) la clé MapTiler ; les tuiles déjà en mémoire sont oubliées si le fond change.
+pub fn set_maptiler_key(key: Option<String>) {
+    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric()));
+    let mut g = MAPTILER.lock().unwrap();
+    if *g != key {
+        *g = key;
+        CACHE.lock().unwrap().clear();
+        DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+fn maptiler() -> Option<String> {
+    MAPTILER.lock().unwrap().clone()
+}
+
+/// Mention des sources de la carte affichée.
+pub fn attribution() -> &'static str {
+    if maptiler().is_some() { ATTRIBUTION_MAPTILER } else { ATTRIBUTION_OSM }
+}
 
 enum Tile {
     Loading,
@@ -38,7 +62,7 @@ static HTTP: LazyLock<Option<reqwest::Client>> = LazyLock::new(|| {
 
 fn disk_path(z: u8, x: u32, y: u32) -> Option<std::path::PathBuf> {
     let d = directories::ProjectDirs::from("fr", "Akastan", "Akastan")?;
-    Some(d.cache_dir().join("tiles-osm").join(z.to_string()).join(x.to_string()).join(format!("{y}.png")))
+    Some(d.cache_dir().join(if maptiler().is_some() { "tiles-maptiler-dark" } else { "tiles-osm" }).join(z.to_string()).join(x.to_string()).join(format!("{y}.png")))
 }
 
 async fn fetch(z: u8, x: u32, y: u32) -> Option<Vec<u8>> {
@@ -50,7 +74,10 @@ async fn fetch(z: u8, x: u32, y: u32) -> Option<Vec<u8>> {
     {
         return Some(b);
     }
-    let url = format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png");
+    let url = match maptiler() {
+        Some(k) => format!("https://api.maptiler.com/maps/dataviz-dark/256/{z}/{x}/{y}.png?key={k}"),
+        None => format!("https://tile.openstreetmap.org/{z}/{x}/{y}.png"),
+    };
     let r = HTTP.as_ref()?.get(url).send().await.ok()?.error_for_status().ok()?;
     let bytes = r.bytes().await.ok()?.to_vec();
     if !bytes.starts_with(b"\x89PNG") {

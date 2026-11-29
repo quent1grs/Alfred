@@ -185,9 +185,25 @@ impl Core {
         let e = &hub.engine;
         let err = |x: &dyn std::fmt::Display| x.to_string();
         Ok(match req {
+            Request::MapKey => Response::MapKey { key: e.vault.get(akastan_core::secrets::names::MAPTILER_KEY).map(|k| k.expose().to_string()) },
             Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
             Request::PutSettings { settings } => {
                 settings.validate().map_err(|x| err(&x))?;
+                // un serveur MCP renommé (même adresse, même place) garde sa clé et ses jetons
+                let old = e.settings.read().await.mcp.clone();
+                for (o, n) in old.iter().zip(settings.mcp.iter()) {
+                    if o.name != n.name && o.transport == n.transport {
+                        let from = format!("mcp:{}:", o.name);
+                        for k in e.vault.names().into_iter().filter(|k| k.starts_with(&from)) {
+                            if let Some(v) = e.vault.get(&k) {
+                                let to = format!("mcp:{}:{}", n.name, &k[from.len()..]);
+                                if e.vault.set(&to, v.expose()).is_ok() {
+                                    let _ = e.vault.delete(&k);
+                                }
+                            }
+                        }
+                    }
+                }
                 settings.save(&e.settings_path).map_err(|x| err(&x))?;
                 if let Err(x) = self.layout.update(&e.profile, |p| p.nickname = settings.general.user_name.clone()) {
                     tracing::warn!(erreur = %x, "surnom du profil");
@@ -264,6 +280,8 @@ impl Core {
                 let auth = akastan_brain::mcp_auth::try_key(&url, &key).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::key_name(&name), key.trim()).map_err(|x| err(&x))?;
                 e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
                 Response::McpAuthSet { name, auth }
             }
             Request::McpOauthStart { name, url, port } => {
@@ -277,6 +295,8 @@ impl Core {
                 let tokens = akastan_brain::mcp_auth::finish(&flow, &code, iss.as_deref()).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::oauth_name(&name), &serde_json::to_string(&tokens).map_err(|x| err(&x))?).map_err(|x| err(&x))?;
                 e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
                 Response::McpAuthSet { name, auth: akastan_core::settings::McpAuth::Oauth }
             }
             Request::McpTools { name } => {

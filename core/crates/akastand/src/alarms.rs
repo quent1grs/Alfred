@@ -190,11 +190,12 @@ impl Alarms {
     pub fn ringing_surface(hour: &str, text: &str, snooze_min: u32) -> Option<UiMessage> {
         let msg = json!({"version": "1.0", "createSurface": {"surfaceId": "alarme", "hud": {"zone": "centre", "largeur": 440, "importance": "urgent", "garder": true},
             "components": [
-                {"id": "root", "component": "Column", "align": "center", "children": ["ic", "h", "t", "b"]},
-                {"id": "ic", "component": "Icon", "name": "alarm"},
-                {"id": "h", "component": "Text", "text": hour, "variant": "h1"},
-                {"id": "t", "component": "Text", "text": if text.is_empty() { "C'est l'heure." } else { text }, "variant": "body"},
+                {"id": "root", "component": "Column", "align": "center", "children": ["k", "h", "t", "b", "aide"]},
+                {"id": "k", "component": "Text", "text": "Alarme", "variant": "label"},
+                {"id": "h", "component": "Text", "text": hour, "variant": "clock"},
+                {"id": "t", "component": "Text", "text": if text.is_empty() { "C'est l'heure." } else { text }, "variant": "subhead"},
                 {"id": "b", "component": "Row", "justify": "center", "children": ["rep", "stop"]},
+                {"id": "aide", "component": "Text", "text": "Dites « stop » ou « encore dix minutes »", "variant": "muted"},
                 {"id": "rep", "component": "Button", "child": "rep_t", "action": {"event": {"name": "akastan.alarme.reporter", "context": {"minutes": snooze_min}}}},
                 {"id": "rep_t", "component": "Text", "text": format!("Reporter {snooze_min} min")},
                 {"id": "stop", "component": "Button", "variant": "primary", "child": "stop_t", "action": {"event": {"name": "akastan.alarme.arreter"}}},

@@ -13,7 +13,7 @@ use akastan_core::hud::{HudCommand, Presence};
 use akastan_link::proto::{ToClient, VOICE_RATE, VoiceFrame};
 use akastan_voice::audio::AudioOut;
 use akastan_voice::home::{Decider, HomeCommand, Opener};
-use akastan_voice::text::{Sentences, decision, wake_request};
+use akastan_voice::text::{Sentences, decision, soft_decision, wake_request};
 use akastan_voice::tts::ElevenLabs;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -172,6 +172,9 @@ enum TurnEnd {
     Done,
     Interrupted,
     Hushed,
+    /// Monsieur a repris la parole pendant le tour : la réponse est abandonnée, ce texte la remplace (sa phrase
+    /// complétée s'il n'avait pas encore parlé, sinon sa nouvelle demande).
+    Superseded(String),
 }
 
 impl RemoteHome {
@@ -238,6 +241,12 @@ impl RemoteHome {
                     let tz = self.engine.settings.read().await.tz();
                     if let Some(f) = crate::fastpath::answer(&said, chrono::Utc::now(), tz) {
                         let reply = match f {
+                            crate::fastpath::Fast::Farewell(r) => {
+                                // congé : deux mots, et la conversation se ferme (le cerveau n'est pas consulté)
+                                self.say_text(&r).await;
+                                self.end(&mut conv, &mut hide_at).await;
+                                continue;
+                            }
                             crate::fastpath::Fast::Say(r) => r,
                             crate::fastpath::Fast::Timer { minutes, said: r } => {
                                 self.start_timer(minutes, tz).await;
@@ -249,7 +258,12 @@ impl RemoteHome {
                         self.hud(HudCommand::Presence(Presence::Listening));
                         continue;
                     }
-                    if let Some(approve) = decision(&said)
+                    // « je confirme » / « annulez » à tout moment ; « oui » / « non » seulement juste après la proposition
+                    let soft = match soft_decision(&said) {
+                        Some(a) if self.engine.actions.pending_recent(120_000).await.unwrap_or(false) => Some(a),
+                        _ => None,
+                    };
+                    if let Some(approve) = decision(&said).or(soft)
                         && let Some(reply) = (self.decide)(approve).await {
                             c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
                             self.say_text(&reply).await;
@@ -258,6 +272,8 @@ impl RemoteHome {
                         }
                     match self.turn(c, &said, &mut rx, &mut queue).await {
                         TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                        // une seule réponse, à la phrase entière (ou à la nouvelle demande)
+                        TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
                         TurnEnd::Done | TurnEnd::Interrupted => {}
                     }
                     if conv.as_ref().is_some_and(|c| c.tools.ended()) {
@@ -318,8 +334,10 @@ impl RemoteHome {
                     }
                     if let Some(c) = conv.as_mut() {
                         c.last_activity = Instant::now();
-                        if let TurnEnd::Hushed = self.turn(c, &text, &mut rx, &mut queue).await {
-                            self.end(&mut conv, &mut hide_at).await;
+                        match self.turn(c, &text, &mut rx, &mut queue).await {
+                            TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                            TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
+                            _ => {}
                         }
                     }
                 }
@@ -330,8 +348,10 @@ impl RemoteHome {
                     if let Some(c) = conv.as_mut() {
                         c.tools.taint();
                         let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt}");
-                        if let TurnEnd::Hushed = self.turn(c, &p, &mut rx, &mut queue).await {
-                            self.end(&mut conv, &mut hide_at).await;
+                        match self.turn(c, &p, &mut rx, &mut queue).await {
+                            TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                            TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
+                            _ => {}
                         }
                     }
                 }
@@ -375,6 +395,11 @@ impl RemoteHome {
                 // rappels et alarmes : montrés d'office seulement si l'un tombe dans les 3 heures ; sinon Alfred décide
                 let tz = self.engine.settings.read().await.tz();
                 let soon = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.due_at)).is_some_and(|d| d - chrono::Utc::now() < chrono::Duration::hours(3));
+                // seulement la prochaine (Monsieur demande toutes les autres s'il le veut)
+                if soon {
+                    let next = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.id[..8].to_string()));
+                    crate::engine::show_only(next.map(|i| vec![i]));
+                }
                 if soon && let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
                     self.hud(HudCommand::Show(c));
                 }
@@ -437,9 +462,15 @@ impl RemoteHome {
         let voice = self.voice.clone();
         let hud = self.hud.clone();
         let cancel_v = cancel.clone();
+        // Alfred a commencé à répondre à voix haute (sinon, une phrase qui arrive complète celle de Monsieur)
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_v = started.clone();
+        // minutage du tour (durées seulement, jamais ce qui est dit) : premier mot du cerveau, première phrase dite
+        let t0 = Instant::now();
         let speak = async move {
             let mut s = Sentences::default();
             let mut spoke = false;
+            let mut first_text = true;
             // une seule connexion ElevenLabs pour toute la réponse, ouverte pendant que le cerveau réfléchit
             // (repli : une requête par phrase)
             let mut opening = tts.clone().map(|t| {
@@ -449,6 +480,10 @@ impl RemoteHome {
             let mut stream: Option<akastan_voice::tts::TtsStream> = None;
             let mut fallback = false;
             while let Some(chunk) = text_rx.recv().await {
+                if first_text {
+                    first_text = false;
+                    tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : premier mot du cerveau");
+                }
                 for p in s.push(&chunk) {
                     if cancel_v.is_cancelled() {
                         break;
@@ -456,6 +491,8 @@ impl RemoteHome {
                     if !spoke {
                         let _ = hud.send(HudCommand::Presence(Presence::Speaking));
                         spoke = true;
+                        started_v.store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : première phrase envoyée à la voix");
                     }
                     voice.remember(&p);
                     let Some(t) = &tts else { continue };
@@ -525,6 +562,20 @@ impl RemoteHome {
                     Some(HomeCommand::Interrupt) => { cancel.cancel(); self.voice.flush(); break TurnEnd::Interrupted }
                     Some(HomeCommand::Hush) => { cancel.cancel(); self.voice.flush(); self.hud(HudCommand::Clear); break TurnEnd::Hushed }
                     Some(HomeCommand::Stop) | None => { cancel.cancel(); self.voice.flush(); break TurnEnd::Hushed }
+                    // Monsieur parle encore : sa phrase n'était pas finie (Alfred n'a rien dit), ou il passe à autre
+                    // chose (Alfred parlait) ; dans les deux cas, une seule réponse, et jamais deux à la suite
+                    Some(HomeCommand::Heard { text, .. }) if !text.trim().is_empty() && !self.voice.echo_of(&text) => {
+                        cancel.cancel();
+                        self.voice.flush();
+                        let next = if started.load(std::sync::atomic::Ordering::Relaxed) {
+                            text
+                        } else {
+                            format!("[Note d'Akastan : Monsieur complétait sa phrase ; ignore ta réponse interrompue et réponds une seule fois à l'ensemble] {said} {text}")
+                        };
+                        tracing::info!(complete = !started.load(std::sync::atomic::Ordering::Relaxed), "réponse remplacée : Monsieur a repris la parole");
+                        break TurnEnd::Superseded(next);
+                    }
+                    Some(HomeCommand::Heard { .. }) => {}
                     Some(other) => queue.push(other),
                 }
             }
@@ -532,6 +583,7 @@ impl RemoteHome {
         if !matches!(end, TurnEnd::Done) {
             let _ = (&mut work).await; // la session se termine proprement (annulée)
         }
+        tracing::info!(ms = t0.elapsed().as_millis() as u64, parle = started.load(std::sync::atomic::Ordering::Relaxed), "minutage : fin du tour");
         c.last_activity = Instant::now();
         self.hud(HudCommand::Presence(Presence::Listening));
         end

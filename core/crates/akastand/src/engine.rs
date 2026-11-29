@@ -226,31 +226,83 @@ pub async fn refresh_reminders_card(e: &Engine) {
     push_reminders_card(&e.reminders, &e.hud, e.settings.read().await.tz()).await;
 }
 
+/// Alarmes et rappels montrés sur la carte : tous (`None`), ou seulement ceux que Monsieur a demandés (identifiants).
+static SHOWN: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
+
+/// Ne montrer que ces alarmes ou rappels (identifiants courts ou complets) ; `None` : tous.
+pub fn show_only(ids: Option<Vec<String>>) {
+    *SHOWN.lock().unwrap() = ids;
+}
+
+/// Une demande de Monsieur (« celle de 7 h », « le garage », un identifiant) désigne-t-elle ce rappel ?
+fn designates(x: &akastan_core::scheduler::Reminder, q: &str, tz: chrono_tz::Tz) -> bool {
+    let q = akastan_voice::text::normalize(q);
+    if q.is_empty() {
+        return false;
+    }
+    if x.id.starts_with(q.as_str()) {
+        return true;
+    }
+    let text = akastan_voice::text::normalize(x.payload["texte"].as_str().unwrap_or_default());
+    if q.split(' ').filter(|w| w.chars().count() >= 3 && !w.chars().all(|c| c.is_ascii_digit())).any(|w| text.contains(w)) {
+        return true;
+    }
+    // une heure : « 7 h », « 07:00 », « 7 h 30 »
+    let nums: Vec<u32> = q.split(|c: char| !c.is_ascii_digit()).filter_map(|n| n.parse().ok()).collect();
+    let local = x.due_at.with_timezone(&tz);
+    use chrono::Timelike;
+    match nums.as_slice() {
+        [h] => local.hour() == *h,
+        [h, m, ..] => local.hour() == *h && local.minute() == *m,
+        _ => false,
+    }
+}
+
+/// Ceux que la demande désigne (identifiants courts), parmi les rappels et alarmes à venir.
+pub async fn designated(r: &Reminders, q: &str, tz: chrono_tz::Tz) -> Vec<String> {
+    r.upcoming(&["rappel", "alarme"]).await.unwrap_or_default().iter().filter(|x| designates(x, q, tz)).map(|x| x.id[..8].to_string()).collect()
+}
+
 pub async fn reminders_card(r: &Reminders, tz: chrono_tz::Tz) -> Option<Card> {
-    let list = r.upcoming(&["rappel", "alarme"]).await.ok()?;
+    use akastan_core::hud::AlarmItem;
+    let all = r.upcoming(&["rappel", "alarme"]).await.ok()?;
+    let only = SHOWN.lock().unwrap().clone();
+    let list: Vec<_> = all.iter().filter(|x| only.as_ref().is_none_or(|ids| ids.iter().any(|i| x.id.starts_with(i.as_str())))).collect();
     if list.is_empty() {
         return None;
     }
+    const JOURS: [&str; 7] = ["lun.", "mar.", "mer.", "jeu.", "ven.", "sam.", "dim."];
+    const MOIS: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
     let today = Utc::now().with_timezone(&tz).date_naive();
-    let rows: Vec<Row> = list
+    let items: Vec<AlarmItem> = list
         .iter()
-        .take(5)
+        .take(akastan_core::hud::MAX_ROWS)
         .map(|x| {
+            use chrono::Datelike;
             let local = x.due_at.with_timezone(&tz);
             let day = local.date_naive();
-            let label = if day == today { local.format("%H:%M").to_string() } else if day == today.succ_opt().unwrap_or(today) { format!("dem. {}", local.format("%H:%M")) } else { local.format("%d/%m %H:%M").to_string() };
-            let text = x.payload["texte"].as_str().unwrap_or_default();
-            let off = x.payload["actif"].as_bool() == Some(false);
-            let text = if x.kind == "alarme" {
-                let daily = if x.payload["tous_les_jours"].as_bool() == Some(true) { " · tous les jours" } else { "" };
-                format!("⏰ Alarme{daily}{}{}", if off { " (désactivée)" } else { "" }, if text.is_empty() { String::new() } else { format!(" — {text}") })
+            let daily = x.payload["tous_les_jours"].as_bool() == Some(true);
+            let when = if daily || day == today {
+                String::new()
+            } else if day == today.succ_opt().unwrap_or(today) {
+                "demain".into()
             } else {
-                text.to_string()
+                format!("{} {} {}", JOURS[day.weekday().num_days_from_monday() as usize], day.day(), MOIS[day.month0() as usize])
             };
-            Row { label, text, emphasis: x.kind == "alarme" && !off }
+            AlarmItem {
+                id: x.id[..8].to_string(),
+                alarm: x.kind == "alarme",
+                time: local.format("%H:%M").to_string(),
+                when,
+                label: x.payload["texte"].as_str().unwrap_or_default().to_string(),
+                daily,
+                active: x.payload["actif"].as_bool() != Some(false),
+            }
         })
         .collect();
-    Some(Card::new("rappels", CardKind::Task, "Rappels et alarmes").meta(format!("{}", list.len())).rows(rows))
+    let n = all.len();
+    let meta = if only.is_some() && list.len() < n { format!("{} sur {n}", list.len()) } else { n.to_string() };
+    Some(Card::new("rappels", CardKind::Task, if items.iter().all(|i| i.alarm) { "Réveil" } else { "Alarmes et rappels" }).meta(meta).with(akastan_core::hud::Body::Alarms { items }))
 }
 
 /// Surface « trajet » : la carte réelle, le tracé, le départ et l'arrivée, durée et distance.
@@ -462,6 +514,7 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
                     let id = r.add("rappel", "rappel", due, json!({"texte": text})).await?;
                     al.changed.notify_one();
                     al.mirror(&id, &text, due).await;
+                    show_only(Some(vec![id[..8].to_string()]));
                     push_reminders_card(&r, &hud, tz).await;
                     Ok(json!({"ok": true, "id": &id[..8], "le": due.with_timezone(&tz).format("%d/%m %H:%M").to_string()}))
                 }
@@ -486,6 +539,7 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
                     if !daily {
                         al.mirror(&id, &format!("⏰ {}", if text.is_empty() { "Alarme" } else { &text }), due).await;
                     }
+                    show_only(Some(vec![id[..8].to_string()]));
                     push_reminders_card(&r, &hud, tz).await;
                     Ok(json!({"ok": true, "id": &id[..8], "sonne": due.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "tous_les_jours": daily}))
                 }
@@ -495,12 +549,16 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
         .taint_safe(),
         ActionSpec::new(
             "rappels.lister",
-            "Rappels et alarmes à venir (avec leur identifiant, pour en annuler un). Montre-les aussi sur le HUD.",
-            json!({"type": "object", "properties": {}}),
-            move |_| {
+            "Rappels et alarmes à venir (avec leur identifiant, pour en annuler un), montrés aussi sur le HUD. Tous seulement si Monsieur demande toutes ses alarmes ou tous ses rappels ; sinon, `seulement` désigne celle qu'il veut voir (« 7 h », « le garage », un identifiant) et la carte ne montre qu'elle.",
+            json!({"type": "object", "properties": {"seulement": {"type": "string", "description": "l'alarme ou le rappel demandé ; vide pour tous"}}}),
+            move |p: Value| {
                 let (r, st, hud) = (r3.clone(), st3.clone(), hud3.clone());
                 async move {
                     let tz = st.read().await.tz();
+                    let q = p["seulement"].as_str().unwrap_or_default().trim().to_string();
+                    let picked = if q.is_empty() { None } else { Some(designated(&r, &q, tz).await) };
+                    // rien ne correspond : la carte montre tout plutôt qu'une carte vide
+                    show_only(picked.clone().filter(|v| !v.is_empty()));
                     push_reminders_card(&r, &hud, tz).await;
                     let list = r.upcoming(&["rappel", "alarme"]).await?;
                     Ok(json!(list.iter().map(|x| json!({"id": &x.id[..8], "type": x.kind, "le": x.due_at.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "texte": x.payload["texte"], "tous_les_jours": x.payload["tous_les_jours"]})).collect::<Vec<_>>()))
@@ -715,7 +773,10 @@ impl Engine {
             CalendarSource::Auto | CalendarSource::Ics => ics.map(|s| Calendar::new(Source::Ics(s), tz)),
         };
         let github = vault.get(names::GITHUB_TOKEN).map(|t| Github::new(http.clone(), t, &settings.github.login));
+        // Enable Banking d'abord (application déclarée et clé dans le trousseau), sinon GoCardless
+        let eb_key = vault.get(names::ENABLEBANKING_KEY).filter(|_| !settings.bank.enablebanking_app_id.is_empty());
         let bank = match (vault.get(names::GOCARDLESS_SECRET_ID), vault.get(names::GOCARDLESS_SECRET_KEY), settings.bank.account_ids.is_empty()) {
+            _ if eb_key.is_some() => eb_key.map(|k| Bank::enable(http.clone(), vault.clone(), &settings.bank.enablebanking_app_id, k, tz, settings.finance.horizon_days as i64, settings.finance.treasury_threshold)),
             (Some(i), Some(k), false) => Some(Bank::new(http.clone(), vault.clone(), i, k, settings.bank.account_ids.clone(), tz, settings.finance.horizon_days as i64, settings.finance.treasury_threshold)),
             _ => None,
         };
@@ -757,7 +818,7 @@ impl Engine {
         for a in crate::files::actions(&hud) {
             registry.register(a)?;
         }
-        for a in crate::system::actions(&hud) {
+        for a in crate::system::actions(&hud, &settings, &settings_path) {
             registry.register(a)?;
         }
         // appareils de la maison : Chromecast (réseau local), litière PetKit
@@ -877,8 +938,18 @@ impl Engine {
             tokio::spawn(async move {
                 let mut first = Duration::from_secs(10 + 15 * i as u64);
                 if c.name() == "bank" {
-                    // quota DSP2 : reprendre le rythme du dernier relevé plutôt que relire au démarrage
-                    if let Ok(Some(v)) = me.db.kv_get("bank:polled_at").await {
+                    // la trésorerie du dernier relevé, en attendant le prochain
+                    let mut saved = false;
+                    if let (Some(b), Ok(Some(v))) = (&me.bank, me.db.kv_get("bank:projections").await)
+                        && let Ok(p) = serde_json::from_value::<Vec<akastan_core::finance::Projection>>(v)
+                        && !p.is_empty()
+                    {
+                        *b.projections.lock().await = p;
+                        saved = true;
+                    }
+                    // quota DSP2 : reprendre le rythme du dernier relevé plutôt que relire au démarrage (sauf si
+                    // aucun relevé n'est gardé : banque tout juste reliée)
+                    if saved && let Ok(Some(v)) = me.db.kv_get("bank:polled_at").await {
                         let elapsed = (now_ms() - v.as_i64().unwrap_or(0)).max(0) as u64 / 1000;
                         first = first.max(every.saturating_sub(Duration::from_secs(elapsed)));
                     }
@@ -944,6 +1015,12 @@ impl Engine {
                 self.ingest(events).await;
                 if c.name() == "bank" {
                     let _ = self.db.kv_set("bank:polled_at", &json!(now_ms())).await;
+                    // dernier état gardé en base (chiffrée) : la trésorerie survit à un redémarrage
+                    if let Some(b) = &self.bank
+                        && let Ok(v) = serde_json::to_value(&*b.projections.lock().await)
+                    {
+                        let _ = self.db.kv_set("bank:projections", &v).await;
+                    }
                     self.treasury().await;
                 }
             }
@@ -973,6 +1050,16 @@ impl Engine {
             tools: self.mcp_catalog.read().await.clone(),
             autonomous: s.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect(),
         }
+    }
+
+    /// Serveurs MCP, clé ou connexion modifiés : catalogue relu, et la session préparée d'avance (qui connaît
+    /// l'ancienne liste d'outils) remplacée.
+    pub async fn mcp_changed(self: &Arc<Self>) {
+        self.refresh_mcp().await;
+        if let Some(mut w) = self.warm.lock().await.take() {
+            w.session.close().await;
+        }
+        self.refill_warm();
     }
 
     async fn refresh_mcp(&self) {
@@ -1527,9 +1614,10 @@ impl Engine {
                     self.maps.configure(s.maps.clone(), self.vault.get(names::NAVITIA_API_KEY));
                     *self.settings.write().await = s;
                     if changed {
-                        self.refresh_mcp().await; // nouveaux outils dès la conversation suivante
+                        self.mcp_changed().await; // nouveaux outils dès la conversation suivante
+                    } else {
+                        self.refill_warm();
                     }
-                    self.refill_warm();
                 }
             }
             HudEvent::Action { name, context, .. } => self.system_action(&name, &context).await,
@@ -1559,6 +1647,17 @@ impl Engine {
     async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
         let note = match name {
             "akastan.alarme.arreter" => self.alarms.stop().await.map(|_| "[Monsieur a arrêté l'alarme depuis le HUD]".to_string()),
+            "akastan.alarme.activer" => {
+                let (id, on) = (context["id"].as_str().unwrap_or_default().chars().take(36).collect::<String>(), context["actif"].as_bool().unwrap_or(true));
+                match self.alarms.set_active(&id, on).await {
+                    Ok(true) => Some(format!("[Monsieur a {} l'alarme {id} depuis le HUD]", if on { "activé" } else { "désactivé" })),
+                    _ => {
+                        // refusé ou introuvable : la carte revient à l'état réel
+                        push_reminders_card(&self.reminders, &self.hud, self.settings.read().await.tz()).await;
+                        None
+                    }
+                }
+            }
             "akastan.alarme.reporter" => {
                 let tz = self.settings.read().await.tz();
                 match self.alarms.snooze(context["minutes"].as_u64().map(|m| m as u32)).await {

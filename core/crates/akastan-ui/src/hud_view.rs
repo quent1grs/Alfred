@@ -622,6 +622,7 @@ fn body(card_id: &str, b: &Body) -> AnyElement {
         Body::Calendar { today, events } => crate::cards::calendar(card_id, today, events),
         Body::Movements { balance, projected, until, threshold, items } => crate::cards::movements(*balance, *projected, until, *threshold, items),
         Body::Answer { answer, detail, source } => crate::cards::answer(answer, detail, source),
+        Body::Alarms { items } => crate::cards::alarms(card_id, items),
         Body::Rows { rows: r } => rows(r).into_any_element(),
         Body::Metric { value, unit, caption } => metric(value.clone(), unit.clone(), caption.clone(), theme::text()),
         Body::Chart { points, labels, threshold } => div()
@@ -673,6 +674,7 @@ impl HudView {
 
 impl Render for HudView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::cards::set_events(self.events.clone());
         self.hits.borrow_mut().clear();
         // cartes disparues : on oublie où elles avaient été posées
         let alive: Vec<String> = self.state.surfaces.iter().map(|s| s.id.clone()).chain(self.state.cards.iter().map(|c| c.id.clone())).collect();

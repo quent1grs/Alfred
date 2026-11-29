@@ -316,10 +316,14 @@ impl Ears {
     }
 
     async fn full(&self, audio: Vec<f32>) -> String {
-        match self.stt().await {
+        let (t0, secs) = (std::time::Instant::now(), audio.len() as f32 / RATE as f32);
+        let out = match self.stt().await {
             Some(w) => Self::transcribe(&w, audio, STT_PROMPT).await,
             None => String::new(),
-        }
+        };
+        // durées seulement, jamais ce qui a été dit
+        tracing::info!(parole_s = format!("{secs:.1}"), ms = t0.elapsed().as_millis() as u64, "minutage : transcription");
+        out
     }
 
     /// Boucle d'écoute. `conversation` : vrai quand le noyau a une conversation ouverte avec cet appareil.
@@ -366,6 +370,7 @@ impl Ears {
                 Seg::Done(rec) => {
                     barging = false;
                     last_use = std::time::Instant::now();
+                    tracing::info!(parole_s = format!("{:.1}", rec.len() as f32 / RATE as f32), conversation = active, "minutage : fin de parole");
                     if active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed) {
                         if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
                             let _ = out.send(Heard::Audio { pcm: rec, wake: !active });
@@ -388,14 +393,20 @@ impl Ears {
                         if score > threshold {
                             continue;
                         }
-                        // confirmation par le petit modèle : il ne se réveille que si le détecteur a réagi
+                        // confirmation par le petit modèle, puis transcription complète
                         let head = rec[..rec.len().min(RATE as usize * MAX_WAKE_SEGMENT as usize)].to_vec();
-                        if wake_request(&Self::transcribe(&self.wake, head, WAKE_PROMPT).await).is_none() {
-                            tracing::info!("mot « Alfred » : non confirmé");
+                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                            if wake_request(&Self::transcribe(&self.wake, head, WAKE_PROMPT).await).is_none() {
+                                tracing::info!("mot « Alfred » : non confirmé");
+                                continue;
+                            }
+                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
                             continue;
                         }
-                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                        // l'un après l'autre : deux modèles en même temps sur la carte graphique se gênent (lents et faux)
+                        let small = Self::transcribe(&self.wake, head, WAKE_PROMPT).await;
+                        if wake_request(&small).is_none() {
+                            tracing::info!("mot « Alfred » : non confirmé");
                             continue;
                         }
                         let said = self.full(rec).await;

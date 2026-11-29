@@ -56,14 +56,14 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     NaiveDate::from_ymd_opt(ny, nm, 1).unwrap().pred_opt().unwrap().day()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Upcoming {
     pub date: NaiveDate,
     pub amount: f64,
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Projection {
     pub account_id: String,
     pub balance: f64,

@@ -77,6 +77,9 @@ fn main() {
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
         (Some("devices"), _) => std::process::exit(list_devices(&layout)),
+        (Some("banque-cle"), Some(file)) => std::process::exit(bank::key(&layout, file, args.get(2).map(String::as_str))),
+        (Some("banque-relier"), Some(name)) => std::process::exit(bank::link(&layout, name, args.get(2).map(String::as_str).unwrap_or("FR"))),
+        (Some("banque-code"), Some(url)) => std::process::exit(bank::code(&layout, url)),
         (Some("update"), Some(action)) => std::process::exit(update_cmd(action, args.get(2).map(String::as_str))),
         (Some("service"), Some(action)) => {
             let r = match action {
@@ -366,6 +369,154 @@ fn selftest() -> i32 {
 }
 
 /// `akastand selftest net` : réseau sans secret ni appel (météo, STUN, TLS et OPTIONS vers Linphone).
+/// Branchement d'Enable Banking, une fois (noyau arrêté : le trousseau est réécrit ici).
+mod bank {
+    use akastan_connectors::enablebanking::{EnableBanking, add_session, check_key, code_from_url, compact_key};
+    use akastan_core::profiles::{Layout, MAIN};
+    use akastan_core::secrets::{Vault, names};
+    use akastan_core::settings::Settings;
+
+    fn vault(layout: &Layout) -> Option<Vault> {
+        Vault::for_profile(layout, MAIN).map_err(|e| eprintln!("trousseau indisponible : {e}")).ok()
+    }
+
+    fn client(layout: &Layout, v: &Vault) -> Option<EnableBanking> {
+        let s = Settings::load(&layout.settings_path(MAIN)).ok()?;
+        let Some(key) = v.get(names::ENABLEBANKING_KEY) else {
+            eprintln!("clé absente : akastand banque-cle <fichier.pem>");
+            return None;
+        };
+        if s.bank.enablebanking_app_id.is_empty() {
+            eprintln!("identifiant d'application absent : akastand banque-cle <fichier.pem> <identifiant>");
+            return None;
+        }
+        Some(EnableBanking::new(akastan_connectors::http_client(), &s.bank.enablebanking_app_id, key))
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio")
+    }
+
+    /// `akastand banque-cle <fichier.pem> [identifiant]` : la clé privée va dans le trousseau (jamais affichée).
+    /// Sans identifiant, le nom du fichier (`<identifiant>.pem`, comme l'exporte Enable Banking).
+    pub fn key(layout: &Layout, file: &str, app_id: Option<&str>) -> i32 {
+        let path = std::path::Path::new(file);
+        let Ok(pem) = std::fs::read_to_string(path) else {
+            eprintln!("fichier illisible : {file}");
+            return 1;
+        };
+        if let Err(e) = check_key(&pem) {
+            eprintln!("{e}");
+            return 1;
+        }
+        let id = app_id.map(String::from).or_else(|| path.file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_default();
+        if id.len() != 36 || !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+            eprintln!("identifiant d'application invalide : {id}");
+            return 1;
+        }
+        let Some(v) = vault(layout) else { return 1 };
+        let Ok(line) = compact_key(&pem) else { return 1 };
+        if let Err(e) = v.set(names::ENABLEBANKING_KEY, &line) {
+            eprintln!("trousseau : {e}");
+            return 1;
+        }
+        let sp = layout.settings_path(MAIN);
+        let mut s = Settings::load(&sp).unwrap_or_default();
+        s.bank.enablebanking_app_id = id.clone();
+        if let Err(e) = s.save(&sp) {
+            eprintln!("réglages : {e}");
+            return 1;
+        }
+        println!("Clé Enable Banking rangée dans le trousseau, application {id}. Le fichier .pem peut être supprimé.");
+        0
+    }
+
+    /// `akastand banque-relier <banque> [pays]` : ouvre l'autorisation de la banque dans le navigateur.
+    pub fn link(layout: &Layout, name: &str, country: &str) -> i32 {
+        let Some(v) = vault(layout) else { return 1 };
+        let Some(eb) = client(layout, &v) else { return 1 };
+        rt().block_on(async {
+            let banks = match eb.banks(country).await {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("{e}");
+                    return 1;
+                }
+            };
+            let want = akastan_voice::text::normalize(name);
+            let found: Vec<&(String, i64)> = banks.iter().filter(|(n, _)| akastan_voice::text::normalize(n).contains(&want)).collect();
+            let Some((bank, max)) = (match found.as_slice() {
+                [one] => Some(*one),
+                many => many.iter().find(|(n, _)| akastan_voice::text::normalize(n) == want).copied(),
+            }) else {
+                eprintln!("banque « {name} » introuvable ou ambiguë. Banques ({country}) :");
+                for (n, _) in banks.iter().filter(|(n, _)| found.is_empty() || found.iter().any(|(f, _)| f == n)) {
+                    eprintln!("  {n}");
+                }
+                return 1;
+            };
+            let state = uuid_like();
+            if let Err(e) = v.set(names::ENABLEBANKING_STATE, &state) {
+                eprintln!("trousseau : {e}");
+                return 1;
+            }
+            match eb.start(bank, country, *max, &state).await {
+                Ok(url) => {
+                    let _ = std::process::Command::new("/usr/bin/open").arg(&url).status();
+                    println!("Autorisation de {bank} ouverte dans le navigateur ({} jours d'accès).", max / 86_400);
+                    println!("À la fin, la page « localhost » ne s'affiche pas : c'est normal. Copiez son adresse puis :");
+                    println!("  akastand banque-code '<adresse>'");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        })
+    }
+
+    /// `akastand banque-code '<adresse>'` : le code de retour devient l'accès aux comptes.
+    pub fn code(layout: &Layout, url: &str) -> i32 {
+        let Some(v) = vault(layout) else { return 1 };
+        let Some(eb) = client(layout, &v) else { return 1 };
+        let Some((code, state)) = code_from_url(url) else {
+            eprintln!("aucun code dans cette adresse (autorisation refusée ou adresse incomplète)");
+            return 1;
+        };
+        // l'état doit être celui de notre demande : une adresse venue d'ailleurs est refusée
+        if v.get(names::ENABLEBANKING_STATE).is_none_or(|s| s.expose() != state) {
+            eprintln!("cette adresse ne correspond pas à l'autorisation demandée : relancez banque-relier");
+            return 1;
+        }
+        rt().block_on(async {
+            match eb.session(&code).await {
+                Ok(sess) => {
+                    let all = add_session(v.get(names::ENABLEBANKING_SESSION).as_ref().map(|s| s.expose()), sess.clone());
+                    if let Err(e) = v.set(names::ENABLEBANKING_SESSION, &all.to_string()) {
+                        eprintln!("trousseau : {e}");
+                        return 1;
+                    }
+                    let _ = v.delete(names::ENABLEBANKING_STATE);
+                    println!("{} reliée : {} compte(s), accès jusqu'au {}.", sess["banque"].as_str().unwrap_or("Banque"), sess["accounts"].as_array().map_or(0, |a| a.len()), sess["valid_until"].as_str().unwrap_or("?").get(..10).unwrap_or("?"));
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            }
+        })
+    }
+
+    /// Jeton d'état aléatoire (128 bits).
+    fn uuid_like() -> String {
+        let mut b = [0u8; 16];
+        let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+}
+
 fn selftest_net() -> i32 {
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     rt.block_on(async {

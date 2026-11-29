@@ -14,7 +14,7 @@ mod native;
 mod onboarding;
 pub mod settings_view;
 mod surface_view;
-mod tiles;
+pub mod tiles;
 mod theme;
 mod fx;
 mod tray;
@@ -141,8 +141,15 @@ impl Ui {
                 // revérifié et exécuté hors du fil de l'interface (Raccourcis met un instant à répondre)
                 let c = c.clone();
                 std::thread::spawn(move || {
-                    if let Err(e) = akastan_core::system::execute(&c) {
-                        eprintln!("akastan : geste refusé ({e})");
+                    // le genre de geste seulement (jamais le destinataire ni le texte)
+                    let kind = match &c {
+                        akastan_core::system::SystemCommand::Message { sms: true, .. } => "SMS",
+                        akastan_core::system::SystemCommand::Message { .. } => "iMessage",
+                        _ => "geste",
+                    };
+                    match akastan_core::system::execute(&c) {
+                        Ok(_) => eprintln!("akastan : {kind} parti"),
+                        Err(e) => eprintln!("akastan : {kind} refusé ({e})"),
                     }
                 });
                 return;
@@ -259,7 +266,8 @@ impl Ui {
         self.close_confirm(cx);
         let Some(display) = cx.primary_display() else { return };
         let b = display.bounds();
-        let origin = b.origin + point((b.size.width - px(confirm_view::WIDTH)) / 2.0, px(260.0));
+        // en haut à gauche, au même alignement que les cartes
+        let origin = b.origin + point(px(44.0), px(36.0));
         let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(confirm_view::HEIGHT)) };
         let mut opts = overlay_options(bounds, Some(display.id()));
         opts.focus = true;

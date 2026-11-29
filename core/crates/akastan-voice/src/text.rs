@@ -119,6 +119,28 @@ pub fn decision(said: &str) -> Option<bool> {
     None
 }
 
+/// Accord ou refus dit simplement (« oui », « vas-y », « non », « laisse tomber ») : ne compte que juste après
+/// qu'Alfred a proposé une action (vérifié par l'appelant), car ces mots servent aussi ailleurs.
+pub fn soft_decision(said: &str) -> Option<bool> {
+    let n = normalize(said);
+    if n.split(' ').count() > 5 {
+        return None;
+    }
+    const YES: [&str; 19] = [
+        "oui", "oui vas y", "vas y", "allez y", "envoie", "envoie le", "envoie la", "envoyez", "d accord", "oui d accord", "c est bon",
+        "parfait", "exactement", "fais le", "faites le", "oui envoie", "oui envoie le", "oui envoie la", "oui fais le",
+    ];
+    const NO: [&str; 9] = ["non", "non merci", "laisse tomber", "laissez tomber", "n envoie pas", "ne l envoie pas", "surtout pas", "pas maintenant", "non laisse tomber"];
+    let n = n.trim_end_matches(" merci").trim_end_matches(" alfred").trim_start_matches("alfred ").to_string();
+    if YES.contains(&n.as_str()) {
+        return Some(true);
+    }
+    if NO.contains(&n.as_str()) {
+        return Some(false);
+    }
+    None
+}
+
 // ------------------------------------------------------------------ nombres en lettres
 
 const UNITS: [&str; 17] = ["zéro", "un", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix", "onze", "douze", "treize", "quatorze", "quinze", "seize"];
@@ -369,5 +391,22 @@ mod tests {
         assert!(s.push("Bonjour Monsieur").is_empty());
         assert_eq!(s.push(". Il fait 3.5 degrés. Et").as_slice(), ["Bonjour Monsieur.", "Il fait 3.5 degrés."]);
         assert_eq!(s.finish().as_deref(), Some("Et"));
+    }
+}
+
+#[cfg(test)]
+mod soft_decision_tests {
+    use super::soft_decision;
+
+    #[test]
+    fn simple_yes_and_no() {
+        for y in ["Oui.", "Vas-y", "Oui, envoie-le", "D'accord", "Envoie !", "c'est bon"] {
+            assert_eq!(soft_decision(y), Some(true), "{y}");
+        }
+        for n in ["Non.", "Laisse tomber", "Non merci"] {
+            assert_eq!(soft_decision(n), Some(false), "{n}");
+        }
+        assert_eq!(soft_decision("Oui mais change le texte d'abord"), None, "une demande, pas un accord");
+        assert_eq!(soft_decision("Envoie-lui plutôt un mail"), None);
     }
 }

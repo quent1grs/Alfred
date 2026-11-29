@@ -10,6 +10,7 @@ pub mod contacts_mac;
 pub mod fiche;
 pub mod github;
 pub mod gmail;
+pub mod enablebanking;
 pub mod gocardless;
 pub mod ics;
 pub mod imap;

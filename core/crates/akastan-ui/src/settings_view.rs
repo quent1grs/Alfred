@@ -261,6 +261,8 @@ pub struct SettingsWindow {
     mcp_keys: HashMap<String, String>,
     /// Outils de chaque serveur MCP (demandés une fois à l'ouverture de sa fenêtre).
     mcp_tools: HashMap<String, Vec<akastan_link::proto::McpToolInfo>>,
+    /// Listes d'outils déjà demandées (un échec n'est pas redemandé en boucle ; l'accès modifié efface la marque).
+    mcp_tools_asked: std::collections::HashSet<String>,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
     /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
@@ -339,6 +341,7 @@ impl SettingsWindow {
             mcp_busy: Default::default(),
             mcp_keys: HashMap::new(),
             mcp_tools: HashMap::new(),
+            mcp_tools_asked: Default::default(),
             local,
             open: Default::default(),
             saved_at: None,
@@ -359,7 +362,7 @@ impl SettingsWindow {
                 self.mcp_busy.clear();
                 self.toast = Some((e, true));
             }
-            Ok(Response::Done) => {}
+            Ok(Response::Done) | Ok(Response::MapKey { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();
                 self.pending_secrets.clear();
@@ -390,7 +393,11 @@ impl SettingsWindow {
                 self.mcp_detect.insert(name, (mode, detail));
             }
             Ok(Response::McpAuthSet { name, auth }) => {
+                if matches!(auth, McpAuth::Key { .. }) {
+                    self.secrets.insert(format!("mcp:{name}:__key"));
+                }
                 self.mcp_busy.remove(&name);
+                self.mcp_tools_asked.remove(&name);
                 self.mcp_keys.remove(&name);
                 self.fields.remove(&format!("mcpkey:{name}"));
                 self.set_mcp_auth(&name, auth);
@@ -610,7 +617,7 @@ impl SettingsWindow {
         let ready = !matches!((&m.transport, &m.auth), (McpTransport::Http { .. }, McpAuth::Auto));
         let Some(tools) = self.mcp_tools.get(&m.name).cloned() else {
             let ask = format!("tools:{}", m.name);
-            if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) {
+            if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) && self.mcp_tools_asked.insert(m.name.clone()) {
                 self.mcp_busy.insert(ask);
                 self.send(Request::McpTools { name: m.name.clone() });
             }
@@ -697,6 +704,23 @@ impl SettingsWindow {
                     cx.notify();
                 }))).into_any_element()
             }
+            McpAuth::Key { .. } if !self.secrets.contains(&format!("mcp:{name}:__key")) => {
+                // réglée sur une clé, mais aucune clé dans le coffre (serveur renommé, clé effacée) : la redemander
+                let n = name.clone();
+                let commit: Commit = Rc::new(move |this, v| {
+                    this.mcp_keys.insert(n.clone(), v.trim().to_string());
+                    Ok(())
+                });
+                let input = self.input(&format!("mcpkey:{name}"), "", "Clé manquante : la coller ici", true, commit, window, cx);
+                let (n, u) = (name.clone(), url.to_string());
+                div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(small_button(b("mcp-key"), "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(k) = this.mcp_keys.get(&n).cloned().filter(|k| !k.is_empty()) {
+                        this.mcp_busy.insert(n.clone());
+                        this.send(Request::McpSetKey { name: n.clone(), url: u.clone(), key: k });
+                    }
+                    cx.notify();
+                }))).into_any_element()
+            }
             McpAuth::Key { .. } => {
                 let n = name.clone();
                 div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", rgb(0x30d158))).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -708,11 +732,33 @@ impl SettingsWindow {
             McpAuth::Auto if busy => pill("Vérification…", rgb(0x8e8e93)),
             McpAuth::Auto => match self.mcp_detect.get(&name).map(|d| d.0.clone()).as_deref() {
                 Some("oauth") => {
+                    // connexion par le navigateur, ou une clé d'accès du service (jeton d'API)
                     let (n, u) = (name.clone(), url.to_string());
-                    small_button(b("mcp-login"), "Se connecter…", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let login = small_button(b("mcp-login"), "Se connecter…", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mcp_login(n.clone(), u.clone());
                         cx.notify();
-                    })).into_any_element()
+                    }));
+                    let n = name.clone();
+                    let commit: Commit = Rc::new(move |this, v| {
+                        this.mcp_keys.insert(n.clone(), v.trim().to_string());
+                        Ok(())
+                    });
+                    let input = self.input(&format!("mcpkey:{name}"), "", "ou coller une clé", true, commit, window, cx);
+                    let (n, u) = (name.clone(), url.to_string());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(login)
+                        .child(div().w(px(170.0)).child(input))
+                        .child(small_button(b("mcp-key"), "Enregistrer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(k) = this.mcp_keys.get(&n).cloned().filter(|k| !k.is_empty()) {
+                                this.mcp_busy.insert(n.clone());
+                                this.send(Request::McpSetKey { name: n.clone(), url: u.clone(), key: k });
+                            }
+                            cx.notify();
+                        })))
+                        .into_any_element()
                 }
                 Some("key") => {
                     let n = name.clone();
@@ -891,11 +937,12 @@ impl SettingsWindow {
             ], Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent.")),
             "cartes" => (vec![
                 self.secret_row(names::NAVITIA_API_KEY.into(), "Clé Navitia (transports en commun)", window, cx),
+                self.secret_row(names::MAPTILER_KEY.into(), "Clé MapTiler (carte sombre)", window, cx),
                 self.text_row("maps-contact", "Contact pour Nominatim", "Adresse e-mail envoyée avec chaque recherche d'adresse, comme le demande la charte d'OpenStreetMap (facultatif).", s.maps.contact.clone(), |s, v| s.maps.contact = v.trim().to_string(), window, cx),
                 self.text_row("maps-nominatim", "Serveur d'adresses (Nominatim)", "", s.maps.nominatim_url.clone(), |s, v| s.maps.nominatim_url = v.trim().to_string(), window, cx),
                 self.text_row("maps-osrm", "Serveur d'itinéraires (OSRM)", "{profil} devient car, bike ou foot.", s.maps.osrm_url.clone(), |s, v| s.maps.osrm_url = v.trim().to_string(), window, cx),
                 self.text_row("maps-overpass", "Serveur de lieux (Overpass)", "", s.maps.overpass_url.clone(), |s, v| s.maps.overpass_url = v.trim().to_string(), window, cx),
-            ], Some("OpenStreetMap fonctionne sans clé. Clé Navitia gratuite sur navitia.io (SNCF, TCL et la plupart des réseaux). Seules les adresses demandées partent.")),
+            ], Some("OpenStreetMap fonctionne sans clé. Avec une clé MapTiler (cloud.maptiler.com), les cartes du HUD passent en sombre ; MapTiler voit alors la zone affichée. Clé Navitia gratuite sur navitia.io (SNCF, TCL et la plupart des réseaux). Seules les adresses demandées partent.")),
             "petkit" => (vec![
                 self.secret_row(names::PETKIT_EMAIL.into(), "E-mail du compte PetKit", window, cx),
                 self.secret_row(names::PETKIT_PASSWORD.into(), "Mot de passe PetKit", window, cx),

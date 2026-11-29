@@ -393,6 +393,105 @@ pub fn movements(balance: f64, projected: f64, until: &str, threshold: Option<f6
         .into_any_element()
 }
 
+// — alarmes et rappels, façon Réveil —
+
+thread_local! {
+    /// Vers le noyau : les interrupteurs des alarmes (posé à chaque rendu du HUD).
+    static EVENTS: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedSender<akastan_core::hud::HudEvent>>> = const { std::cell::RefCell::new(None) };
+    /// État montré tout de suite après un clic, en attendant la carte à jour du noyau.
+    static PENDING: std::cell::RefCell<std::collections::HashMap<String, bool>> = std::cell::RefCell::new(Default::default());
+}
+
+pub fn set_events(tx: Option<tokio::sync::mpsc::UnboundedSender<akastan_core::hud::HudEvent>>) {
+    EVENTS.with(|e| *e.borrow_mut() = tx);
+}
+
+fn switch(card_id: &str, id: &str, on: bool) -> AnyElement {
+    let (card, id) = (card_id.to_string(), id.to_string());
+    div()
+        .w(px(38.0))
+        .h(px(22.0))
+        .flex_none()
+        .rounded_full()
+        .relative()
+        .cursor_pointer()
+        .bg(if on { rgba(0x29e0ffaa) } else { rgba(0xffffff22) })
+        .child(div().absolute().top(px(2.0)).left(px(if on { 18.0 } else { 2.0 })).size(px(18.0)).rounded_full().bg(if on { rgba(0xffffffff) } else { rgba(0xcfd6e0ff) }))
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+            PENDING.with(|p| p.borrow_mut().insert(id.clone(), !on));
+            EVENTS.with(|e| {
+                if let Some(tx) = e.borrow().as_ref() {
+                    let _ = tx.send(akastan_core::hud::HudEvent::Action {
+                        surface: card.clone(),
+                        component: id.clone(),
+                        name: "akastan.alarme.activer".into(),
+                        context: serde_json::json!({"id": id, "actif": !on}),
+                    });
+                }
+            });
+            cx.stop_propagation();
+            window.refresh();
+        })
+        .into_any_element()
+}
+
+/// Les alarmes en grandes heures (jours de répétition, interrupteur), puis les rappels en lignes.
+pub fn alarms(card_id: &str, items: &[akastan_core::hud::AlarmItem]) -> AnyElement {
+    let (alarms, reminders): (Vec<_>, Vec<_>) = items.iter().partition(|a| a.alarm);
+    let rows = alarms.iter().map(|a| {
+        // l'état cliqué s'affiche aussitôt ; la carte du noyau le confirme ensuite
+        let on = PENDING.with(|p| {
+            let mut p = p.borrow_mut();
+            match p.get(&a.id).copied() {
+                Some(v) if v == a.active => {
+                    p.remove(&a.id);
+                    v
+                }
+                Some(v) => v,
+                None => a.active,
+            }
+        });
+        let dim = |c: Rgba| if on { c } else { theme::alpha(c, 0.4) };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .py(px(8.0))
+            .border_b(px(1.0))
+            .border_color(rgba(0xffffff0d))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex().items_end().gap(px(8.0)).child(text(38.0, FontWeight::LIGHT, dim(theme::text()), a.time.clone())).when(!a.when.is_empty(), |d| d.child(div().pb(px(5.0)).child(small(a.when.clone())))))
+                    .child(if a.daily {
+                        div().flex().gap(px(3.0)).mt(px(3.0)).children(LETTERS.iter().map(|l| div().w(px(14.0)).flex().justify_center().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(dim(theme::accent_light())).child(*l)))
+                    } else {
+                        div().mt(px(3.0)).child(small(if a.when.is_empty() { "aujourd'hui, une fois" } else { "une fois" }))
+                    }),
+            )
+            .when(!a.label.is_empty(), |d| d.child(div().max_w(px(110.0)).truncate().child(small(a.label.clone()))))
+            .child(switch(card_id, &a.id, on))
+    });
+    let rems = reminders.iter().map(|r| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .py(px(5.0))
+            .child(div().w(px(70.0)).flex_none().flex().justify_center().px(px(6.0)).py(px(2.0)).rounded_full().bg(rgba(0xffffff12)).text_size(px(13.0)).text_color(theme::muted()).child(if r.when.is_empty() { r.time.clone() } else { format!("{} {}", r.when, r.time) }))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).text_color(theme::text()).child(r.label.clone()))
+    });
+    div()
+        .flex()
+        .flex_col()
+        .children(rows)
+        .when(!reminders.is_empty(), |d| d.child(div().mt(px(12.0)).mb(px(2.0)).child(small("RAPPELS"))))
+        .children(rems)
+        .into_any_element()
+}
+
 // — réponse seule —
 
 /// La réponse en grand, un détail, la source en petit.

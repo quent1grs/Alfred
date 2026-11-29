@@ -10,7 +10,18 @@ pub enum Fast {
     Say(String),
     /// Minuteur de `minutes` (dit, puis sonne comme une alarme).
     Timer { minutes: u32, said: String },
+    /// Monsieur prend congé : « Bien, Monsieur. » et la conversation se ferme, sans le cerveau.
+    Farewell(String),
 }
+
+/// Prises de congé explicites (après `core` : sans « Alfred », « merci », ponctuation). Un simple « merci » en
+/// passant n'en est pas une.
+const FAREWELLS: [&str; 22] = [
+    "disposer",
+    "au revoir", "ce sera tout", "ça sera tout", "ca sera tout", "c est tout", "c est tout pour", "c est tout pour l instant",
+    "ce sera tout pour l instant", "bonne nuit", "bonne soirée", "bonne soiree", "à plus tard", "a plus tard", "à plus", "a plus", "à demain",
+    "a demain", "tu peux disposer", "vous pouvez disposer", "à tout à l heure", "a tout a l heure",
+];
 
 const JOURS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
 const MOIS: [&str; 12] = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
@@ -79,6 +90,9 @@ pub fn answer(text: &str, now: DateTime<Utc>, tz: Tz) -> Option<Fast> {
     if t.split_whitespace().count() > 9 {
         return None; // phrase longue : le cerveau comprend mieux
     }
+    if FAREWELLS.contains(&t.as_str()) || t.strip_prefix("au revoir ").is_some_and(|r| r.split_whitespace().count() <= 1) {
+        return Some(Fast::Farewell("Bien, Monsieur.".into()));
+    }
     let l = now.with_timezone(&tz);
     if let Some(m) = timer(&t)
         && (1..=600).contains(&m)
@@ -111,6 +125,11 @@ mod tests {
         assert_eq!(answer("Mets un minuteur de 10 minutes s'il te plaît", now, paris), Some(Fast::Timer { minutes: 10, said: "Minuteur de 10 minutes, c'est parti.".into() }));
         assert_eq!(answer("minuteur deux heures", now, paris), Some(Fast::Timer { minutes: 120, said: "Minuteur de 2 heures, c'est parti.".into() }));
         assert!(matches!(answer("lance un chrono de trois minutes", now, paris), Some(Fast::Timer { minutes: 3, .. })));
+        for bye in ["Merci Alfred, ce sera tout.", "Au revoir Alfred", "Bonne nuit !", "Merci, c'est tout pour l'instant", "Tu peux disposer"] {
+            assert_eq!(answer(bye, now, paris), Some(Fast::Farewell("Bien, Monsieur.".into())), "{bye}");
+        }
+        assert_eq!(answer("Merci Alfred", now, paris), None, "un merci en passant ne ferme pas la conversation");
+        assert_eq!(answer("C'est tout ce que tu as trouvé ?", now, paris), None);
         // le reste va au cerveau
         assert_eq!(answer("À quelle heure part le train pour Paris ?", now, paris), None);
         assert_eq!(answer("Quelle heure est-il à New York ?", now, paris), None);

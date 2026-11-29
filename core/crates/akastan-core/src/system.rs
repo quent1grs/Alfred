@@ -14,8 +14,13 @@ use serde::{Deserialize, Serialize};
 pub enum SystemCommand {
     /// Appel par l'iPhone (Continuité) ou FaceTime.
     Call { number: String, via: CallVia },
-    /// iMessage / SMS envoyé par l'app Messages.
-    Message { to: String, body: String },
+    /// iMessage, ou SMS (`sms`, par l'iPhone de Monsieur relayé au Mac), envoyé par l'app Messages.
+    Message {
+        to: String,
+        body: String,
+        #[serde(default)]
+        sms: bool,
+    },
     OpenApp { name: String },
     /// Page web dans le navigateur de Monsieur (https seulement).
     OpenUrl { url: String },
@@ -196,16 +201,22 @@ pub fn execute(cmd: &SystemCommand) -> Result<(), String> {
                 };
                 spawn(Command::new("/usr/bin/open").arg(url))
             }
-            SystemCommand::Message { to, body } => {
+            SystemCommand::Message { to, body, sms } => {
                 let to = recipient(to)?;
                 let body: String = body.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect();
                 if body.trim().is_empty() {
                     return Err("message vide".into());
                 }
-                osa(
-                    "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = iMessage\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run",
-                    &[&to, &body],
-                )
+                if *sms && to.contains('@') {
+                    return Err("un SMS part vers un numéro, pas une adresse".into());
+                }
+                // SMS : exige le « Transfert de SMS » activé sur l'iPhone de Monsieur pour ce Mac
+                let script = if *sms {
+                    "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = SMS\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
+                } else {
+                    "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = iMessage\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
+                };
+                osa(script, &[&to, &body]).map_err(|e| if *sms { format!("SMS impossible ({e}) : activez sur l'iPhone Réglages > Apps > Messages > Transfert de SMS pour ce Mac") } else { e })
             }
             SystemCommand::OpenApp { name } => {
                 let path = find_app(&plain_name(name)?).ok_or_else(|| format!("app introuvable : {name}"))?;

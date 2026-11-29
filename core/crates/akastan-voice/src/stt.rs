@@ -59,7 +59,20 @@ impl Whisper {
         let mut text = String::new();
         for i in 0..state.full_n_segments() {
             if let Some(seg) = state.get_segment(i) {
-                if seg.no_speech_probability() > 0.6 {
+                if seg.no_speech_probability() > NO_SPEECH {
+                    continue;
+                }
+                // confiance moyenne des mots (jetons spéciaux exclus) : un bruit, la télé, une voix lointaine
+                // donnent une phrase « devinée » à faible confiance
+                let probs: Vec<f32> = (0..seg.n_tokens())
+                    .filter_map(|j| seg.get_token(j))
+                    .filter(|t| t.to_str_lossy().is_ok_and(|s| !s.starts_with("[_") && !s.starts_with("<|")))
+                    .map(|t| t.token_probability())
+                    .collect();
+                let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
+                tracing::debug!(confiance = format!("{confidence:.2}"), "transcription");
+                if confidence < MIN_CONFIDENCE {
+                    tracing::info!(confiance = format!("{confidence:.2}"), "transcription peu sûre ignorée");
                     continue;
                 }
                 if let Ok(t) = seg.to_str_lossy() {
@@ -67,7 +80,12 @@ impl Whisper {
                 }
             }
         }
-        Ok(clean_hallucinations(text.trim()))
+        let t = clean_hallucinations(text.trim());
+        // l'amorce recrachée telle quelle : le modèle n'a rien entendu
+        if !prompt.is_empty() && crate::text::normalize(prompt).contains(&crate::text::normalize(&t)) && t.split_whitespace().count() >= 3 {
+            return Ok(String::new());
+        }
+        Ok(t)
     }
 
     pub fn shared(self) -> Arc<Self> {
@@ -78,6 +96,25 @@ impl Whisper {
 /// Ce que Whisper invente sur du silence, de la musique ou du bruit (une télé, un film) : annotations entre
 /// crochets ou parenthèses (« [Musique] », « (Générique) »), notes de musique, et formules de fin de vidéo tirées
 /// des sous-titres qui ont servi à l'entraîner. Rendu vide si rien de parlé ne reste.
+/// Au-delà, le passage est jugé sans parole.
+const NO_SPEECH: f32 = 0.5;
+/// Confiance moyenne des mots en dessous de laquelle la transcription est écartée (devinée dans le bruit).
+const MIN_CONFIDENCE: f32 = 0.3;
+
+/// Une même suite de trois mots répétée trois fois : Whisper boucle (hallucination classique).
+fn loops(n: &str) -> bool {
+    let w: Vec<&str> = n.split(' ').collect();
+    if w.len() < 9 {
+        return false;
+    }
+    let mut seen = std::collections::HashMap::new();
+    w.windows(3).any(|g| {
+        let c = seen.entry(g.join(" ")).or_insert(0);
+        *c += 1;
+        *c >= 3
+    })
+}
+
 pub fn clean_hallucinations(t: &str) -> String {
     // annotations : [Musique], (Applaudissements), *rires*, ♪ …
     static NOTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫🎵🎶]").unwrap());
@@ -94,7 +131,7 @@ pub fn clean_hallucinations(t: &str) -> String {
     ];
     // mots seuls qu'il sort sur du bruit
     const ALONE: [&str; 9] = ["merci", "merci beaucoup", "musique", "applaudissements", "rires", "silence", "bruit", "fin", "bonne journee"];
-    if ANYWHERE.iter().any(|b| n.contains(b)) || ALONE.contains(&n.as_str()) {
+    if ANYWHERE.iter().any(|b| n.contains(b)) || ALONE.contains(&n.as_str()) || loops(&n) {
         return String::new();
     }
     t
@@ -112,6 +149,7 @@ mod hallucination_tests {
         assert_eq!(clean_hallucinations("Quelle heure est-il ?"), "Quelle heure est-il ?");
         assert_eq!(clean_hallucinations("[Musique] allume la lumière"), "allume la lumière");
         assert_eq!(clean_hallucinations("merci Alfred, c'est parfait"), "merci Alfred, c'est parfait");
+        assert_eq!(clean_hallucinations("je vais je vais je vais je vais je vais je vais je vais"), "", "boucle de Whisper");
     }
 }
 

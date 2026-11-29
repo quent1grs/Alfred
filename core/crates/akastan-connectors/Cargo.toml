@@ -8,6 +8,9 @@ publish.workspace = true
 [dependencies]
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 async-trait = "0.1.92"
+base64 = "0.22.1"
+pem = "4.0.0"
+ring = "0.17.14"
 chrono = "0.4.45"
 chrono-tz = "0.10.4"
 futures-util = "0.3.34"

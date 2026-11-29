@@ -58,12 +58,19 @@ pub mod names {
     pub const GOCARDLESS_SECRET_ID: &str = "gocardless_secret_id";
     pub const GOCARDLESS_SECRET_KEY: &str = "gocardless_secret_key";
     pub const GOCARDLESS_TOKENS: &str = "gocardless_tokens";
+    /// Enable Banking : clé privée de l'application (PEM), session (comptes, fin de l'accès), état d'une
+    /// autorisation en cours.
+    pub const ENABLEBANKING_KEY: &str = "enablebanking_key";
+    pub const ENABLEBANKING_SESSION: &str = "enablebanking_session";
+    pub const ENABLEBANKING_STATE: &str = "enablebanking_state";
     /// Recherche sur Internet (Brave Search API).
     pub const BRAVE_API_KEY: &str = "brave_api_key";
     /// Recherche sur Internet (Staan, index européen de Qwant et Ecosia ; prioritaire sur Brave).
     pub const STAAN_API_KEY: &str = "staan_api_key";
     /// Transports en commun (Navitia : SNCF, TCL et la plupart des réseaux français).
     pub const NAVITIA_API_KEY: &str = "navitia_api_key";
+    /// Fond de carte sombre du HUD (MapTiler) ; transmise aux appareils appairés, qui dessinent la carte.
+    pub const MAPTILER_KEY: &str = "maptiler_key";
     /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
     pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
     /// Litière PetKit : compte (de préférence dédié à Alfred, la litière lui étant partagée).
@@ -82,6 +89,7 @@ pub mod names {
         (GOCARDLESS_SECRET_ID, "GoCardless : identifiant"),
         (GOCARDLESS_SECRET_KEY, "GoCardless : clé"),
         (NAVITIA_API_KEY, "Navitia (transports en commun)"),
+        (MAPTILER_KEY, "MapTiler (carte sombre)"),
         (PETKIT_EMAIL, "PetKit : e-mail du compte"),
         (PETKIT_PASSWORD, "PetKit : mot de passe"),
     ];
