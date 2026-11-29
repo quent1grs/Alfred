@@ -256,6 +256,27 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         },
     ));
     let h = hud.clone();
+    tools.push(Tool::new(
+        "afficher_reponse",
+        "Montre sur l'écran la réponse à ce que Monsieur a demandé, seule et mise en forme (après une recherche web, une lecture de page, un calcul…) : la réponse courte en grand, un détail utile, la source. Pas de liste de résultats.",
+        json!({"type": "object", "required": ["reponse"], "properties": {
+            "sujet": {"type": "string", "description": "titre de la carte (ex. « Musée des Confluences »)"},
+            "reponse": {"type": "string", "description": "la réponse, courte (ex. « Ouvert jusqu'à 18 h 30 »)"},
+            "detail": {"type": "string", "description": "une ou deux précisions utiles"},
+            "source": {"type": "string", "description": "domaine de la source (ex. museedesconfluences.fr)"}
+        }}),
+        move |v, _| {
+            let h = h.clone();
+            async move {
+                let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+                let title = if s("sujet").is_empty() { "Réponse".to_string() } else { s("sujet") };
+                let card = akastan_core::hud::Card::new("reponse", CardKind::Info, title).with(Body::Answer { answer: s("reponse"), detail: s("detail"), source: s("source") });
+                let _ = h.send(HudCommand::Show(card));
+                json!({"ok": true})
+            }
+        },
+    ));
+    let h = hud.clone();
     tools.push(Tool::new("hud_retirer", "Retire une carte de l'écran (son id), ou toutes avec « tout ».", json!({"type": "object", "required": ["id"], "properties": {"id": {"type": "string"}}}), move |v, _| {
         let h = h.clone();
         async move {
@@ -276,9 +297,18 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
     }));
     tools.push(Tool::new("terminer", "Termine la conversation, après ta phrase de congé.", json!({"type": "object", "properties": {}}), |_, _| async { json!({"ok": true}) }).ending());
     if let Some(w) = weather {
+        let h = hud.clone();
         tools.push(Tool::new("meteo", "Prévision météo de la ville de Monsieur.", json!({"type": "object", "properties": {"jour": {"type": "integer", "description": "0 = aujourd'hui, 1 = demain, jusqu'à 6"}}}), move |v, _| {
-            let w = w.clone();
-            async move { w.forecast(v["jour"].as_i64().unwrap_or(0)).await.unwrap_or_else(|e| json!({"erreur": e.to_string()})) }
+            let (w, h) = (w.clone(), h.clone());
+            async move {
+                let out = w.forecast(v["jour"].as_i64().unwrap_or(0)).await.unwrap_or_else(|e| json!({"erreur": e.to_string()}));
+                // la météo en tuiles s'affiche d'elle-même (maintenant, pluie, jours suivants)
+                if let Ok(b) = w.tiles().await {
+                    let city = out["ville"].as_str().unwrap_or("Météo").to_string();
+                    let _ = h.send(HudCommand::Show(Card::new("meteo", CardKind::Weather, city).meta("maintenant").with(b)));
+                }
+                out
+            }
         }));
     }
     // actions enregistrées (connecteurs, tâches, rappels)
@@ -297,9 +327,28 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 match a.request(&n, v.clone(), "alfred", ctx.tainted).await {
                     Ok(o) => {
                         let out: Value = serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null);
-                        // ce qu'Alfred trouve s'affiche de soi-même (résultats, page, cours)
+                        // ce qu'Alfred trouve s'affiche de soi-même (page, cours, trésorerie, agenda du mois)
                         if let Some(m) = crate::shown::surface_for(&n, &v, &out) {
                             let _ = h.send(HudCommand::Ui(m));
+                        }
+                        if n == "bank.summary"
+                            && let Some(c) = crate::shown::bank_card(&out)
+                        {
+                            let _ = h.send(HudCommand::Show(c));
+                        }
+                        if n == "calendar.list" && out["status"].as_str() == Some("executed") {
+                            // le mois entier du début demandé, pour le calendrier cliquable
+                            use chrono::Datelike;
+                            let today = chrono::Local::now().date_naive();
+                            let asked = v["start"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.date_naive()).unwrap_or(today);
+                            let first = asked.with_day(1).unwrap_or(asked);
+                            let off = chrono::Local::now().format("%:z").to_string();
+                            let span = json!({"start": format!("{}T00:00:00{off}", first.format("%Y-%m-%d")), "end": format!("{}T00:00:00{off}", (first + chrono::Duration::days(62)).format("%Y-%m-%d"))});
+                            let month = match a.request("calendar.list", span, "alfred", ctx.tainted).await {
+                                Ok(o) => serde_json::from_str::<Value>(&o.for_llm()).ok().map(|x| x["data"].clone()),
+                                Err(_) => None,
+                            };
+                            let _ = h.send(HudCommand::Show(crate::shown::calendar_card(&month.unwrap_or_else(|| out["data"].clone()), today)));
                         }
                         out
                     }

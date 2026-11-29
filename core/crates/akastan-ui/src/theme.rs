@@ -1,7 +1,6 @@
 //! Charte du HUD : fine et épurée, comme l'onde d'Alfred. Plaques de verre sombre discret aux coins arrondis, arête
 //! d'un pixel en ion pâle, filet de lumière en haut ; pas d'ornements. Une seule lumière : l'ion. Le texte est ivoire, jamais
-//! cyan. Rajdhani pour l'instrument (titres, codes, chiffres), SF Pro pour les phrases, New York pour la lecture,
-//! SF Mono pour les numéros de série. Violet et rose n'existent que dans l'onde. Rien ne bouge au repos.
+//! cyan. Barlow Condensed pour tout le HUD (titres, chiffres, phrases, lecture), SF Mono pour les numéros de série. Violet et rose n'existent que dans l'onde. Rien ne bouge au repos.
 
 use gpui_kit::{Background, Rgba, linear_color_stop, linear_gradient, rgba};
 
@@ -14,13 +13,11 @@ pub const RADIUS_XS: f32 = 4.0;
 /// Marge intérieure des plaques.
 pub const PAD: f32 = 16.0;
 
-pub const FONT: &str = ".SystemUIFont";
 /// Numéros de série, heures, SHA : jamais une phrase.
 pub const MONO: &str = "SF Mono";
-/// Vue lecture.
-pub const SERIF: &str = "New York";
-/// L'instrument : Rajdhani (OFL), graisses 500, 600 et 700 embarquées. Absente, GPUI retombe sur la police système.
-pub const DISPLAY: &str = "Rajdhani";
+/// La police de tout le HUD (cartes, surfaces, confirmations) : Barlow Condensed (OFL), graisses 300 à 700
+/// embarquées. Absente, GPUI retombe sur la police système.
+pub const DISPLAY: &str = "Barlow Condensed";
 
 /// Même couleur, opacité multipliée.
 pub fn alpha(c: Rgba, a: f32) -> Rgba {

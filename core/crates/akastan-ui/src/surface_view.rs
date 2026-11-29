@@ -546,8 +546,7 @@ fn justify_row(d: gpui_kit::Div, j: Option<&str>) -> gpui_kit::Div {
     }
 }
 
-/// Styles de texte : Rajdhani pour les titres, les libellés et les prix (l'instrument) ; SF Pro pour les phrases ;
-/// New York pour la lecture (`headline`, `prose`, `quote`) ; SF Mono pour le technique seulement.
+/// Styles de texte : Barlow Condensed partout, comme le reste du HUD ; SF Mono pour le technique seulement.
 fn text_el(_id: SharedString, t: String, variant: Option<&str>) -> AnyElement {
     let v = variant.unwrap_or("body");
     let t = if v == "label" { t.to_uppercase() } else { t };
@@ -556,10 +555,10 @@ fn text_el(_id: SharedString, t: String, variant: Option<&str>) -> AnyElement {
         "h1" => d.font_family(theme::DISPLAY).text_size(px(28.0)).line_height(px(31.0)).font_weight(FontWeight::SEMIBOLD),
         "h2" => d.font_family(theme::DISPLAY).text_size(px(22.0)).line_height(px(25.0)).font_weight(FontWeight::SEMIBOLD),
         "h3" | "title" => d.font_family(theme::DISPLAY).text_size(px(18.0)).line_height(px(22.0)).font_weight(FontWeight::SEMIBOLD),
-        "headline" => d.font_family(theme::SERIF).text_size(px(28.0)).line_height(px(34.0)).font_weight(FontWeight::BOLD),
+        "headline" => d.font_family(theme::DISPLAY).text_size(px(28.0)).line_height(px(34.0)).font_weight(FontWeight::BOLD),
         "subhead" => d.text_size(px(17.0)).line_height(px(23.0)).font_weight(FontWeight::SEMIBOLD).mt(px(6.0)),
-        "prose" => d.font_family(theme::SERIF).text_size(px(16.0)).line_height(px(25.0)).text_color(theme::prose()),
-        "quote" => d.font_family(theme::SERIF).text_size(px(17.0)).line_height(px(26.0)).italic().text_color(theme::text()).pl(px(12.0)).border_l(px(2.0)).border_color(theme::accent()),
+        "prose" => d.font_family(theme::DISPLAY).text_size(px(16.0)).line_height(px(25.0)).text_color(theme::prose()),
+        "quote" => d.font_family(theme::DISPLAY).text_size(px(17.0)).line_height(px(26.0)).italic().text_color(theme::text()).pl(px(12.0)).border_l(px(2.0)).border_color(theme::accent()),
         "price" => d.font_family(theme::DISPLAY).text_size(px(30.0)).line_height(px(32.0)).font_weight(FontWeight::SEMIBOLD),
         "caption" => d.text_size(px(12.5)).line_height(px(17.0)).text_color(theme::muted()),
         "label" => d.font_family(theme::DISPLAY).text_size(px(12.5)).line_height(px(15.0)).font_weight(FontWeight::SEMIBOLD).text_color(theme::muted()),
@@ -843,8 +842,8 @@ pub fn window_bounds(s: &Surface, screen: Bounds<Pixels>) -> Bounds<Pixels> {
         Zone::Center | Zone::Full => ((sw - w) / 2.0, (sh - h) / 2.0),
         Zone::Top => ((sw - w) / 2.0, 80.0),
         Zone::Bottom => ((sw - w) / 2.0, sh - h - 60.0),
-        Zone::TopLeft => (44.0, 96.0),
-        Zone::TopRight => (sw - w - 44.0, 96.0),
+        Zone::TopLeft => (44.0, 36.0),
+        Zone::TopRight => (sw - w - 44.0, 36.0),
         Zone::BottomLeft | Zone::Left => (44.0, sh - h - 60.0),
         Zone::BottomRight | Zone::Right => (sw - w - 44.0, sh - h - 60.0),
         Zone::At => ((s.place.x * sw).min(sw - w), (s.place.y * sh).min(sh - h)),
@@ -884,7 +883,7 @@ impl Render for SurfaceWindow {
             .relative()
             .left(px(dx))
             .opacity((1.0 - dx.abs() / (hud_view::SWIPE * 2.2)).clamp(0.15, 1.0))
-            .font_family(theme::FONT)
+            .font_family(theme::DISPLAY)
             .text_color(theme::text())
             .p(px(WINDOW_MARGIN))
             .child(panel_fill(&s, Some(self.events.clone())))

@@ -10,6 +10,19 @@ use tokio::sync::Mutex;
 
 use crate::{Error, Result, retry};
 
+/// Pictogramme d'un code météo WMO (texte, sans emoji coloré).
+fn wmo_icon(code: i64) -> &'static str {
+    match code {
+        0 | 1 => "☀︎",
+        2 => "⛅︎",
+        3 | 45 | 48 => "☁︎",
+        51..=67 | 80..=82 => "☂︎",
+        71..=77 | 85 | 86 => "❄︎",
+        95..=99 => "⚡︎",
+        _ => "☁︎",
+    }
+}
+
 fn wmo(code: i64) -> &'static str {
     match code {
         0 => "ciel dégagé",
@@ -94,7 +107,7 @@ impl Weather {
                     ("timezone", self.tz.name().to_string()),
                     ("forecast_days", "7".into()),
                     ("daily", "weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max".into()),
-                    ("hourly", "temperature_2m,precipitation_probability,weather_code".into()),
+                    ("hourly", "temperature_2m,precipitation_probability,precipitation,weather_code".into()),
                 ])
                 .send()
                 .await?
@@ -111,6 +124,42 @@ impl Weather {
             // service indisponible : dernière prévision connue, même ancienne
             Err(e) => self.cache.lock().await.clone().map(|(_, v)| v).ok_or(e),
         }
+    }
+
+    /// Météo en tuiles pour le HUD : maintenant (heure courante), prochaine pluie probable (au moins 50 %, dans les
+    /// 18 heures), et les cinq jours qui viennent (minimale, maximale, pictogramme).
+    pub async fn tiles(&self) -> Result<akastan_core::hud::Body> {
+        use chrono::Datelike;
+        let d = self.raw().await?;
+        let now = Utc::now().with_timezone(&self.tz);
+        let stamp = now.format("%Y-%m-%dT%H:00").to_string();
+        let times: Vec<String> = d["hourly"]["time"].as_array().map(|a| a.iter().filter_map(|t| t.as_str().map(String::from)).collect()).unwrap_or_default();
+        let at = times.iter().position(|t| *t == stamp).unwrap_or(0);
+        let hourly = |k: &str, i: usize| d["hourly"][k][i].as_f64();
+        let code = d["hourly"]["weather_code"][at].as_i64().unwrap_or(-1);
+        let mut condition = wmo(code).to_string();
+        if let Some(c) = condition.get_mut(0..1) {
+            c.make_ascii_uppercase();
+        }
+        let rain = (at..(at + 18).min(times.len())).find(|&i| d["hourly"]["precipitation_probability"][i].as_i64().unwrap_or(0) >= 50).map(|i| akastan_core::hud::Rain {
+            at: times[i].get(11..16).unwrap_or_default().to_string(),
+            pct: d["hourly"]["precipitation_probability"][i].as_i64().unwrap_or(0),
+            mm: (i..(i + 3).min(times.len())).filter_map(|j| hourly("precipitation", j)).sum::<f64>(),
+        });
+        const WEEK: [&str; 7] = ["Lun.", "Mar.", "Mer.", "Jeu.", "Ven.", "Sam.", "Dim."];
+        let daily = &d["daily"];
+        let days = (0..5)
+            .filter_map(|i| {
+                let date = chrono::NaiveDate::parse_from_str(daily["time"][i].as_str()?, "%Y-%m-%d").ok()?;
+                Some(akastan_core::hud::WeatherDay {
+                    label: if i == 0 { "Auj.".into() } else { WEEK[date.weekday().num_days_from_monday() as usize].into() },
+                    icon: wmo_icon(daily["weather_code"][i].as_i64().unwrap_or(-1)).into(),
+                    lo: daily["temperature_2m_min"][i].as_f64()?.round(),
+                    hi: daily["temperature_2m_max"][i].as_f64()?.round(),
+                })
+            })
+            .collect();
+        Ok(akastan_core::hud::Body::Weather { now: hourly("temperature_2m", at), condition, icon: wmo_icon(code).into(), rain, days })
     }
 
     /// Prévision d'un jour (0 = aujourd'hui … 6), résumée pour être dite et montrée.

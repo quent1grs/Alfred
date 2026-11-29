@@ -472,8 +472,8 @@ impl Connector for Web {
             v.push(
                 ActionSpec::new(
                     "web.chercher",
-                    "Chercher sur Internet (actualité, faits, horaires, prix…). Rend titres, adresses et extraits ; lis une page avec web__lire si besoin.",
-                    json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}}}),
+                    "Chercher sur Internet (actualité, faits, horaires, prix…). Rend titres, adresses et extraits ; lis une page avec web__lire si besoin. Ensuite, montre la réponse seule avec afficher_reponse (la liste des résultats ne s'affiche que si Monsieur la demande : montrer_resultats).",
+                    json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}, "montrer_resultats": {"type": "boolean", "description": "afficher la liste des résultats à l'écran (seulement si Monsieur le demande)"}}}),
                     move |p: Value| {
                         let w = b.clone();
                         async move { Ok(w.search(p["requete"].as_str().unwrap_or_default()).await?) }

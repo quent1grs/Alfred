@@ -244,16 +244,21 @@ pub struct Detector {
 }
 
 impl Detector {
-    /// Le début de `pcm` (au plus 2,5 s) contient-il « Alfred » ?
-    pub fn heard(&self, pcm: &[f32]) -> bool {
+    /// Distance entre le début de `pcm` (au plus 2,5 s) et les « Alfred » de Monsieur (plus petit = plus proche).
+    pub fn score(&self, pcm: &[f32]) -> f32 {
         let head = &pcm[..pcm.len().min(40_000)];
         match self.features.embeddings(head) {
-            Ok(seq) => self.voice.matches(&seq),
+            Ok(seq) => self.voice.score(&seq),
             Err(e) => {
                 tracing::warn!(erreur = %e, "détecteur « Alfred »");
-                false
+                f32::INFINITY
             }
         }
+    }
+
+    /// Le début de `pcm` contient-il « Alfred » ?
+    pub fn heard(&self, pcm: &[f32]) -> bool {
+        self.score(pcm) <= self.voice.threshold
     }
 }
 

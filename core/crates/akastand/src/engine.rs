@@ -411,6 +411,7 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
     let (al1, al2, al3) = (alarms.clone(), alarms.clone(), alarms.clone());
     let (r2, r3, r4) = (reminders.clone(), reminders.clone(), reminders.clone());
     let (st1, st2, st3, st4) = (settings.clone(), settings.clone(), settings.clone(), settings.clone());
+    let (r3b, st3b) = (reminders.clone(), settings.clone());
     let (hud1, hud2, hud3, hud4) = (hud.clone(), hud.clone(), hud.clone(), hud.clone());
     vec![
         ActionSpec::new("tasks.add", "Ajouter une tâche à la liste de Monsieur.", json!({"type": "object", "required": ["titre"], "properties": {"titre": {"type": "string"}, "echeance": {"type": "string", "description": "ISO 8601, facultatif"}}}), move |p: Value| {
@@ -503,6 +504,21 @@ fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLock<Settings>
                     push_reminders_card(&r, &hud, tz).await;
                     let list = r.upcoming(&["rappel", "alarme"]).await?;
                     Ok(json!(list.iter().map(|x| json!({"id": &x.id[..8], "type": x.kind, "le": x.due_at.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "texte": x.payload["texte"], "tous_les_jours": x.payload["tous_les_jours"]})).collect::<Vec<_>>()))
+                }
+            },
+        )
+        .read_only(),
+        ActionSpec::new(
+            "rappels.historique",
+            "Rappels et alarmes déjà passés (sonnés), du plus récent au plus ancien : « à quelle heure sonnait mon réveil ce matin ? », « quels rappels j'ai eus hier ? ». Jusqu'à 60 jours.",
+            json!({"type": "object", "properties": {"jours": {"type": "integer", "description": "combien de jours en arrière (défaut 7, au plus 60)"}}}),
+            move |p: Value| {
+                let (r, st) = (r3b.clone(), st3b.clone());
+                async move {
+                    let tz = st.read().await.tz();
+                    let days = p["jours"].as_i64().unwrap_or(7).clamp(1, 60);
+                    let list = r.past(&["rappel", "alarme"], chrono::Utc::now() - chrono::Duration::days(days)).await?;
+                    Ok(json!(list.iter().map(|x| json!({"type": x.kind, "le": x.due_at.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "texte": x.payload["texte"], "tous_les_jours": x.payload["tous_les_jours"]})).collect::<Vec<_>>()))
                 }
             },
         )

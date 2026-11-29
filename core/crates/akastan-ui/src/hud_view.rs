@@ -484,7 +484,7 @@ fn header(c: &Card) -> AnyElement {
 
 fn card(c: &Card) -> AnyElement {
     let tone = if c.kind == CardKind::Alert { Tone::Urgent } else { Tone::Neutral };
-    let panel = frame(tone).w_full().flex().flex_col().gap(px(12.0)).p(px(theme::PAD)).child(header(c)).child(rule()).children(c.body.iter().map(body));
+    let panel = frame(tone).w_full().flex().flex_col().gap(px(12.0)).p(px(theme::PAD)).child(header(c)).child(rule()).children(c.body.iter().map(|b| body(&c.id, b)));
     arrive(&c.id, panel)
 }
 
@@ -493,8 +493,12 @@ pub(crate) fn rule() -> AnyElement {
     div().w_full().h(px(1.0)).bg(theme::hairline()).into_any_element()
 }
 
-fn body(b: &Body) -> AnyElement {
+fn body(card_id: &str, b: &Body) -> AnyElement {
     match b {
+        Body::Weather { now, condition, icon, rain, days } => crate::cards::weather(*now, condition, icon, rain.as_ref(), days),
+        Body::Calendar { today, events } => crate::cards::calendar(card_id, today, events),
+        Body::Movements { balance, projected, until, threshold, items } => crate::cards::movements(*balance, *projected, until, *threshold, items),
+        Body::Answer { answer, detail, source } => crate::cards::answer(answer, detail, source),
         Body::Rows { rows: r } => rows(r).into_any_element(),
         Body::Metric { value, unit, caption } => metric(value.clone(), unit.clone(), caption.clone(), theme::text()),
         Body::Chart { points, labels, threshold } => div()
@@ -557,7 +561,7 @@ impl Render for HudView {
         div()
             .size_full()
             .relative()
-            .font_family(theme::FONT)
+            .font_family(theme::DISPLAY)
             .text_color(theme::text())
             // plein écran : voile sombre, contenu au centre
             .when(!full.is_empty(), |d| {
@@ -580,7 +584,7 @@ impl Render for HudView {
             })
             .child(
                 col(div())
-                    .top(px(96.0))
+                    .top(px(36.0))
                     .right(px(44.0))
                     .items_end()
                     .max_h(px(2000.0))
@@ -588,8 +592,8 @@ impl Render for HudView {
                     .children(s.cards.iter().rev().take(5).rev().filter(|c| !self.moved.contains_key(&c.id)).map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect::<Vec<_>>())
                     .children(self.stack(zone(s, Zone::Right), cx)),
             )
-            .child(col(div()).top(px(96.0)).left(px(44.0)).children(self.stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)), cx)))
-            .child(col(div()).top(px(96.0)).right(px(44.0)).items_end().when(zone(s, Zone::TopRight).next().is_some() && s.cards.is_empty() && zone(s, Zone::Right).next().is_none(), |d| d.children(self.stack(zone(s, Zone::TopRight), cx))))
+            .child(col(div()).top(px(36.0)).left(px(44.0)).children(self.stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)), cx)))
+            .child(col(div()).top(px(36.0)).right(px(44.0)).items_end().when(zone(s, Zone::TopRight).next().is_some() && s.cards.is_empty() && zone(s, Zone::Right).next().is_none(), |d| d.children(self.stack(zone(s, Zone::TopRight), cx))))
             .child(col(div()).bottom(px(60.0)).left(px(44.0)).children(self.stack(zone(s, Zone::BottomLeft), cx)))
             .child(col(div()).bottom(px(60.0)).right(px(44.0)).items_end().children(self.stack(zone(s, Zone::BottomRight), cx)))
             .child(col(div()).top(px(84.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Top), cx)))

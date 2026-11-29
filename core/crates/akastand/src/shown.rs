@@ -308,7 +308,8 @@ pub fn surface_for(action: &str, params: &Value, out: &Value) -> Option<UiMessag
     }
     let data = &out["data"];
     let msg = match action {
-        "web.chercher" => search(params, data)?,
+        // la liste des résultats ne s'affiche plus : Alfred montre seulement la réponse (afficher_reponse)
+        "web.chercher" if params["montrer_resultats"].as_bool() == Some(true) => search(params, data)?,
         "web.lire" => page(data)?,
         "bourse.cours" => quotes(data)?,
         "bourse.historique" => history(data)?,
@@ -334,7 +335,9 @@ mod tests {
             {"titre": "Horaires TCL", "url": "https://www.tcl.fr/horaires", "extrait": "Les horaires du métro…", "image": "https://imgs.search.brave.com/a"},
             {"titre": "Piège", "url": "javascript:alert(1)", "extrait": "x"}
         ]});
-        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).unwrap();
+        // par défaut, plus de liste de résultats : Alfred montre la réponse seule
+        assert!(surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).is_none());
+        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon", "montrer_resultats": true}), &out).unwrap();
         let k = kinds(&m);
         assert!(k.iter().all(|k| *k != Kind::Unsupported));
         assert_eq!(k.iter().filter(|k| matches!(k, Kind::Card { .. })).count(), 1, "l'adresse non web est écartée");
@@ -361,4 +364,73 @@ mod tests {
         assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "prose")).count(), 1, "seul le vrai paragraphe");
         assert!(surface_for("tasks.add", &json!({}), &out).is_none());
     }
+}
+
+// — cartes d'information construites des vraies données (agenda du mois, trésorerie) —
+
+const MONTHS_SHORT: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+
+fn short_date(d: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    format!("{} {}", d.day(), MONTHS_SHORT[d.month0() as usize])
+}
+
+/// Calendrier du mois depuis le résultat de `calendar.list` (rendez-vous datés).
+pub fn calendar_card(items: &Value, today: chrono::NaiveDate) -> akastan_core::hud::Card {
+    use akastan_core::hud::{Body, CalItem, Card, CardKind};
+    let events: Vec<CalItem> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let start = chrono::DateTime::parse_from_rfc3339(e["debut"].as_str()?).ok()?;
+            let all_day = e["journee"].as_bool().unwrap_or(false);
+            Some(CalItem {
+                date: start.format("%Y-%m-%d").to_string(),
+                time: if all_day { String::new() } else { start.format("%H:%M").to_string() },
+                title: e["titre"].as_str().unwrap_or("Rendez-vous").to_string(),
+                place: e["lieu"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let n = events.iter().filter(|e| e.date == today_s).count();
+    Card::new("agenda", CardKind::Agenda, "Agenda")
+        .meta(match n {
+            0 => "rien aujourd'hui".to_string(),
+            1 => "1 rendez-vous aujourd'hui".to_string(),
+            n => format!("{n} rendez-vous aujourd'hui"),
+        })
+        .with(Body::Calendar { today: today_s, events })
+}
+
+/// Trésorerie depuis le résultat de `bank.summary` (premier compte) : solde, projection, mouvements à venir.
+pub fn bank_card(out: &Value) -> Option<akastan_core::hud::Card> {
+    use akastan_core::hud::{Body, Card, CardKind, Movement};
+    if out["status"].as_str() != Some("executed") {
+        return None;
+    }
+    let acc = out["data"]["comptes"].as_array()?.first()?;
+    let items: Vec<Movement> = acc["a_venir"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let date = chrono::NaiveDate::parse_from_str(u["date"].as_str()?, "%Y-%m-%d").ok()?;
+            Some((date, Movement { date: short_date(date), label: u["libelle"].as_str().unwrap_or("Mouvement").to_string(), amount: u["montant"].as_f64()? }))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    let last = acc["a_venir"].as_array().and_then(|a| a.iter().filter_map(|u| chrono::NaiveDate::parse_from_str(u["date"].as_str()?, "%Y-%m-%d").ok()).max());
+    Some(
+        Card::new("tresorerie", CardKind::Finance, "Trésorerie").meta(format!("{} mouvement{} à venir", items.len(), if items.len() > 1 { "s" } else { "" })).with(Body::Movements {
+            balance: acc["solde"].as_f64().unwrap_or(0.0),
+            projected: acc["projete"].as_f64().unwrap_or(0.0),
+            until: last.map(short_date).unwrap_or_default(),
+            threshold: acc["seuil"].as_f64(),
+            items,
+        }),
+    )
 }

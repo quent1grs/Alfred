@@ -72,6 +72,6 @@ impl Render for ConfirmView {
                     }))
                     .child(div().text_size(px(12.0)).text_color(theme::faint()).child("ou dites « je confirme »")),
             );
-        div().size_full().p(px(MARGIN)).font_family(theme::FONT).text_color(theme::text()).child(hud_view::arrive(&key, card))
+        div().size_full().p(px(MARGIN)).font_family(theme::DISPLAY).text_color(theme::text()).child(hud_view::arrive(&key, card))
     }
 }

@@ -5,6 +5,7 @@
 //! événements ([`HudEvent`]). Les réglages passent par le noyau ([`Remote`]). Aucun serveur local, aucun webview.
 
 pub mod autostart;
+mod cards;
 mod chart;
 mod confirm_view;
 mod hud_view;
@@ -341,14 +342,16 @@ pub fn run(cfg: UiConfig) {
     let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
-        // Rajdhani (SIL OFL 1.1, assets/fonts/OFL.txt) : titres, libellés et chiffres du HUD ; sans elle, la police
+        // Barlow Condensed (SIL OFL 1.1, assets/fonts/OFL.txt) : la police de tout le HUD ; sans elle, la police
         // du système prend le relais
         if let Err(e) = cx.text_system().add_fonts(vec![
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-Medium.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-SemiBold.ttf").as_slice()),
-            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Rajdhani-Bold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Light.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Regular.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Medium.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf").as_slice()),
         ]) {
-            eprintln!("akastan : police Rajdhani non chargée : {e}");
+            eprintln!("akastan : police Barlow Condensed non chargée : {e}");
         }
         gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
         cx.set_activation_policy(ActivationPolicy::Accessory); // barre de menu seulement, pas d'icône dans le Dock

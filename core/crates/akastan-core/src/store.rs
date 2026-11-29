@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS reminders (
     due_at  INTEGER NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}'
 );
+-- rappels et alarmes déjà passés (gardés 60 jours) : Alfred s'en souvient
+CREATE TABLE IF NOT EXISTS reminders_past (
+    id      TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    topic   TEXT NOT NULL,
+    due_at  INTEGER NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS reminders_past_due ON reminders_past (due_at);
 "#;
 
 fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {

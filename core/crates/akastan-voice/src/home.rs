@@ -381,7 +381,17 @@ impl Ears {
                             continue;
                         }
                         let pcm = rec.clone();
-                        if !tokio::task::spawn_blocking(move || det.heard(&pcm)).await.unwrap_or(false) {
+                        let threshold = det.voice.threshold;
+                        let score = tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY);
+                        // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
+                        tracing::info!(score = format!("{score:.3}"), seuil = format!("{threshold:.3}"), "mot « Alfred »");
+                        if score > threshold {
+                            continue;
+                        }
+                        // confirmation par le petit modèle : il ne se réveille que si le détecteur a réagi
+                        let head = rec[..rec.len().min(RATE as usize * MAX_WAKE_SEGMENT as usize)].to_vec();
+                        if wake_request(&Self::transcribe(&self.wake, head, WAKE_PROMPT).await).is_none() {
+                            tracing::info!("mot « Alfred » : non confirmé");
                             continue;
                         }
                         if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
