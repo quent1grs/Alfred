@@ -242,6 +242,128 @@ pub(crate) enum Tone {
 /// Plaque holographique en noir et blanc : verre noir transparent, reflets blancs en diagonale, fines lignes de
 /// balayage, filet de lumière blanche en haut ; un contour violet très fin. Pas d'ombre. Importante : contour plus
 /// marqué ; urgente : contour corail. Tout est fixe : rien ne bouge au repos.
+/// Point du contour arrondi (rectangle `w` × `h`, rayon `r`) à l'abscisse curviligne `s`, en partant du haut à gauche.
+fn rim_point(w: f32, h: f32, r: f32, s: f32) -> (f32, f32) {
+    let (sw, sh) = ((w - 2.0 * r).max(0.0), (h - 2.0 * r).max(0.0));
+    let arc = std::f32::consts::FRAC_PI_2 * r;
+    let total = 2.0 * (sw + sh) + 4.0 * arc;
+    let mut s = s.rem_euclid(total);
+    // côtés et coins dans l'ordre : haut, coin haut droit, droite, coin bas droit, bas, coin bas gauche, gauche, coin haut gauche
+    let corner = |cx: f32, cy: f32, a0: f32, s: f32| {
+        let a = a0 + s / r.max(0.001);
+        (cx + r * a.cos(), cy + r * a.sin())
+    };
+    use std::f32::consts::PI;
+    if s < sw { return (r + s, 0.0) }
+    s -= sw;
+    if s < arc { return corner(w - r, r, -PI / 2.0, s) }
+    s -= arc;
+    if s < sh { return (w, r + s) }
+    s -= sh;
+    if s < arc { return corner(w - r, h - r, 0.0, s) }
+    s -= arc;
+    if s < sw { return (w - r - s, h) }
+    s -= sw;
+    if s < arc { return corner(r, h - r, PI / 2.0, s) }
+    s -= arc;
+    if s < sh { return (0.0, h - r - s) }
+    s -= sh;
+    corner(r, r, PI, s.min(arc))
+}
+
+/// Horloge commune des contours (secondes depuis le lancement).
+fn rim_clock() -> f32 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
+}
+
+/// Images par seconde du contour : assez pour un mouvement lent fluide, quatre fois moins qu'un écran à 120 Hz.
+const RIM_FPS: u64 = 30;
+
+thread_local! {
+    /// Fenêtres dont la prochaine image du contour est déjà demandée (une seule demande par fenêtre).
+    static RIM_PENDING: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+}
+
+/// Demande l'image suivante de la fenêtre dans 1/30 s (et non à chaque rafraîchissement de l'écran).
+fn rim_schedule(window: &mut Window, cx: &mut gpui_kit::App) {
+    let id = window.window_handle().window_id().as_u64();
+    if !RIM_PENDING.with(|p| p.borrow_mut().insert(id)) {
+        return;
+    }
+    window
+        .spawn(cx, async move |cx| {
+            cx.background_executor().timer(Duration::from_millis(1000 / RIM_FPS)).await;
+            RIM_PENDING.with(|p| p.borrow_mut().remove(&id));
+            let _ = cx.update(|window, _| window.refresh());
+        })
+        .detach();
+}
+
+/// Mélange de deux couleurs (`k` de 0 à 1).
+fn mix(a: Rgba, b: Rgba, k: f32) -> Rgba {
+    let l = |x: f32, y: f32| x + (y - x) * k;
+    Rgba { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), a: l(a.a, b.a) }
+}
+
+/// Fluide sur le contour : trois coulées lentes qui naissent, glissent le long du bord et s'effacent, en dégradé du
+/// lavande vers un jaune paille, en tons pastel (jamais vifs). Redessinées à 30 images par seconde tant qu'une carte est visible.
+fn rim_light(urgent: bool) -> impl IntoElement {
+    canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, cx| {
+        let (x0, y0) = (f32::from(b.origin.x) + 0.25, f32::from(b.origin.y) + 0.25);
+        let (w, h) = (f32::from(b.size.width) - 0.5, f32::from(b.size.height) - 0.5);
+        if w < 20.0 || h < 20.0 {
+            return;
+        }
+        let r = theme::RADIUS.min(w / 2.0).min(h / 2.0);
+        let total = 2.0 * (w + h - 4.0 * r) + 2.0 * std::f32::consts::PI * r;
+        let t = rim_clock();
+        // décalage propre à chaque carte (sa taille) : elles ne coulent pas ensemble
+        let seed = ((w * 7.0 + h * 13.0) % 97.0) / 97.0 * std::f32::consts::TAU;
+        // pastel lumineux : lavande vive et jaune beurre
+        let violet = if urgent { gpui_kit::rgba(0xff7f93ff) } else { gpui_kit::rgba(0xb08cffff) };
+        let gold = if urgent { gpui_kit::rgba(0xffb87aff) } else { gpui_kit::rgba(0xffdf7eff) };
+        const N: usize = 16;
+        // (vitesse en tours par seconde, période d'apparition en s, longueur relative, déphasage)
+        for (k, (speed, breath, len, ph)) in [(0.045_f32, 7.0_f32, 0.42_f32, 0.0_f32), (-0.03, 9.5, 0.32, 2.1), (0.025, 12.0, 0.26, 4.3)].into_iter().enumerate() {
+            // apparition et disparition en douceur (enveloppe sinusoïdale au carré : longs creux, rien de brusque)
+            let life = (0.5 + 0.5 * (t * std::f32::consts::TAU / breath + ph + seed).sin()).powf(1.3);
+            if life < 0.02 {
+                continue;
+            }
+            // la coulée s'étire et se resserre en vivant
+            let tail = total * len * (0.6 + 0.4 * life);
+            // avance visqueuse : la coulée ralentit et repart, comme un liquide qui s'étale
+            let head = (t * speed + k as f32 * 0.33) * total + seed * total / std::f32::consts::TAU + 0.05 * total * (t * 0.35 + ph).sin() + 0.015 * total * (t * 0.9 + 2.0 * ph).sin();
+            for i in 0..N {
+                let (a, z) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
+                // le tronçon suit le contour point par point (tous les 3 px environ) : arrondis lisses dans les coins
+                let (s0, s1) = (head - tail * (1.0 - a), head - tail * (1.0 - z));
+                let steps = (((s1 - s0) / 3.0).ceil() as usize).clamp(2, 32);
+                let pts: Vec<_> = (0..=steps).map(|j| rim_point(w, h, r, s0 + (s1 - s0) * j as f32 / steps as f32)).map(|(x, y)| point(px(x0 + x), px(y0 + y))).collect();
+                // goutte : transparente et fine aux deux bouts, pleine et plus épaisse au milieu ; violet à l'arrière, doré à l'avant
+                let m = (a + z) * 0.5;
+                let body = (m * std::f32::consts::PI).sin().powf(1.1);
+                let col = mix(violet, gold, m);
+                let thick = 0.55 + 0.75 * body;
+                for (width, alpha) in [(4.5_f32, 0.26_f32), (2.2, 0.55), (1.4, 1.0)] {
+                    let mut pb = PathBuilder::stroke(px(width * thick));
+                    pb.move_to(pts[0]);
+                    for q in &pts[1..] {
+                        pb.line_to(*q);
+                    }
+                    if let Ok(path) = pb.build() {
+                        window.paint_path(path, theme::alpha(col, alpha * body * life));
+                    }
+                }
+            }
+        }
+        rim_schedule(window, cx);
+    })
+    .absolute()
+    .inset_0()
+}
+
 pub(crate) fn frame(tone: Tone) -> gpui_kit::Div {
     let white = gpui_kit::rgba(0xffffffff);
     let edge = match tone {
@@ -281,6 +403,7 @@ pub(crate) fn frame(tone: Tone) -> gpui_kit::Div {
         .child(top_glow)
         .child(top_l)
         .child(top_r)
+        .child(rim_light(matches!(tone, Tone::Urgent)))
 }
 
 fn arrive_impl(id: &str, el: AnyElement, fill: bool) -> AnyElement {
