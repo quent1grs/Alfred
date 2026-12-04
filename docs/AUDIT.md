@@ -67,6 +67,7 @@ de l'ancienne version.
 |---|---|
 | S1 | ✅ SIP sur TLS vers sip.linphone.org:5061, certificat vérifié (OPTIONS → 200 vérifié) ; SRTP SDES protégé par TLS. La ligne OVH reste en clair (l'opérateur ne chiffre pas). |
 | S2 | ✅ Tous les secrets dans une entrée du trousseau ; `.env` repris par `akastan migrate`. Reste à supprimer `backend/.env` et `.env.bak-…` à la bascule. |
+| S2 bis | ⚠️ 04/12/2026 : sur macOS, le coffre passe du trousseau à un fichier chiffré (`vault.bin`, ChaCha20-Poly1305) avec sa clé en clair dans `vault.key` (0600), à la demande de Monsieur : le trousseau redemandait l'accès à chaque compilation (signature sans identifiant d'équipe Apple). Recul accepté : un programme lancé sous son compte peut lire la clé sans avertissement, et les sauvegardes (Time Machine) contiennent clé et coffre ensemble. Retour possible : `AKASTAN_VAULT=keychain`, ou certificat Apple (identifiant d'équipe stable). |
 | S3 | ✅ SQLCipher, clé aléatoire de 32 octets dans le trousseau. |
 | S4 | ✅ Aucune API HTTP ; le pont MCP de `claude` passe par une socket locale privée avec jeton de session. |
 | S5 | ✅ Contexte contaminé : après un contenu externe, toute écriture demande validation ; « je confirme » est reconnu dans la phrase de Monsieur, jamais décidé par le modèle. |
