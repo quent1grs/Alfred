@@ -163,13 +163,23 @@ impl akastan_brain::Session for Journaled {
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let t0 = std::time::Instant::now();
         let engine = self.engine.clone();
+        let spoken = !user.starts_with('[') && self.channel != "iMessage";
         let copy = tokio::spawn(async move {
             let mut said = String::new();
             let mut first = true;
             while let Some(chunk) = rx.recv().await {
                 if first {
                     first = false;
-                    engine.latency.lock().await.insert("brain_first_word", t0.elapsed().as_millis() as u32);
+                    let ms = t0.elapsed().as_millis() as u32;
+                    engine.latency.lock().await.insert("brain_first_word", ms);
+                    // délai jusqu'au premier mot, cumulé par semaine (Alfred Medic)
+                    if spoken {
+                        let key = format!("latence:{}", Utc::now().format("%G-S%V"));
+                        let mut v = engine.db.kv_get(&key).await.ok().flatten().unwrap_or(json!({"n": 0, "ms": 0}));
+                        v["n"] = json!(v["n"].as_u64().unwrap_or(0) + 1);
+                        v["ms"] = json!(v["ms"].as_u64().unwrap_or(0) + ms as u64);
+                        let _ = engine.db.kv_set(&key, &v).await;
+                    }
                 }
                 said.push_str(&chunk);
                 if out.send(chunk).is_err() {
