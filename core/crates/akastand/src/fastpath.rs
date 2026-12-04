@@ -85,6 +85,18 @@ fn timer(t: &str) -> Option<u32> {
     None
 }
 
+/// « Montre-moi la météo », « affiche-moi l'agenda », « mets-moi le trajet à l'écran » : Monsieur veut seulement
+/// voir. Une fois l'affichage fait, la voix d'Alfred se tait (il voit l'écran). « Montre-moi… et dis-moi… » parle.
+pub fn display_only(text: &str) -> bool {
+    let t = text.trim().to_lowercase().replace(['’', '\''], " ").replace('-', " ");
+    let t = t.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let t = t.strip_prefix("alfred").map(|r| r.trim_start_matches(|c: char| !c.is_alphanumeric())).unwrap_or(t);
+    let verb = ["montre moi", "montrez moi", "affiche moi", "affichez moi", "affiche ", "montre ", "mets moi", "mettez moi"].iter().any(|v| t.starts_with(v));
+    let talk = ["dis moi", "dites moi", "explique", "lis moi", "lisez", "raconte", "résume", "?"].iter().any(|w| t.contains(w));
+    let mets = !(t.starts_with("mets") || t.starts_with("mettez")) || t.contains("écran");
+    verb && !talk && mets
+}
+
 pub fn answer(text: &str, now: DateTime<Utc>, tz: Tz) -> Option<Fast> {
     let t = core(text);
     if t.split_whitespace().count() > 9 {
@@ -135,5 +147,15 @@ mod tests {
         assert_eq!(answer("Quelle heure est-il à New York ?", now, paris), None);
         assert_eq!(answer("Mets un minuteur", now, paris), None);
         assert_eq!(answer("Raconte-moi la journée de demain et quelle heure je me lève", now, paris), None);
+    }
+
+    #[test]
+    fn display_only_requests() {
+        assert!(super::display_only("Montre-moi la météo de demain."));
+        assert!(super::display_only("Alfred, affiche-moi l'agenda de la semaine"));
+        assert!(super::display_only("mets-moi le trajet à l'écran"));
+        assert!(!super::display_only("Montre-moi la météo et dis-moi s'il faut un parapluie"));
+        assert!(!super::display_only("Quel temps fera-t-il demain ?"));
+        assert!(!super::display_only("Mets-moi un rappel demain à 9 h"));
     }
 }

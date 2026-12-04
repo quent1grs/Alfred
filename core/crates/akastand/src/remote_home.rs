@@ -467,6 +467,8 @@ impl RemoteHome {
         let started_v = started.clone();
         // minutage du tour (durées seulement, jamais ce qui est dit) : premier mot du cerveau, première phrase dite
         let t0 = Instant::now();
+        // « montre-moi… » : dès que l'affichage est fait, la voix se tait (Monsieur voit l'écran)
+        let silent_after = crate::fastpath::display_only(said).then(crate::screen::shown_count);
         let speak = async move {
             let mut s = Sentences::default();
             let mut spoke = false;
@@ -487,6 +489,10 @@ impl RemoteHome {
                 for p in s.push(&chunk) {
                     if cancel_v.is_cancelled() {
                         break;
+                    }
+                    if silent_after.is_some_and(|n| crate::screen::shown_count() > n) {
+                        tracing::info!("affichage seul demandé : la voix se tait");
+                        continue;
                     }
                     if !spoke {
                         let _ = hud.send(HudCommand::Presence(Presence::Speaking));
@@ -523,6 +529,7 @@ impl RemoteHome {
             }
             if let Some(p) = s.finish()
                 && !cancel_v.is_cancelled()
+                && !silent_after.is_some_and(|n| crate::screen::shown_count() > n)
                 && let Some(t) = &tts {
                     voice.remember(&p);
                     match &stream {

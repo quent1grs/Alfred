@@ -10,9 +10,19 @@ use akastan_core::ui::{Placement, UiMessage};
 use serde_json::{Value, json};
 
 static SCREEN: LazyLock<Mutex<HashMap<String, Placement>>> = LazyLock::new(Default::default);
+/// Nombre d'affichages (carte ou surface nouvelle) depuis le démarrage : un tour de conversation sait ainsi si
+/// quelque chose vient d'apparaître à l'écran.
+static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn shown_count() -> u64 {
+    SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 /// Suit une commande envoyée au HUD.
 pub fn observe(cmd: &HudCommand) {
+    if matches!(cmd, HudCommand::Show(_) | HudCommand::Ui(UiMessage::Create { .. })) {
+        SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let mut s = SCREEN.lock().unwrap();
     match cmd {
         HudCommand::Ui(UiMessage::Create { surface }) => {

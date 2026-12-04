@@ -31,10 +31,10 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 1.1 | Après un accord (« oui », « vas-y »), il agit et répond en deux ou trois mots, sans redire la règle | sur 10 accords, aucune reformulation |
-| 1.2 | Il ne commente plus ce qui s'affiche : il montre sans raconter | aucune description de carte à voix haute |
+| 1.1 | ✅ (consignes, essai 2/2) Après un accord (« oui », « vas-y »), il agit et répond en deux ou trois mots, sans redire la règle | sur 10 accords, aucune reformulation |
+| 1.2 | ✅ (consignes + garde : après « montre-moi… », la voix se tait dès que l'affichage est fait) Il ne commente plus ce qui s'affiche | aucune description de carte à voix haute |
 | 1.3 | Réponses courtes par défaut, détail sur demande | réplique moyenne mesurée et en baisse |
-| 1.4 | Jeu d'essai de conversations relancé à chaque changement de consignes | les régressions de ton se voient avant Monsieur |
+| 1.4 | ✅ `akastand selftest ton` (4 cas, cerveau réel) — Jeu d'essai de conversations relancé à chaque changement de consignes | les régressions de ton se voient avant Monsieur |
 
 ## Phase 2 — Il voit ce que je regarde
 

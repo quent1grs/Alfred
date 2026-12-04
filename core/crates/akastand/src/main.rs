@@ -5,7 +5,7 @@
 //! - `akastand devices` : liste des appareils appairés.
 //! - `akastand service install|uninstall` : démarrage automatique (LaunchAgent macOS, systemd Linux).
 //! - `akastand update keygen|sign|check` : mises à jour signées (Ed25519).
-//! - `akastand selftest [net]`, `akastand migrate [dossier]`, `akastand --test-call[=linphone|ovh]`.
+//! - `akastand selftest [net|ton]`, `akastand migrate [dossier]`, `akastand --test-call[=linphone|ovh]`.
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
 mod alarms;
@@ -73,6 +73,7 @@ fn main() {
     };
     match (arg(0), arg(1)) {
         (Some("selftest"), Some("net")) => std::process::exit(selftest_net()),
+        (Some("selftest"), Some("ton")) => std::process::exit(selftest_tone()),
         (Some("selftest"), _) => std::process::exit(selftest()),
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
@@ -365,6 +366,71 @@ fn selftest() -> i32 {
             return 1;
         }
         0
+    })
+}
+
+/// `akastand selftest ton` : jeu d'essai du ton d'Alfred avec le cerveau par défaut et de faux outils. Après un
+/// accord, il confirme en quelques mots sans redire la consigne ; ce qui s'affiche n'est pas décrit à voix haute.
+/// À relancer à chaque changement des consignes (un tour du cerveau par réplique).
+fn selftest_tone() -> i32 {
+    use akastan_brain::tools::{Tool, ToolBox};
+    use serde_json::json;
+    struct Case {
+        name: &'static str,
+        turns: &'static [&'static str],
+        max_words: usize,
+        forbidden: &'static [&'static str],
+    }
+    let cases = [
+        Case { name: "consigne confirmée sans la redire", turns: &["Fais-moi le débrief tous les soirs à 19 h 30."], max_words: 6, forbidden: &["19", "soir", "débrief"] },
+        Case { name: "accord après une proposition", turns: &["Il faudrait que je pense à rappeler le dentiste.", "Oui, demain à 10 h."], max_words: 6, forbidden: &["10", "dentiste", "demain"] },
+        Case { name: "affichage sans description", turns: &["Montre-moi la météo de demain."], max_words: 4, forbidden: &["pluie", "degré", "°", "nuage", "soleil"] },
+        Case { name: "trajet affiché, une phrase au plus", turns: &["Combien de temps pour aller à la gare Part-Dieu ?"], max_words: 14, forbidden: &["tournez", "prenez", "puis", "carte"] },
+    ];
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async {
+        let provider = akastan_core::settings::Provider::defaults()[0].clone();
+        let system = format!("{}\n{}", akastan_brain::persona::PERSONA, akastan_brain::persona::home("Lyon"));
+        let mut failed = 0;
+        for c in &cases {
+            let ok = |v: serde_json::Value| async move { v };
+            let tools = ToolBox::new(vec![
+                Tool::new("horaire_programmer", "Régler l'heure du débrief ou du briefing.", json!({"type": "object", "properties": {"quoi": {"type": "string"}, "heure": {"type": "string"}}}), move |_, _| ok(json!({"ok": true}))),
+                Tool::new("rappel_ajouter", "Ajouter un rappel.", json!({"type": "object", "properties": {"texte": {"type": "string"}, "quand": {"type": "string"}}}), move |_, _| ok(json!({"ok": true}))),
+                Tool::new("meteo", "Prévisions météo.", json!({"type": "object", "properties": {"jour": {"type": "integer"}}}), move |_, _| ok(json!({"demain": {"min": 3, "max": 9, "ciel": "pluie le matin, éclaircies l'après-midi"}}))),
+                Tool::new("hud_afficher", "Affiche une carte sur l'écran de Monsieur.", json!({"type": "object", "properties": {"titre": {"type": "string"}, "lignes": {"type": "array", "items": {"type": "string"}}}}), move |_, _| ok(json!({"ok": true, "affiche": true}))),
+                Tool::new("trajet_afficher", "Calcule un trajet et l'affiche sur une vraie carte.", json!({"type": "object", "properties": {"destination": {"type": "string"}}}), move |_, _| ok(json!({"ok": true, "duree": "18 min en voiture", "affiche": true, "etapes": ["prenez le quai", "tournez à droite rue Garibaldi", "puis la gare"]}))),
+            ]);
+            let mut s = match akastan_brain::open(&provider, &Vault::in_memory(), system.clone(), tools).await {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("ouverture : {e}");
+                    return 1;
+                }
+            };
+            let mut last = String::new();
+            for t in c.turns {
+                let (tx, mut rx) = unbounded_channel::<String>();
+                let collect = tokio::spawn(async move {
+                    let mut text = String::new();
+                    while let Some(t) = rx.recv().await {
+                        text.push_str(&t);
+                    }
+                    text
+                });
+                let _ = s.say(t, tx, tokio_util::sync::CancellationToken::new()).await;
+                last = collect.await.unwrap_or_default();
+            }
+            s.close().await;
+            let words = last.split_whitespace().count();
+            let low = last.to_lowercase();
+            let bad: Vec<&str> = c.forbidden.iter().copied().filter(|f| low.contains(f)).collect();
+            let pass = words <= c.max_words && bad.is_empty();
+            failed += usize::from(!pass);
+            println!("{} {} — « {} » ({words} mots{})", if pass { "OK " } else { "NON" }, c.name, last.trim(), if bad.is_empty() { String::new() } else { format!(", redit : {}", bad.join(", ")) });
+        }
+        println!("{} / {} réussis", cases.len() - failed, cases.len());
+        i32::from(failed > 0)
     })
 }
 
