@@ -295,13 +295,14 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         ));
     }
     let h = hud.clone();
+    let learn_actions = actions.clone();
     tools.push(
         Tool::new(
             "apprentissage_terminer",
-            "Monsieur a fini de te montrer (« c'est fini », « voilà »). Renvoie ses gestes. Déduis-en l'intention (pas les clics), le déclencheur, les valeurs qui changeront la prochaine fois et d'où elles viennent, les conditions. Dis-lui en une phrase ce que tu as compris, pose au plus deux questions sur ce qui reste flou (le reste attendra), puis enregistre avec savoir_faire__enregistrer.",
+            "Monsieur a fini de te montrer (« c'est fini », « voilà »). Renvoie ses gestes. Avec le contexte (mails du jour, agenda), déduis-en l'intention (pas les clics), le déclencheur (ce mail, ce rendez-vous, cette date ?), les valeurs qui changeront la prochaine fois et d'où elles viennent, les conditions. Dis-lui en une phrase ce que tu as compris, pose au plus deux questions sur ce qui reste flou (le reste attendra), puis enregistre avec savoir_faire__enregistrer.",
             json!({"type": "object", "properties": {}}),
-            move |_, _| {
-                let h = h.clone();
+            move |_, ctx| {
+                let (h, a) = (h.clone(), learn_actions.clone());
                 async move {
                     // pendant la période du début, le relevé continue
                     if !crate::learn::period_running() {
@@ -311,7 +312,16 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                     // derniers gestes en route
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                     match crate::learn::stop() {
-                        Some((but, gestes, secs)) if !gestes.is_empty() => json!({"but_annonce": but, "duree_s": secs, "gestes": gestes.join("\n")}),
+                        Some((but, gestes, secs)) if !gestes.is_empty() => {
+                            // contexte du moment, pour relier la tâche à ce qui l'a déclenchée (mail reçu, rendez-vous)
+                            let now = chrono::Local::now();
+                            let mails = a.request("gmail.search", json!({"query": "newer_than:1d"}), "alfred", ctx.tainted).await.ok().and_then(|o| serde_json::from_str::<Value>(&o.for_llm()).ok()).map(|v| {
+                                v["data"].as_array().into_iter().flatten().take(10).map(|m| json!({"de": m["de"], "objet": m["objet"], "facture": m["facture"]})).collect::<Vec<_>>()
+                            });
+                            let day = json!({"start": now.format("%Y-%m-%dT00:00:00%:z").to_string(), "end": (now + chrono::Duration::days(1)).format("%Y-%m-%dT00:00:00%:z").to_string()});
+                            let agenda = a.request("calendar.list", day, "alfred", ctx.tainted).await.ok().and_then(|o| serde_json::from_str::<Value>(&o.for_llm()).ok()).map(|v| v["data"].clone());
+                            json!({"but_annonce": but, "duree_s": secs, "gestes": gestes.join("\n"), "contexte": {"mails_du_jour": mails, "agenda_du_jour": agenda, "heure": now.format("%A %H:%M").to_string()}})
+                        }
                         Some(_) => json!({"erreur": "aucun geste relevé (l'Accessibilité est-elle autorisée pour Akastan ?)"}),
                         None => json!({"erreur": "aucune démonstration en cours"}),
                     }
