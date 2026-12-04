@@ -8,7 +8,8 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 - **Alfred apprend de Monsieur**, pas l'inverse : il comprend le pourquoi, pas seulement le geste.
 - **Client léger, noyau lourd** : le client écoute, parle, affiche des cartes ; navigateur, modèles, analyse et
   apprentissage tournent sur le noyau.
-- **L'écran n'est lu qu'à l'appel ou en mode apprentissage**, toujours signalé.
+- **L'écran est lu tant qu'Alfred est éveillé** (conversation en cours) ou en mode apprentissage, jamais quand il
+  dort ; pas de carte témoin (décidé le 04/12, après coup).
 - **Jamais d'autonomie pour l'argent ni l'irréversible**, quelle que soit la confiance acquise.
 - **Rien sans essai réel** : chaque phase se termine par un essai avec Monsieur, pas seulement par des tests.
 - Les modèles (parole à parole, routeur) viennent en dernier (phase 9).
@@ -42,8 +43,8 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 | # | Tâche | Terminé quand |
 |---|---|---|
 | 2.1 | ✅ (code ; essai réel à faire) Outil `ecran_lire` : lecture unique à la demande pendant un appel. À l'appel (voix ou ⌥ Espace) : texte sélectionné, fenêtre active (accessibilité), page web (Safari, Chrome), PDF (Aperçu) | « résume-moi ça » marche sans copier-coller |
-| 2.2 | ✅ carte « Écran lu » 4 s — Témoin visible pendant toute lecture de l'écran | lecture toujours signalée |
-| 2.3 | ✅ (code ; essai réel à faire) `calendar.ajouter` (EventKit) sur carte Valider — Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, une carte Valider |
+| 2.2 | ✅ Coup d'œil toutes les 2 s pendant qu'Alfred est éveillé (app, fenêtre, page, sélection), joint à la phrase de Monsieur quand il change ; texte entier (PDF) par `ecran_lire` ; plus de carte « Écran lu » (décidé le 04/12) | « ça » désigne ce qu'il a devant lui, sans appel d'outil |
+| 2.3 | ✅ (code ; essai réel à faire) `calendar.ajouter` (EventKit), sans carte, Alfred dit « Événement ajouté » — Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, aucune carte |
 | 2.4 | ✅ outil `hud_voir` — **Il voit son propre HUD, en contenu** : le noyau garde le contenu de chaque surface affichée (texte, chiffres, lieu, résultats), pas seulement sa place ; Alfred sait ce que Monsieur a sous les yeux sans le décrire | « la deuxième ligne, c'est quoi ? » trouve la bonne réponse |
 | 2.5 | **Il voit son propre HUD, en image**, sur demande ou pour vérifier une carte qu'il vient de composer : le client capture seulement ses propres fenêtres, réduites, et les envoie au noyau ; rien en continu | Alfred repère lui-même une carte illisible ou mal placée |
 
@@ -71,7 +72,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 5.1 | Chromium sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
+| 5.1 | (accordé le 04/12) Chromium sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
 | 5.2 | Le modèle voit l'arbre d'accessibilité de la page, une capture réduite seulement en secours | moins de jetons qu'avec le HTML |
 | 5.3 | Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
 | 5.4 | Sur le client : une carte montre l'étape en cours et le résultat, rien d'autre | client inchangé en charge |
@@ -83,9 +84,9 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 6.1 | **Mode apprentissage** (déclenché et signalé) : le client relève adresse, clics et saisies avec leur cible d'accessibilité (jamais un mot de passe), une capture réduite toutes les 2 s ; quelques Ko par seconde, rien hors de ce mode | une démonstration enregistrée sans ralentir le Mac |
+| 6.1 | **Mode apprentissage** (déclenché et signalé), **sur tout le Mac, pas seulement le navigateur** (décidé le 04/12) : le client relève app, fenêtre, adresse, clics et saisies avec leur cible d'accessibilité (jamais un mot de passe), une capture réduite toutes les 2 s ; quelques Ko par seconde, rien hors de ce mode | une démonstration enregistrée sans ralentir le Mac |
 | 6.2 | **Comprendre le contexte** : le noyau relie la démonstration à ce qu'il sait (mail qui l'a déclenchée, agenda, mémoire, fois précédentes) et en tire l'**intention** (« déclarer les revenus du mois »), les **variables** (montant, date, destinataire et d'où elles viennent), les **conditions** (« seulement si la facture dépasse 100 € »), les **préférences** implicites | la procédure s'écrit en intention, pas en clics |
-| 6.3 | **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
+| 6.3 | **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau pour le web, et dans les apps du Mac par l'accessibilité pour le reste, avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
 | 6.4 | **Il demande quand il doute** : après une démonstration (« le montant change-t-il chaque mois ? »), devant un cas nouveau, ou quand deux souvenirs se contredisent. Les questions sont regroupées et posées au bon moment : à voix haute pendant une pause de Monsieur, sinon en carte, sinon par écrit en absence ; jamais pendant les heures calmes ; quelques questions par jour au plus | une question utile posée au bon moment, aucune la nuit |
 | 6.5 | **Apprendre des corrections** : chaque brouillon modifié, carte refusée ou valeur corrigée sert de leçon (écart entre ce qu'il a proposé et ce que Monsieur a gardé) | la même correction n'est plus à refaire |
 | 6.6 | **Autonomie progressive** : validations sans modification comptées par savoir-faire ; après 3 ou 4, il propose de le faire seul ; révocable en un clic ; jamais pour l'argent ni l'irréversible | une première tâche déléguée |
@@ -94,15 +95,15 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 7.1 | Canal texte porté par le noyau : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus), Telegram en option (⚠️ pas de chiffrement de bout en bout) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
+| 7.1 | Canal texte porté par le noyau : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus, accordé le 04/12), Telegram en option (⚠️ pas de chiffrement de bout en bout, accordé le 04/12) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
 | 7.2 | Les questions de la phase 6.4 et les cartes Valider passent aussi par ce canal en absence | une validation faite depuis le téléphone |
 
 ## Phase 8 — Installation en 60 secondes
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 8.1 | Trancher : outil personnel ou produit | décision écrite dans `VISION.md` |
-| 8.2 | Accès système en une popup chacun, demandés au moment utile | aucun réglage à aller chercher |
+| 8.1 | ✅ Les deux (décidé le 04/12) : l'outil de Monsieur d'abord, un produit ensuite, même code | décision écrite dans `VISION.md` |
+| 8.2 | 🟡 (agenda, Accessibilité faits) Accès système demandés par la fenêtre de macOS au moment utile, jamais un renvoi vers les réglages | aucun réglage à aller chercher |
 | 8.3 | « Se connecter avec… » (OAuth) pour mails et banque ; jetons sur l'appareil, relais sans stockage (en Rust) | aucune clé collée |
 | 8.4 | Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
 | 8.5 | Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |

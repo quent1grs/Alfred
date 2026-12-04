@@ -179,7 +179,9 @@ impl akastan_brain::Session for Journaled {
         if !user.starts_with('[') {
             self.engine.actions.heard(user); // seule matière du juge « était-ce demandé ? »
         }
-        let r = self.inner.say(user, tx, cancel).await;
+        // ce que Monsieur regarde (coup d'œil du client pendant la conversation), joint quand il a changé
+        let with_screen = (!user.starts_with('[')).then(crate::screen::glance_line).flatten().map(|l| format!("[Écran de Monsieur — {l}]\n{user}"));
+        let r = self.inner.say(with_screen.as_deref().unwrap_or(user), tx, cancel).await;
         let u = self.inner.take_usage();
         let tz = self.engine.settings.read().await.tz();
         let _ = akastan_core::usage::record(&self.engine.db, tz, self.channel, None, akastan_core::usage::Turn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost_usd: u.cost_usd }).await;

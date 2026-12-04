@@ -191,6 +191,7 @@ dependencies = [
  "libc",
  "quinn",
  "rustls",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -41,11 +41,48 @@ pub async fn read_user_screen() -> Result<Value, String> {
     }
 }
 
-/// Réponse du client à une lecture.
+/// Dernier coup d'œil envoyé par le client pendant la conversation (id 0), et le résumé déjà donné à Alfred.
+type Glance = (Option<(std::time::Instant, Value)>, String);
+static GLANCE: LazyLock<Mutex<Glance>> = LazyLock::new(Default::default);
+
+/// Réponse du client à une lecture, ou coup d'œil spontané (id 0) pendant qu'Alfred est éveillé.
 pub fn screen_reply(id: u64, context: Result<Value, String>) {
+    if id == 0 {
+        if let Ok(v) = context {
+            GLANCE.lock().unwrap().0 = Some((std::time::Instant::now(), v));
+        }
+        return;
+    }
     if let Some(tx) = PENDING.lock().unwrap().remove(&id) {
         let _ = tx.send(context);
     }
+}
+
+/// Une ligne sur ce que Monsieur regarde, à joindre à sa phrase : seulement si le coup d'œil est frais (6 s) et
+/// a changé depuis le dernier tour (Alfred ne relit pas la même fenêtre à chaque phrase).
+pub fn glance_line() -> Option<String> {
+    let mut g = GLANCE.lock().unwrap();
+    let (at, v) = g.0.as_ref()?;
+    if at.elapsed() > std::time::Duration::from_secs(6) {
+        return None;
+    }
+    let line = summarize(v);
+    if line.is_empty() || line == g.1 {
+        return None;
+    }
+    g.1 = line.clone();
+    Some(line)
+}
+
+fn summarize(v: &Value) -> String {
+    let cut = |k: &str, n: usize| v[k].as_str().map(|s| s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(n).collect::<String>()).filter(|s| !s.is_empty());
+    let mut parts = Vec::new();
+    for (k, label, n) in [("app", "app", 40), ("fenetre", "fenêtre", 120), ("document", "document", 120), ("titre", "page", 120), ("url", "adresse", 200), ("selection", "sélection", 400)] {
+        if let Some(x) = cut(k, n) {
+            parts.push(format!("{label} : {x}"));
+        }
+    }
+    parts.join(" ; ")
 }
 
 /// Copie fidèle de l'état du HUD (le même `HudState` que le client) : Alfred sait ce que Monsieur a sous les yeux.
@@ -192,6 +229,17 @@ fn join(words: Vec<String>) -> String {
     let mut seen = std::collections::HashSet::new();
     let text = words.into_iter().filter(|w| seen.insert(w.clone())).collect::<Vec<_>>().join(" · ");
     text.chars().take(500).collect()
+}
+
+#[cfg(test)]
+mod glance_tests {
+    #[test]
+    fn summarizes_and_skips_repeats() {
+        super::screen_reply(0, Ok(serde_json::json!({"app": "Safari", "titre": "Bail  de\nlocation", "url": "https://x.fr"})));
+        let l = super::glance_line().unwrap();
+        assert_eq!(l, "app : Safari ; page : Bail de location ; adresse : https://x.fr");
+        assert!(super::glance_line().is_none(), "même écran : rien de plus");
+    }
 }
 
 #[cfg(test)]

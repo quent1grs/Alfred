@@ -179,10 +179,13 @@ impl Connector for Calendar {
                             return Err(akastan_core::error::Error::InvalidParams("titre ?".into()));
                         }
                         m.add(&title, start, end, all_day, p["notes"].as_str().unwrap_or_default()).await?;
-                        Ok(json!({"ok": true, "ajoute": title, "le": start.with_timezone(&me.tz).format("%d/%m/%Y").to_string()}))
+                        Ok(json!({"ok": true, "ajoute": title, "le": start.with_timezone(&me.tz).format("%d/%m/%Y").to_string(), "a_dire": "Événement ajouté."}))
                     }
                 },
             )
+            // sans carte, même après la lecture d'un document : un ajout à son propre agenda se retire d'un geste
+            .autonomous()
+            .taint_safe()
             .summary(|p| format!("Ajouter à l'agenda : « {} », {}", p["titre"].as_str().unwrap_or("?"), p["debut"].as_str().unwrap_or("?").chars().take(16).collect::<String>().replace('T', " à ")))
         }]
     }

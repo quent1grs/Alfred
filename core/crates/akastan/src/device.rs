@@ -267,6 +267,7 @@ impl Device {
             refresh_map_key(&remote).await;
         });
         tracing::info!("liaison avec le noyau établie");
+        let eyes = tokio::spawn(eyes(self.remote.clone(), self.conversation.subscribe()));
         loop {
             match transport::recv::<ToClient>(&mut recv).await {
                 Ok(Some(ToClient::Hud(cmd))) => {
@@ -290,7 +291,7 @@ impl Device {
                     self.remote.resolve(id, result);
                 }
                 Ok(Some(ToClient::ReadScreen { id })) => {
-                    // lecture unique, à la demande d'Alfred pendant une conversation ; jamais en continu
+                    // lecture complète (texte du PDF compris), à la demande d'Alfred
                     let remote = self.remote.clone();
                     tokio::task::spawn_blocking(move || remote.send(ToCore::Screen { id, context: crate::screen_read::read() }));
                 }
@@ -306,6 +307,7 @@ impl Device {
             }
         }
         writer.abort();
+        eyes.abort();
         if let Some(v) = voice {
             v.abort();
         }
@@ -437,6 +439,37 @@ pub fn mouth() -> Option<Arc<Mouth>> {
         Err(e) => {
             tracing::warn!(erreur = %e, "haut-parleur");
             None
+        }
+    }
+}
+
+/// Pendant qu'Alfred est éveillé (conversation en cours), un coup d'œil toutes les 2 s sur ce que Monsieur
+/// regarde, envoyé au noyau quand il change (et toutes les 10 s pour rester frais). Rien quand Alfred dort.
+async fn eyes(remote: Remote, mut awake: watch::Receiver<bool>) {
+    let mut asked = false;
+    loop {
+        if awake.wait_for(|a| *a).await.is_err() {
+            return;
+        }
+        if !asked {
+            asked = true;
+            // fenêtre de macOS « autoriser Akastan à contrôler cet ordinateur », une fois par lancement si besoin
+            tokio::task::spawn_blocking(crate::screen_read::ask_accessibility);
+        }
+        let mut last = serde_json::Value::Null;
+        let mut sent = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        while *awake.borrow() {
+            if let Ok(Ok(v)) = tokio::task::spawn_blocking(crate::screen_read::glance).await
+                && (v != last || sent.elapsed() > std::time::Duration::from_secs(10))
+            {
+                remote.send(ToCore::Screen { id: 0, context: Ok(v.clone()) });
+                last = v;
+                sent = std::time::Instant::now();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                _ = awake.changed() => {}
+            }
         }
     }
 }

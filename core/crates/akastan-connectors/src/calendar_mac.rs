@@ -1,6 +1,6 @@
 //! Agenda du Mac (EventKit) : tous les calendriers configurés sur la machine (iCloud, Google, Exchange…), sans
 //! adresse secrète ni réseau. Autorisation demandée une fois par macOS (« Akastan souhaite accéder à votre
-//! calendrier »). Lecture, et ajout d'un événement sur accord de Monsieur.
+//! calendrier »). Lecture, et ajout d'un événement quand Monsieur le demande (sans carte).
 
 use chrono::{DateTime, Utc};
 
@@ -141,6 +141,10 @@ impl MacSource {
 
     pub async fn add(&self, title: &str, start: DateTime<Utc>, end: DateTime<Utc>, all_day: bool, notes: &str) -> Result<String> {
         let (t, n): (String, String) = (title.chars().take(200).collect(), notes.chars().take(2000).collect());
+        // pas encore autorisé : la fenêtre de macOS s'ouvre maintenant, plutôt qu'un renvoi vers les réglages
+        if !imp::authorized() && !imp::request().await {
+            return Err(Error::Denied("Monsieur a refusé l'accès à l'agenda (Réglages Système > Confidentialité > Calendriers pour revenir dessus)".into()));
+        }
         tokio::task::spawn_blocking(move || imp::add(&t, start, end, all_day, &n)).await.map_err(|e| Error::Remote(e.to_string()))?
     }
 }

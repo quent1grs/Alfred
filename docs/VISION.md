@@ -66,8 +66,12 @@ Pas 50 outils au départ : 90 % de la charge mentale tient dans trois domaines.
 la tâche est faite, ce qui change d'une fois à l'autre, sous quelles conditions) et **a le droit de se manifester
 pour poser des questions** quand il doute, au bon moment, jamais la nuit.
 
-**Décidé (04/12)** : Alfred lit l'écran **seulement** quand on l'appelle (voix ou raccourci) ou pendant le mode
-apprentissage, déclenché par l'utilisateur et signalé à l'écran tant qu'il dure. Jamais en continu.
+**Décidé (04/12, précisé le même jour)** : Alfred lit l'écran **tant qu'il est éveillé** (conversation en cours)
+et pendant le mode apprentissage, déclenché par l'utilisateur ; **jamais quand il dort**. Pas de carte témoin à
+chaque lecture.
+
+**Décidé (04/12)** : « regarde-moi faire » porte sur **tout le Mac** (toutes les apps), pas seulement le
+navigateur.
 
 ## 6. Voix et modèles
 
@@ -104,7 +108,8 @@ façade ; il délègue dès qu'il faut agir.
 
 ## 8. Points à trancher
 
-1. **Usage personnel ou grand public ?** Akastan est aujourd'hui l'outil de Monsieur (`.dmg` personnel, abonnement
+1. ✅ **Décidé (04/12) : les deux.** L'outil de Monsieur d'abord, puis un produit, avec le même code.
+   ~~Usage personnel ou grand public ?~~ Akastan est aujourd'hui l'outil de Monsieur (`.dmg` personnel, abonnement
    Claude et clés personnelles). Connexion Apple/Google, prix unique et clés incluses supposent un serveur commun,
    qui ne ferait que relayer (jetons sur l'appareil, décidé le 04/12). Il serait écrit en Rust.
 2. **Limites de l'autonomie** : proposition, jamais d'autonomie pour ce qui est irréversible ou touche à l'argent

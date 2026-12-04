@@ -1,10 +1,11 @@
-//! Ce que Monsieur regarde, lu **une fois, à la demande d'Alfred** pendant une conversation (jamais en continu) :
-//! app au premier plan, titre de la fenêtre, texte sélectionné, document ouvert, adresse et titre de la page
-//! (Safari, navigateurs Chromium), texte d'un PDF (PDFKit).
+//! Ce que Monsieur regarde, lu **seulement pendant qu'Alfred est éveillé** (conversation en cours), jamais
+//! quand il dort : app au premier plan, titre de la fenêtre, texte sélectionné, document ouvert, adresse et titre
+//! de la page (Safari, navigateurs Chromium) ; texte d'un PDF (PDFKit) seulement à la demande d'Alfred.
 //!
-//! Coût : rien au repos ; une lecture lance `osascript` (JavaScript for Automation) pour quelques centaines de
-//! millisecondes. Autorisations demandées par macOS au premier usage : Accessibilité (lire la fenêtre et la
-//! sélection) et Automatisation (System Events, navigateur).
+//! Coût : rien au repos ; pendant une conversation, un coup d'œil toutes les 2 s lance `osascript` (JavaScript
+//! for Automation, quelques dizaines de millisecondes de processeur). Autorisations demandées par macOS au
+//! premier usage : Accessibilité (fenêtre de macOS ouverte par [`ask_accessibility`]) et Automatisation
+//! (System Events, navigateur).
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ function run() {
       out.url = t.url(); out.titre = t.title();
     }
   } catch (e) {}
-  if (out.document && /\.pdf$/i.test(out.document)) {
+  if (WANT_TEXT && out.document && /\.pdf$/i.test(out.document)) {
     try {
       ObjC.import('PDFKit');
       var doc = $.PDFDocument.alloc.initWithURL($.NSURL.URLWithString(out.document));
@@ -49,11 +50,55 @@ function run() {
 }
 "#;
 
+/// Lecture complète, à la demande d'Alfred (texte du PDF compris).
 pub fn read() -> Result<serde_json::Value, String> {
+    run(true)
+}
+
+/// Coup d'œil pendant la conversation : sans le texte du PDF (plus léger).
+pub fn glance() -> Result<serde_json::Value, String> {
+    run(false)
+}
+
+/// Ouvre la fenêtre de macOS qui propose d'autoriser Akastan (Accessibilité), une fois ; `true` si déjà autorisé.
+#[cfg(target_os = "macos")]
+pub fn ask_accessibility() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        static kAXTrustedCheckOptionPrompt: *const c_void;
+        fn AXIsProcessTrustedWithOptions(options: *const c_void) -> u8;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFDictionaryCreate(a: *const c_void, k: *const *const c_void, v: *const *const c_void, n: isize, kc: *const c_void, vc: *const c_void) -> *const c_void;
+        fn CFRelease(x: *const c_void);
+    }
+    // SAFETY : constantes et fonctions de macOS ; le dictionnaire créé ici est libéré ici.
+    unsafe {
+        let (k, v) = (kAXTrustedCheckOptionPrompt, kCFBooleanTrue);
+        let d = CFDictionaryCreate(std::ptr::null(), &k, &v, 1, &kCFTypeDictionaryKeyCallBacks as *const _ as _, &kCFTypeDictionaryValueCallBacks as *const _ as _);
+        let ok = AXIsProcessTrustedWithOptions(d) != 0;
+        if !d.is_null() {
+            CFRelease(d);
+        }
+        ok
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn ask_accessibility() -> bool {
+    false
+}
+
+fn run(want_text: bool) -> Result<serde_json::Value, String> {
     if !cfg!(target_os = "macos") {
         return Err("lecture de l'écran : macOS seulement pour l'instant".into());
     }
-    let script = SCRIPT.replace("MAX", &MAX_TEXT.to_string());
+    let script = SCRIPT.replace("MAX", &MAX_TEXT.to_string()).replace("WANT_TEXT", if want_text { "true" } else { "false" });
     let mut child = Command::new("/usr/bin/osascript")
         .args(["-l", "JavaScript", "-e", &script])
         .stdin(Stdio::null())
