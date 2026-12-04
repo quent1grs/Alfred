@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+serde_json = "1.0.154"
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 akastan-link = { version = "0.2.0", path = "../akastan-link" }
 akastan-ui = { version = "0.2.0", path = "../akastan-ui" }

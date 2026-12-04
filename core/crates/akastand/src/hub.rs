@@ -65,6 +65,12 @@ impl Hub {
         };
         tokio::spawn(home.run(home_rx));
         let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
+        let weak = Arc::downgrade(&hub);
+        crate::screen::set_asker(Box::new(move |msg| {
+            if let Some(h) = weak.upgrade() {
+                h.route(msg);
+            }
+        }));
         let h = hub.clone();
         tokio::spawn(async move {
             while let Some(cmd) = hud_rx.recv().await {

@@ -235,6 +235,40 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         ));
     }
     let h = hud.clone();
+    tools.push(
+        Tool::new(
+            "ecran_lire",
+            "Lit une fois ce que Monsieur regarde sur son Mac : app au premier plan, fenêtre, texte sélectionné, document, adresse et titre de la page web, texte d'un PDF. À appeler quand il parle de « ça », « ce contrat », « cette page », « ce mail ». Pour le contenu d'une page web : web__lire sur l'adresse obtenue.",
+            json!({"type": "object", "properties": {}}),
+            move |_, _| {
+                let h = h.clone();
+                async move {
+                    match crate::screen::read_user_screen().await {
+                        Ok(v) => {
+                            // témoin : Monsieur voit que son écran vient d'être lu
+                            let app = v["app"].as_str().unwrap_or("l'écran").to_string();
+                            let _ = h.send(HudCommand::Show(akastan_core::hud::Card::new("ecran-lu", akastan_core::hud::CardKind::Info, "Écran lu").meta(app)));
+                            let h2 = h.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                                let _ = h2.send(HudCommand::Remove("ecran-lu".into()));
+                            });
+                            json!({"ecran": v})
+                        }
+                        Err(e) => json!({"erreur": e}),
+                    }
+                }
+            },
+        )
+        .tainting(),
+    );
+    tools.push(Tool::new(
+        "hud_voir",
+        "Ce que Monsieur a en ce moment sur son écran (HUD) : cartes et surfaces avec leur contenu. Sers-t'en quand il parle de ce qu'il voit (« la deuxième ligne », « ce chiffre-là », « et celle-ci ? »), sans le lui décrire.",
+        json!({"type": "object", "properties": {}}),
+        |_, _| async { json!({"a_l_ecran": crate::screen::contents()}) },
+    ));
+    let h = hud.clone();
     tools.push(Tool::new(
         "hud_afficher",
         "Affiche (ou met à jour, même id) une carte sur l'écran de Monsieur pendant que tu parles : informations courtes, jamais tes phrases.",

@@ -45,6 +45,9 @@ pub enum ToCore {
     Activity { idle_secs: Option<u32> },
     /// Question avec réponse ([`ToClient::Reply`] de même `id`).
     Request { id: u64, req: Request },
+    /// Réponse à [`ToClient::ReadScreen`] : ce qui est au premier plan sur l'appareil (app, fenêtre, sélection,
+    /// adresse de la page, texte d'un PDF…), ou une erreur (autorisation refusée…).
+    Screen { id: u64, context: Result<serde_json::Value, String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -130,6 +133,8 @@ pub enum ToClient {
     /// Couper la voix d'Alfred : les paquets de génération inférieure sont jetés.
     Flush { generation: u32 },
     Reply { id: u64, result: Result<Response, String> },
+    /// Alfred, pendant une conversation, a besoin de ce que Monsieur regarde : lecture unique, à la demande.
+    ReadScreen { id: u64 },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

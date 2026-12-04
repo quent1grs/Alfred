@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use akastan_core::hud::HudCommand;
+use akastan_core::hud::{HudCommand, HudState};
 use akastan_core::ui::{Placement, UiMessage};
 use serde_json::{Value, json};
 
@@ -13,6 +13,42 @@ static SCREEN: LazyLock<Mutex<HashMap<String, Placement>>> = LazyLock::new(Defau
 /// Nombre d'affichages (carte ou surface nouvelle) depuis le démarrage : un tour de conversation sait ainsi si
 /// quelque chose vient d'apparaître à l'écran.
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lecture de l'écran de Monsieur (app au premier plan…) : demandes en attente de la réponse du client.
+static PENDING: LazyLock<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>> = LazyLock::new(Default::default);
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+/// Envoi vers l'appareil où se trouve Monsieur (posé par le hub au démarrage).
+type Ask = Box<dyn Fn(akastan_link::proto::ToClient) + Send + Sync>;
+static ASK: std::sync::OnceLock<Ask> = std::sync::OnceLock::new();
+
+pub fn set_asker(f: Ask) {
+    let _ = ASK.set(f);
+}
+
+/// Demande à l'appareil ce que Monsieur regarde (une lecture, 8 s au plus).
+pub async fn read_user_screen() -> Result<Value, String> {
+    let ask = ASK.get().ok_or("aucun appareil relié")?;
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    PENDING.lock().unwrap().insert(id, tx);
+    ask(akastan_link::proto::ToClient::ReadScreen { id });
+    let r = tokio::time::timeout(std::time::Duration::from_secs(8), rx).await;
+    PENDING.lock().unwrap().remove(&id);
+    match r {
+        Ok(Ok(v)) => v,
+        _ => Err("l'appareil n'a pas répondu".into()),
+    }
+}
+
+/// Réponse du client à une lecture.
+pub fn screen_reply(id: u64, context: Result<Value, String>) {
+    if let Some(tx) = PENDING.lock().unwrap().remove(&id) {
+        let _ = tx.send(context);
+    }
+}
+
+/// Copie fidèle de l'état du HUD (le même `HudState` que le client) : Alfred sait ce que Monsieur a sous les yeux.
+static MIRROR: LazyLock<Mutex<HudState>> = LazyLock::new(Default::default);
 
 pub fn shown_count() -> u64 {
     SHOWN.load(std::sync::atomic::Ordering::Relaxed)
@@ -23,6 +59,7 @@ pub fn observe(cmd: &HudCommand) {
     if matches!(cmd, HudCommand::Show(_) | HudCommand::Ui(UiMessage::Create { .. })) {
         SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    MIRROR.lock().unwrap().apply(cmd.clone());
     let mut s = SCREEN.lock().unwrap();
     match cmd {
         HudCommand::Ui(UiMessage::Create { surface }) => {
@@ -45,6 +82,7 @@ pub fn observe(cmd: &HudCommand) {
 /// Monsieur a congédié une surface d'un geste.
 pub fn dismissed(id: &str) {
     SCREEN.lock().unwrap().remove(id);
+    MIRROR.lock().unwrap().dismiss(id);
 }
 
 pub fn get(id: &str) -> Option<Placement> {
@@ -95,5 +133,85 @@ mod tests {
         assert_eq!(zone_name(&p), zone_name(&old));
         let q = merge(&old, &json!({"largeur": 900}));
         assert_eq!(q.width, Some(900.0));
+    }
+}
+
+/// Ce qui est à l'écran, contenu compris : cartes et surfaces avec leur texte (liaisons résolues), pour qu'Alfred
+/// sache ce que Monsieur voit sans le lui décrire. Borné (500 caractères par élément).
+pub fn contents() -> Value {
+    let mut m = MIRROR.lock().unwrap();
+    m.tick(std::time::Instant::now());
+    let mut out = Vec::new();
+    for c in &m.cards {
+        let v = serde_json::to_value(c).unwrap_or(Value::Null);
+        let mut words = Vec::new();
+        collect(&v, None, &mut words);
+        out.push(json!({"id": c.id, "genre": "carte", "titre": c.title, "contenu": join(words)}));
+    }
+    for s in &m.surfaces {
+        let scope = akastan_core::ui::Scope::root(&s.data);
+        let mut words = Vec::new();
+        for comp in &s.components {
+            collect(&serde_json::to_value(&comp.kind).unwrap_or(Value::Null), Some(scope), &mut words);
+        }
+        collect(&s.data, None, &mut words); // éléments des listes (gabarits liés au modèle)
+        out.push(json!({"id": s.id, "genre": "surface", "zone": zone_name(&s.place), "contenu": join(words)}));
+    }
+    Value::Array(out)
+}
+
+/// Clés sans texte pour Monsieur (structure, liens, géométrie).
+const SKIP: &[&str] = &["id", "child", "children", "action", "url", "component", "variant", "shapes", "route", "height", "width", "zoom", "points", "threshold", "template", "at", "center", "kind", "emphasis", "c", "v"];
+
+fn collect(v: &Value, scope: Option<akastan_core::ui::Scope>, out: &mut Vec<String>) {
+    if out.len() > 80 {
+        return;
+    }
+    match v {
+        Value::String(t) if !t.trim().is_empty() => out.push(t.trim().to_string()),
+        Value::Number(n) => out.push(n.to_string()),
+        Value::Array(a) => a.iter().for_each(|x| collect(x, scope, out)),
+        Value::Object(o) => {
+            if let Some(sc) = scope
+                && (o.contains_key("@path") || o.contains_key("@call"))
+            {
+                return collect(&akastan_core::ui::resolve(v, sc), None, out);
+            }
+            for (k, x) in o {
+                if !SKIP.contains(&k.as_str()) {
+                    collect(x, scope, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn join(words: Vec<String>) -> String {
+    let mut seen = std::collections::HashSet::new();
+    let text = words.into_iter().filter(|w| seen.insert(w.clone())).collect::<Vec<_>>().join(" · ");
+    text.chars().take(500).collect()
+}
+
+#[cfg(test)]
+mod content_tests {
+    use super::*;
+    use akastan_core::hud::{Card, CardKind, Row};
+
+    #[test]
+    fn contents_reads_cards_and_bound_surfaces() {
+        observe(&HudCommand::Show(Card::new("test-meteo", CardKind::Weather, "Météo demain").rows(vec![Row::text("Pluie le matin, 9 °C")])));
+        let msg = UiMessage::from_a2ui(&json!({"version": "1.0", "createSurface": {"surfaceId": "test-solde", "components": [
+            {"id": "root", "component": "Column", "children": ["t", "m"]},
+            {"id": "t", "component": "Text", "text": "Solde"},
+            {"id": "m", "component": "Metric", "value": {"@path": "/solde"}, "unit": "€"}
+        ], "dataModel": {"solde": 1234}}})).unwrap();
+        observe(&HudCommand::Ui(msg));
+        let c = contents().to_string();
+        assert!(c.contains("Pluie le matin") && c.contains("Météo demain"), "{c}");
+        assert!(c.contains("Solde") && c.contains("1234") && c.contains("€"), "{c}");
+        dismissed("test-meteo");
+        observe(&HudCommand::Ui(UiMessage::Delete { surface_id: "test-solde".into() }));
+        assert!(!contents().to_string().contains("Pluie"));
     }
 }

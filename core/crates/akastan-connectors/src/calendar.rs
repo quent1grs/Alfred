@@ -1,4 +1,4 @@
-//! Agenda (lecture seule) : rendez-vous à venir et conflits, remontés au Vigile.
+//! Agenda : rendez-vous à venir et conflits, remontés au Vigile ; ajout d'un événement (agenda du Mac) sur accord.
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -149,7 +149,42 @@ impl Connector for Calendar {
                 }
             },
         )
-        .read_only()]
+        .read_only(),
+        {
+            let me = self.clone();
+            ActionSpec::new(
+                "calendar.ajouter",
+                "Ajouter un événement à l'agenda de Monsieur (calendrier par défaut du Mac) : rendez-vous, échéance, date de préavis… Dates ISO 8601 avec fuseau ; journee: true pour une journée entière (fin = début si inconnue).",
+                json!({"type": "object", "required": ["titre", "debut"], "properties": {
+                    "titre": {"type": "string"},
+                    "debut": {"type": "string"},
+                    "fin": {"type": "string", "description": "par défaut : 1 h après le début (journée entière : le même jour)"},
+                    "journee": {"type": "boolean"},
+                    "notes": {"type": "string", "description": "d'où vient l'information (document, mail…), en une phrase"}
+                }}),
+                move |p: Value| {
+                    let me = me.clone();
+                    async move {
+                        let parse = |k: &str| p[k].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
+                        let Some(start) = parse("debut") else {
+                            return Err(akastan_core::error::Error::InvalidParams("debut : date ISO 8601 attendue".into()));
+                        };
+                        let all_day = p["journee"].as_bool().unwrap_or(false);
+                        let end = parse("fin").filter(|e| *e >= start).unwrap_or(start + if all_day { Duration::days(1) } else { Duration::hours(1) });
+                        let Source::Mac(m) = &me.source else {
+                            return Err(akastan_core::error::Error::Other("ajout possible seulement avec l'agenda du Mac (Réglages > Connecteurs > Agenda)".into()));
+                        };
+                        let title = p["titre"].as_str().unwrap_or_default().trim().to_string();
+                        if title.is_empty() {
+                            return Err(akastan_core::error::Error::InvalidParams("titre ?".into()));
+                        }
+                        m.add(&title, start, end, all_day, p["notes"].as_str().unwrap_or_default()).await?;
+                        Ok(json!({"ok": true, "ajoute": title, "le": start.with_timezone(&me.tz).format("%d/%m/%Y").to_string()}))
+                    }
+                },
+            )
+            .summary(|p| format!("Ajouter à l'agenda : « {} », {}", p["titre"].as_str().unwrap_or("?"), p["debut"].as_str().unwrap_or("?").chars().take(16).collect::<String>().replace('T', " à ")))
+        }]
     }
 }
 

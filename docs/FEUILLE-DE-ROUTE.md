@@ -17,15 +17,16 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 0.1 | Recompiler et relancer avec les corrections du 04/12 (pas d'appel la nuit pour une alerte, débrief réglable à la voix, passages manqués sautés) | le noyau qui tourne contient ces corrections |
+| 0.1 | ✅ Recompiler et relancer avec les corrections du 04/12 (pas d'appel la nuit pour une alerte, débrief réglable à la voix, passages manqués sautés) | le noyau qui tourne contient ces corrections |
 | 0.2 | ✅ (code) Régler l'heure du débrief ou du briefing retire la veille qui faisait doublon ; reste à le dire une fois à Alfred | un seul débrief à 19 h 30 |
 | 0.3 | ✅ (code) Une alerte de trésorerie par jour et par compte au plus ; reste à vérifier si celle du 04/12 était vraie | plus d'alerte répétée pour le même découvert |
 | 0.4 | ✅ (code) Mac éveillé sur secteur (`caffeinate -s`, réglage Général > Rythme de la journée ; ⚠️ un peu plus d'énergie) | le débrief arrive même Mac fermé sur secteur |
 | 0.5 | 🟡 Outil `horaire.programmer` (débrief, briefing) ; reste à relever les autres demandes sans outil dans les conversations | chaque réglage courant se change à la voix |
-| 0.6 | Noyau lancé comme service depuis `/Applications`, journal dans `~/Library/Logs/akastand.log` | journal lisible après un redémarrage |
+| 0.6 | ✅ Noyau lancé comme service depuis `/Applications`, journal dans `~/Library/Logs/akastand.log` | journal lisible après un redémarrage |
 | 0.7 | ✅ Les 8 plantages : fermeture de ggml/Metal en quittant, corrigée par `31cf134` ; aucun depuis | aucun plantage non compris |
 | 0.8 | Essais réels restants : agenda du Mac (EventKit), Scribe en appel, mémoire à la voix | chacun essayé une fois |
-| 0.9 | Commit des corrections, de la vision et du plan | historique à jour |
+| 0.9 | ✅ Commit des corrections, de la vision et du plan | historique à jour |
+| 0.10 | ✅ Plus de demande du trousseau à chaque compilation : coffre macOS dans un fichier chiffré (⚠️ recul noté dans `AUDIT.md`, S2 bis) | aucune fenêtre après une recompilation |
 
 ## Phase 1 — Un Alfred naturel
 
@@ -40,10 +41,10 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 2.1 | À l'appel (voix ou ⌥ Espace) : texte sélectionné, fenêtre active (accessibilité), page web (Safari, Chrome), PDF (Aperçu) | « résume-moi ça » marche sans copier-coller |
-| 2.2 | Témoin visible pendant toute lecture de l'écran | lecture toujours signalée |
-| 2.3 | Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, une carte Valider |
-| 2.4 | **Il voit son propre HUD, en contenu** : le noyau garde le contenu de chaque surface affichée (texte, chiffres, lieu, résultats), pas seulement sa place ; Alfred sait ce que Monsieur a sous les yeux sans le décrire | « la deuxième ligne, c'est quoi ? » trouve la bonne réponse |
+| 2.1 | ✅ (code ; essai réel à faire) Outil `ecran_lire` : lecture unique à la demande pendant un appel. À l'appel (voix ou ⌥ Espace) : texte sélectionné, fenêtre active (accessibilité), page web (Safari, Chrome), PDF (Aperçu) | « résume-moi ça » marche sans copier-coller |
+| 2.2 | ✅ carte « Écran lu » 4 s — Témoin visible pendant toute lecture de l'écran | lecture toujours signalée |
+| 2.3 | ✅ (code ; essai réel à faire) `calendar.ajouter` (EventKit) sur carte Valider — Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, une carte Valider |
+| 2.4 | ✅ outil `hud_voir` — **Il voit son propre HUD, en contenu** : le noyau garde le contenu de chaque surface affichée (texte, chiffres, lieu, résultats), pas seulement sa place ; Alfred sait ce que Monsieur a sous les yeux sans le décrire | « la deuxième ligne, c'est quoi ? » trouve la bonne réponse |
 | 2.5 | **Il voit son propre HUD, en image**, sur demande ou pour vérifier une carte qu'il vient de composer : le client capture seulement ses propres fenêtres, réduites, et les envoie au noyau ; rien en continu | Alfred repère lui-même une carte illisible ou mal placée |
 
 ## Phase 3 — Prêt à valider, en confiance

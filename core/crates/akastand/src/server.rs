@@ -166,6 +166,7 @@ impl Core {
                 ToCore::Interrupt => hub.interrupt(),
                 ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
                 ToCore::Playback { .. } => {}
+                ToCore::Screen { id, context } => crate::screen::screen_reply(id, context),
                 ToCore::Request { id, req } => {
                     let (me, hub, device, tx) = (self.clone(), hub.clone(), device.clone(), tx.clone());
                     tokio::spawn(async move {

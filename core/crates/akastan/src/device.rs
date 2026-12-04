@@ -289,6 +289,11 @@ impl Device {
                     }
                     self.remote.resolve(id, result);
                 }
+                Ok(Some(ToClient::ReadScreen { id })) => {
+                    // lecture unique, à la demande d'Alfred pendant une conversation ; jamais en continu
+                    let remote = self.remote.clone();
+                    tokio::task::spawn_blocking(move || remote.send(ToCore::Screen { id, context: crate::screen_read::read() }));
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     tracing::warn!(raison = ?conn.close_reason(), "liaison fermée par le noyau");

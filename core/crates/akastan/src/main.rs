@@ -7,6 +7,7 @@
 //! - `akastan --demo` / `--settings`.
 
 mod device;
+mod screen_read;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
