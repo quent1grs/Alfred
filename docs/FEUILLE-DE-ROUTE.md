@@ -84,6 +84,7 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
+| 6.0 | ✅ (code) **Période d'apprentissage du début**, sans rien demander : relevé continu, habitudes tirées chaque nuit, gestes effacés, barre de chargement dans le menu et les réglages, pause à la voix ou d'un geste | la barre avance chaque journée active |
 | 6.1 | ✅ (code ; essai réel à faire) **Mode apprentissage** (déclenché et signalé), **sur tout le Mac, pas seulement le navigateur** (décidé le 04/12) : le client relève app, fenêtre, adresse, clics et saisies avec leur cible d'accessibilité (jamais un mot de passe), sans capture d'écran ; quelques octets par geste, rien hors de ce mode | une démonstration enregistrée sans ralentir le Mac |
 | 6.2 | 🟡 (Alfred tire intention, déclencheur, variables, conditions de la démonstration ; le lien avec mails et agenda reste à faire) **Comprendre le contexte** : le noyau relie la démonstration à ce qu'il sait (mail qui l'a déclenchée, agenda, mémoire, fois précédentes) et en tire l'**intention** (« déclarer les revenus du mois »), les **variables** (montant, date, destinataire et d'où elles viennent), les **conditions** (« seulement si la facture dépasse 100 € »), les **préférences** implicites | la procédure s'écrit en intention, pas en clics |
 | 6.3 | 🟡 (enregistré en intention, refait sur le web par le navigateur du noyau ; refaire dans les apps du Mac reste à faire) **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau pour le web, et dans les apps du Mac par l'accessibilité pour le reste, avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
@@ -95,8 +96,8 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 7.1 | ✅ (code ; essai réel à faire) Canal texte porté par le noyau (`akastand/src/text.rs`) : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus, accordé le 04/12), Telegram en option (⚠️ pas de chiffrement de bout en bout, accordé le 04/12) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
-| 7.2 | Les questions de la phase 6.4 et les cartes Valider passent aussi par ce canal en absence | une validation faite depuis le téléphone |
+| 7.1 | ✅ (code ; essai réel à faire) Canal texte porté par le noyau (`akastand/src/text.rs`) : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus, accordé le 04/12), SMS quand Monsieur écrit en SMS ; Telegram écarté (décidé le 04/12) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
+| 7.2 | ✅ (code ; cartes Valider signalées par écrit en absence, détail après la phrase) Les questions de la phase 6.4 et les cartes Valider passent aussi par ce canal en absence | une validation faite depuis le téléphone |
 
 ## Phase 8 — Installation en 60 secondes
 

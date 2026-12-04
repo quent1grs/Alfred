@@ -197,7 +197,7 @@ pub fn background_toolbox(actions: ActionService, weather: Option<Arc<Weather>>)
 pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: crate::code_mode::McpView, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
     // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur
-    if let Some((st, path)) = settings {
+    if let Some((st, path)) = settings.clone() {
         let h = hud.clone();
         tools.push(Tool::new(
             "connecteur_ajouter",
@@ -266,7 +266,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 let h2 = h.clone();
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
-                    if crate::learn::expire(id) {
+                    if crate::learn::expire(id) && !crate::learn::period_running() {
                         crate::screen::tell(akastan_link::proto::ToClient::Learn { on: false });
                         let _ = h2.send(HudCommand::Remove("apprentissage".into()));
                     }
@@ -275,6 +275,25 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             }
         },
     ));
+    if let Some((st, path)) = settings.clone() {
+        tools.push(Tool::new(
+            "apprentissage_periode",
+            "Période d'apprentissage du début (tu regardes tout ce qu'il fait sur le Mac pour apprendre ses habitudes) : la mettre en pause (actif = false) ou la reprendre (actif = true) quand Monsieur le demande.",
+            json!({"type": "object", "required": ["actif"], "properties": {"actif": {"type": "boolean"}}}),
+            move |v, _| {
+                let (st, path) = (st.clone(), path.clone());
+                async move {
+                    let on = v["actif"].as_bool().unwrap_or(true);
+                    let mut s = st.write().await;
+                    s.learning.enabled = on;
+                    match s.save(&path) {
+                        Ok(_) => json!({"ok": true, "a_dire": if on { "Je reprends." } else { "En pause." }}),
+                        Err(e) => json!({"erreur": e.to_string()}),
+                    }
+                }
+            },
+        ));
+    }
     let h = hud.clone();
     tools.push(
         Tool::new(
@@ -284,7 +303,10 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             move |_, _| {
                 let h = h.clone();
                 async move {
-                    crate::screen::tell(akastan_link::proto::ToClient::Learn { on: false });
+                    // pendant la période du début, le relevé continue
+                    if !crate::learn::period_running() {
+                        crate::screen::tell(akastan_link::proto::ToClient::Learn { on: false });
+                    }
                     let _ = h.send(HudCommand::Remove("apprentissage".into()));
                     // derniers gestes en route
                     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;

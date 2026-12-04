@@ -1,6 +1,6 @@
-//! Mode apprentissage (« regarde-moi faire ») : pendant que Monsieur montre une tâche, sur **tout le Mac**, le
-//! client relève ses gestes et les envoie au noyau, qui en tire l'intention. Seulement quand Monsieur l'a
-//! demandé, et signalé à l'écran tant que ça dure.
+//! Mode apprentissage : sur **tout le Mac**, le client relève les gestes de Monsieur et les envoie au noyau.
+//! Pendant la période d'apprentissage du début (en continu, barre de chargement dans le menu, pause possible), ou
+//! quand Monsieur montre une tâche (« regarde-moi faire »).
 //!
 //! Relevé : app et fenêtre au premier plan ; à chaque clic, l'élément visé (rôle et nom d'accessibilité) ; le
 //! texte d'un champ quand Monsieur le quitte (jamais un champ secret : mot de passe) ; l'adresse de la page dans
@@ -8,7 +8,7 @@
 //!
 //! Coût : rien hors de ce mode. Pendant : un fil qui regarde le bouton de la souris 20 fois par seconde et
 //! interroge l'accessibilité de macOS 4 fois par seconde (moins d'une milliseconde) ; dans un navigateur,
-//! `osascript` toutes les 2 s pour l'adresse ; quelques octets par geste vers le noyau. ⚠️ Le texte des champs
+//! `osascript` toutes les 5 s pour l'adresse ; quelques octets par geste vers le noyau. ⚠️ Le texte des champs
 //! ordinaires est relevé (il faut les valeurs pour comprendre la tâche) ; jamais celui d'un champ secret.
 
 use std::time::{Duration, Instant};
@@ -205,7 +205,7 @@ mod imp {
             }
             was_down = down;
             // adresse de la page : toutes les 2 s, seulement dans un navigateur
-            if url_check.elapsed() > Duration::from_secs(2)
+            if url_check.elapsed() > Duration::from_secs(5)
                 && [
                     "Safari",
                     "Google Chrome",

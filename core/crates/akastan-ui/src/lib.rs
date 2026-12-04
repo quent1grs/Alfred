@@ -137,6 +137,7 @@ impl Ui {
             }
             HudCommand::Confirm(c) => self.open_confirm(c.clone(), cx),
             HudCommand::Preview { path } => return preview(path),
+            HudCommand::Learning { progress, watching } => return tray::set_learning(*progress, *watching),
             HudCommand::System(c) => {
                 // revérifié et exécuté hors du fil de l'interface (Raccourcis met un instant à répondre)
                 let c = c.clone();

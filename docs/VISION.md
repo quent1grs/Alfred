@@ -70,6 +70,11 @@ pour poser des questions** quand il doute, au bon moment, jamais la nuit.
 et pendant le mode apprentissage, déclenché par l'utilisateur ; **jamais quand il dort**. Pas de carte témoin à
 chaque lecture.
 
+**Décidé (04/12, soir)** : au début, Alfred **regarde tout ce que fait l'utilisateur sans qu'il ait à le
+demander**, pendant une période d'apprentissage (14 journées actives par défaut, en pause d'un geste), pour
+apprendre ses habitudes et sa façon d'aimer les choses. Une **barre de chargement** (menu d'Akastan, Réglages >
+Général) montre quand il a entièrement appris. Gestes résumés chaque nuit puis effacés.
+
 **Décidé (04/12)** : « regarde-moi faire » porte sur **tout le Mac** (toutes les apps), pas seulement le
 navigateur.
 

@@ -293,6 +293,10 @@ impl Device {
                     self.remote.resolve(id, result);
                 }
                 Ok(Some(ToClient::Learn { on })) => {
+                    // déjà en train de relever : rien à faire (le noyau le redit chaque minute pendant la période)
+                    if on && learning.as_ref().is_some_and(|l| !l.load(Ordering::Relaxed)) {
+                        continue;
+                    }
                     if let Some(old) = learning.take() {
                         old.store(true, Ordering::Relaxed);
                     }

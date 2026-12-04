@@ -366,6 +366,8 @@ pub enum HudCommand {
     Preview { path: String },
     /// Geste sur le système de l'appareil (appel, message, app, Raccourci, son, musique), revérifié sur place.
     System(crate::system::SystemCommand),
+    /// Période d'apprentissage du début : avancement (0 à 1), et si Alfred regarde en ce moment.
+    Learning { progress: f32, watching: bool },
 }
 
 /// Retours de l'interface vers le moteur.
@@ -466,7 +468,7 @@ impl HudState {
                 *self = Self { surfaces: kept, expires, ..Self::default() };
                 true
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } => false,
         }
     }
 

@@ -1,19 +1,18 @@
 //! Canal écrit, porté par le noyau : Monsieur écrit à Alfred quand il n'est pas devant le Mac.
 //!
-//! - **iMessage** (noyau Mac) : lecture de la base de Messages (`~/Library/Messages/chat.db`, en lecture seule,
-//!   toutes les 3 s), réponse par l'app Messages. ⚠️ Le noyau (`akastand`) a besoin de l'accès complet au disque.
-//! - **Telegram** : bot à soi (jeton de @BotFather), réception par interrogation longue, aucun port ouvert.
-//!   ⚠️ Pas de chiffrement de bout en bout : les serveurs de Telegram voient les messages.
+//! **iMessage et SMS** (noyau Mac) : lecture de la base de Messages (`~/Library/Messages/chat.db`, en lecture
+//! seule, toutes les 3 s), réponse par l'app Messages, en SMS quand Monsieur a écrit en SMS (« Transfert de SMS »
+//! de l'iPhone vers ce Mac). ⚠️ Le noyau (`akastand`) a besoin de l'accès complet au disque.
 //!
-//! Dans les deux cas : un seul expéditeur écouté, **rien avant la phrase secrète** (la même qu'au téléphone ;
-//! 3 essais, puis silence pendant une heure), conversation refermée après 30 min sans message.
+//! Un seul expéditeur écouté, **rien avant la phrase secrète** (la même qu'au téléphone ; 3 essais, puis silence
+//! pendant une heure), conversation refermée après 30 min sans message. En absence, une action qui attend son
+//! accord lui est signalée par écrit, sans détail avant la phrase.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use akastan_core::secrets::names;
 use akastan_voice::text::{PassphraseCheck, Unlock, decision, soft_decision};
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::engine::Engine;
@@ -23,51 +22,32 @@ use crate::engine::Engine;
 const MARK: char = '\u{2063}';
 const IDLE: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Clone, Copy)]
-pub enum Kind {
-    IMessage,
-    Telegram,
+const LABEL: &str = "iMessage";
+
+/// Numéro ou adresse de Monsieur : `None` tant que le canal est fermé.
+async fn target(engine: &Engine) -> Option<String> {
+    let t = engine.settings.read().await.text.imessage_from.trim().to_string();
+    (!t.is_empty()).then_some(t)
 }
 
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Kind::IMessage => "iMessage",
-            Kind::Telegram => "Telegram",
-        }
-    }
-}
-
-/// Configuration lue dans les réglages : `None` tant que le canal est fermé.
-async fn target(engine: &Engine, kind: Kind) -> Option<String> {
-    let s = engine.settings.read().await;
-    let t = match kind {
-        Kind::IMessage => s.text.imessage_from.trim().to_string(),
-        Kind::Telegram => {
-            engine.vault.get(names::TELEGRAM_BOT_TOKEN)?;
-            s.text.telegram_chat.trim().to_string()
-        }
-    };
-    (!t.is_empty() || matches!(kind, Kind::Telegram)).then_some(t)
-}
-
-pub async fn run(engine: Arc<Engine>, kind: Kind) {
+pub async fn run(engine: Arc<Engine>) {
     let mut link: Option<Link> = None;
     let mut convo = Convo::default();
+    let mut notified: Vec<String> = Vec::new();
     loop {
-        let Some(who) = target(&engine, kind).await else {
+        let Some(who) = target(&engine).await else {
             link = None;
             tokio::time::sleep(Duration::from_secs(60)).await;
             continue;
         };
         if link.as_ref().is_none_or(|l| l.who != who) {
-            link = match Link::open(&engine, kind, &who).await {
+            link = match Link::open(&engine, &who).await {
                 Ok(l) => {
-                    tracing::info!(canal = kind.label(), "canal écrit ouvert");
+                    tracing::info!(canal = LABEL, "canal écrit ouvert");
                     Some(l)
                 }
                 Err(e) => {
-                    tracing::warn!(canal = kind.label(), erreur = %e, "canal écrit indisponible");
+                    tracing::warn!(canal = LABEL, erreur = %e, "canal écrit indisponible");
                     tokio::time::sleep(Duration::from_secs(300)).await;
                     continue;
                 }
@@ -78,16 +58,34 @@ pub async fn run(engine: Arc<Engine>, kind: Kind) {
         let msgs = match l.recv().await {
             Ok(m) => m,
             Err(e) => {
-                tracing::warn!(canal = kind.label(), erreur = %e, "lecture du canal écrit");
+                tracing::warn!(canal = LABEL, erreur = %e, "lecture du canal écrit");
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 continue;
             }
         };
+        // en absence : une action attend son accord → un mot, sans détail avant la phrase secrète
+        if !engine.presence.is_home()
+            && let Ok(p) = engine.actions.pending().await
+        {
+            let ids: Vec<String> = p.iter().map(|(id, _)| id.clone()).collect();
+            if ids.iter().any(|id| !notified.contains(id)) {
+                let text = if convo.check.unlocked {
+                    convo.proposed = true;
+                    format!("Une action attend votre accord : {}. Oui ou non ?", p.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ; "))
+                } else {
+                    "Monsieur, une décision vous attend. Votre phrase convenue, je vous prie.".to_string()
+                };
+                if let Err(e) = l.send(&text).await {
+                    tracing::warn!(canal = LABEL, erreur = %e, "accord par écrit");
+                }
+            }
+            notified = ids;
+        }
         for m in msgs {
-            if let Some(reply) = convo.handle(&engine, kind, &m).await
+            if let Some(reply) = convo.handle(&engine, &m).await
                 && let Err(e) = l.send(&reply).await
             {
-                tracing::warn!(canal = kind.label(), erreur = %e, "réponse écrite");
+                tracing::warn!(canal = LABEL, erreur = %e, "réponse écrite");
             }
         }
         convo.expire().await;
@@ -114,7 +112,7 @@ impl Convo {
         }
     }
 
-    async fn handle(&mut self, engine: &Arc<Engine>, kind: Kind, msg: &str) -> Option<String> {
+    async fn handle(&mut self, engine: &Arc<Engine>, msg: &str) -> Option<String> {
         let msg = msg.trim();
         if msg.is_empty() || self.locked_until.is_some_and(|t| Instant::now() < t) {
             return None;
@@ -126,10 +124,17 @@ impl Convo {
                 return Some("Aucune phrase secrète n'est configurée : je ne puis rien vous dire par écrit.".into());
             };
             return match self.check.hear(msg, secret.expose()) {
-                Unlock::Ok => match engine.open_text_session(kind.label()).await {
+                Unlock::Ok => match engine.open_text_session(LABEL).await {
                     Ok(s) => {
                         self.session = Some(s);
-                        Some("Je vous écoute, Monsieur.".into())
+                        // une décision attendait : elle d'abord
+                        match engine.actions.pending().await {
+                            Ok(p) if !p.is_empty() => {
+                                self.proposed = true;
+                                Some(format!("Une action attend votre accord : {}. Oui ou non ?", p.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ; ")))
+                            }
+                            _ => Some("Je vous écoute, Monsieur.".into()),
+                        }
                     }
                     Err(e) => {
                         tracing::warn!(erreur = %e, "cerveau indisponible (canal écrit)");
@@ -175,88 +180,41 @@ impl Convo {
 
 struct Link {
     who: String,
-    kind: Kind,
-    /// iMessage : dernier message lu (ROWID). Telegram : prochain `update_id`.
+    /// Dernier message lu (ROWID).
     cursor: i64,
-    http: reqwest::Client,
-    token: String,
+    /// Monsieur a écrit en SMS en dernier : la réponse part en SMS.
+    sms: bool,
 }
 
 impl Link {
-    async fn open(engine: &Engine, kind: Kind, who: &str) -> Result<Self, String> {
-        let mut l = Link { who: who.to_string(), kind, cursor: 0, http: akastan_connectors::http_client(), token: String::new() };
-        match kind {
-            Kind::IMessage => {
-                if !cfg!(target_os = "macos") {
-                    return Err("iMessage : noyau Mac seulement".into());
-                }
-                // on part du dernier message existant : rien d'ancien n'est relu
-                l.cursor = tokio::task::spawn_blocking(imessage::max_rowid).await.map_err(|e| e.to_string())?.inspect_err(|_| {
-                    let _ = engine.hud.send(akastan_core::hud::HudCommand::Show(
-                        akastan_core::hud::Card::new("imessage-acces", akastan_core::hud::CardKind::Alert, "iMessage : accès complet au disque")
-                            .meta("Réglages Système > Confidentialité > Accès complet au disque > akastand"),
-                    ));
-                })?;
-            }
-            Kind::Telegram => {
-                l.token = engine.vault.get(names::TELEGRAM_BOT_TOKEN).ok_or("jeton Telegram manquant")?.expose().to_string();
-                // messages en attente ignorés : on repart du plus récent
-                let v = l.tg("getUpdates", serde_json::json!({"offset": -1, "timeout": 0})).await?;
-                l.cursor = v["result"].as_array().and_then(|a| a.last()).and_then(|u| u["update_id"].as_i64()).map_or(0, |i| i + 1);
-            }
+    async fn open(engine: &Engine, who: &str) -> Result<Self, String> {
+        if !cfg!(target_os = "macos") {
+            return Err("iMessage : noyau Mac seulement".into());
         }
-        Ok(l)
+        // on part du dernier message existant : rien d'ancien n'est relu
+        let cursor = tokio::task::spawn_blocking(imessage::max_rowid).await.map_err(|e| e.to_string())?.inspect_err(|_| {
+            let _ = engine.hud.send(akastan_core::hud::HudCommand::Show(
+                akastan_core::hud::Card::new("imessage-acces", akastan_core::hud::CardKind::Alert, "iMessage : accès complet au disque")
+                    .meta("Réglages Système > Confidentialité > Accès complet au disque > akastand"),
+            ));
+        })?;
+        Ok(Link { who: who.to_string(), cursor, sms: false })
     }
 
     async fn recv(&mut self) -> Result<Vec<String>, String> {
-        match self.kind {
-            Kind::IMessage => {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                let (who, cursor) = (self.who.clone(), self.cursor);
-                let (last, msgs) = tokio::task::spawn_blocking(move || imessage::since(cursor, &who)).await.map_err(|e| e.to_string())??;
-                self.cursor = last;
-                Ok(msgs)
-            }
-            Kind::Telegram => {
-                let v = self.tg("getUpdates", serde_json::json!({"offset": self.cursor, "timeout": 25, "allowed_updates": ["message"]})).await?;
-                let mut out = Vec::new();
-                for u in v["result"].as_array().into_iter().flatten() {
-                    if let Some(id) = u["update_id"].as_i64() {
-                        self.cursor = self.cursor.max(id + 1);
-                    }
-                    let chat = u["message"]["chat"]["id"].as_i64().map(|c| c.to_string()).unwrap_or_default();
-                    let Some(text) = u["message"]["text"].as_str() else { continue };
-                    if self.who.is_empty() || chat != self.who {
-                        // discussion inconnue : on lui donne seulement son numéro, à saisir dans les réglages
-                        tracing::info!(discussion = %chat, "Telegram : discussion non autorisée");
-                        let _ = self.tg("sendMessage", serde_json::json!({"chat_id": chat, "text": format!("Numéro de cette discussion : {chat}. À saisir dans Akastan, Réglages > Téléphone > Par écrit.")})).await;
-                        continue;
-                    }
-                    out.push(text.to_string());
-                }
-                Ok(out)
-            }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let (who, cursor) = (self.who.clone(), self.cursor);
+        let (last, msgs) = tokio::task::spawn_blocking(move || imessage::since(cursor, &who)).await.map_err(|e| e.to_string())??;
+        self.cursor = last;
+        if let Some((_, sms)) = msgs.last() {
+            self.sms = *sms;
         }
+        Ok(msgs.into_iter().map(|(t, _)| t).collect())
     }
 
     async fn send(&self, text: &str) -> Result<(), String> {
-        match self.kind {
-            Kind::IMessage => {
-                let cmd = akastan_core::system::SystemCommand::Message { to: self.who.clone(), body: format!("{MARK}{text}"), sms: false };
-                tokio::task::spawn_blocking(move || akastan_core::system::execute(&cmd)).await.map_err(|e| e.to_string())?
-            }
-            Kind::Telegram => self.tg("sendMessage", serde_json::json!({"chat_id": self.who, "text": text})).await.map(drop),
-        }
-    }
-
-    async fn tg(&self, method: &str, body: Value) -> Result<Value, String> {
-        let url = format!("https://api.telegram.org/bot{}/{method}", self.token);
-        let r = self.http.post(url).timeout(Duration::from_secs(40)).json(&body).send().await.map_err(|e| e.without_url().to_string())?;
-        let v: Value = r.json().await.map_err(|e| e.without_url().to_string())?;
-        if v["ok"].as_bool() != Some(true) {
-            return Err(format!("Telegram : {}", v["description"].as_str().unwrap_or("erreur")));
-        }
-        Ok(v)
+        let cmd = akastan_core::system::SystemCommand::Message { to: self.who.clone(), body: format!("{MARK}{text}"), sms: self.sms };
+        tokio::task::spawn_blocking(move || akastan_core::system::execute(&cmd)).await.map_err(|e| e.to_string())?
     }
 }
 
@@ -293,23 +251,23 @@ mod imessage {
         x.len() >= 9 && y.len() >= 9 && x[x.len() - 9..] == y[y.len() - 9..]
     }
 
-    /// Messages arrivés après `cursor` dans la discussion avec `who` (sans les réponses d'Alfred).
-    pub fn since(cursor: i64, who: &str) -> Result<(i64, Vec<String>), String> {
+    /// Messages arrivés après `cursor` dans la discussion avec `who` (sans les réponses d'Alfred) : (texte, SMS ?).
+    pub fn since(cursor: i64, who: &str) -> Result<(i64, Vec<(String, bool)>), String> {
         let c = open()?;
         let mut st = c
             .prepare(
-                "SELECT m.ROWID, m.text, m.attributedBody, IFNULL(ch.chat_identifier, '') FROM message m \
+                "SELECT m.ROWID, m.text, m.attributedBody, IFNULL(ch.chat_identifier, ''), IFNULL(m.service, '') FROM message m \
                  JOIN chat_message_join j ON j.message_id = m.ROWID JOIN chat ch ON ch.ROWID = j.chat_id \
                  WHERE m.ROWID > ?1 ORDER BY m.ROWID LIMIT 50",
             )
             .map_err(denied)?;
         let rows = st
-            .query_map(params![cursor], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?)))
+            .query_map(params![cursor], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<Vec<u8>>>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?)))
             .map_err(denied)?;
         let mut last = cursor;
         let mut out = Vec::new();
         for row in rows {
-            let (id, text, body, chat) = row.map_err(denied)?;
+            let (id, text, body, chat, service) = row.map_err(denied)?;
             last = last.max(id);
             if !same_handle(&chat, who) {
                 continue;
@@ -318,7 +276,7 @@ mod imessage {
             if t.contains(super::MARK) {
                 continue;
             }
-            out.push(t.replace('\u{fffc}', "").trim().to_string());
+            out.push((t.replace('\u{fffc}', "").trim().to_string(), service.eq_ignore_ascii_case("SMS")));
         }
         Ok((last, out))
     }

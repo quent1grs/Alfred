@@ -1584,6 +1584,10 @@ impl SettingsWindow {
                 self.stepper_row("qe", "Heures calmes : fin", "", s.general.quiet_end as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_end = v as u8, cx),
                 self.toggle_row("awake", "Mac éveillé sur secteur", "Briefing, débrief et alarmes à l'heure. Un peu plus d'énergie ; l'écran s'éteint comme d'habitude. Pris en compte au prochain démarrage du noyau.", s.general.keep_awake_on_ac, |s, v| s.general.keep_awake_on_ac = v, cx),
             ], None),
+            group(Some("Il apprend de vous"), vec![
+                self.toggle_row("learn", "Apprentissage du début", &crate::tray::learning_text(s.learning.progress(), s.learning.running()), s.learning.enabled, |s, v| s.learning.enabled = v, cx),
+                self.stepper_row("learnd", "Durée", "Journées actives observées avant d'avoir tout appris.", s.learning.days as f64, 3.0, 60.0, 1.0, " j", |s, v| s.learning.days = v as u32, cx),
+            ], Some("Pendant cette période, Alfred regarde ce que vous faites sur le Mac (apps, fenêtres, clics, texte des champs, jamais un mot de passe) pour apprendre vos habitudes. Gardé chiffré sur le noyau, résumé chaque nuit puis effacé.")),
             group(Some("Discrétion"), vec![
                 self.stepper_row("ncool", "Entre deux rappels", "Pour un même sujet.", s.antispam.notify_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.notify_cooldown_min = v as u32, cx),
                 self.stepper_row("ccool", "Entre deux appels", "Pour un même sujet.", s.antispam.call_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.call_cooldown_min = v as u32, cx),
@@ -2093,10 +2097,8 @@ impl SettingsWindow {
                 self.stepper_row("maxmin", "Durée maximale", "", s.phone.max_minutes as f64, 1.0, 60.0, 1.0, " min", |s, v| s.phone.max_minutes = v as u32, cx),
             ], Some("Alfred ne dit rien de personnel avant d'avoir entendu la phrase secrète.")),
             group(Some("Par écrit"), vec![
-                self.text_row("imsg", "iMessage", "Votre numéro ou adresse Apple : Alfred vous répond dans Messages. Demande l'accès complet au disque pour le noyau (akastand).", s.text.imessage_from.clone(), |s, v| s.text.imessage_from = v.trim().to_string(), window, cx),
-                self.secret_row(names::TELEGRAM_BOT_TOKEN.into(), "Telegram : jeton du bot", window, cx),
-                self.text_row("tgchat", "Telegram : discussion", "Écrivez au bot : il vous donne ce numéro.", s.text.telegram_chat.clone(), |s, v| s.text.telegram_chat = v.trim().to_string(), window, cx),
-            ], Some("Phrase secrète d'abord, comme au téléphone. ⚠️ Telegram n'est pas chiffré de bout en bout.")),
+                self.text_row("imsg", "iMessage et SMS", "Votre numéro ou adresse Apple : Alfred vous répond dans Messages, en SMS si vous lui écrivez en SMS. Demande l'accès complet au disque pour le noyau (akastand).", s.text.imessage_from.clone(), |s, v| s.text.imessage_from = v.trim().to_string(), window, cx),
+            ], Some("Phrase secrète d'abord, comme au téléphone. En votre absence, une décision qui vous attend vous est signalée ici.")),
             group(Some("Absence"), vec![
                 self.stepper_row("away", "Absent après", "Sans activité sur aucun de vos appareils, Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
             ], None),

@@ -32,6 +32,31 @@ fn icon() -> Icon {
     Icon::from_rgba(px, N as u32, N as u32).expect("icône")
 }
 
+thread_local! {
+    /// Ligne « Alfred apprend de vous » du menu (fil principal seulement).
+    static LEARNING: std::cell::RefCell<Option<MenuItem>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Barre de chargement de la période d'apprentissage, dans le menu : « Alfred apprend de vous ▰▰▰▱▱▱▱▱▱▱ 30 % ».
+pub fn learning_text(progress: f32, watching: bool) -> String {
+    let p = progress.clamp(0.0, 1.0);
+    if p >= 1.0 {
+        return "Alfred vous connaît ✓".into();
+    }
+    let full = (p * 10.0).round() as usize;
+    let bar: String = "▰".repeat(full) + &"▱".repeat(10 - full);
+    format!("{} {bar} {} %", if watching { "Alfred apprend de vous" } else { "Apprentissage en pause" }, (p * 100.0).round() as u32)
+}
+
+/// Met à jour la barre de chargement (appelé sur le fil principal).
+pub fn set_learning(progress: f32, watching: bool) {
+    LEARNING.with(|l| {
+        if let Some(i) = l.borrow().as_ref() {
+            i.set_text(learning_text(progress, watching));
+        }
+    });
+}
+
 /// Présence : déduite de l'activité des appareils par le noyau (plus de case « À la maison »).
 pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let talk = MenuItem::with_id("talk", "Parler à Alfred\t⌥Espace", true, None);
@@ -39,8 +64,10 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let settings = MenuItem::with_id("settings", "Réglages…", true, None);
     let demo = MenuItem::with_id("demo", "Démo du HUD", true, None);
     let quit = MenuItem::with_id("quit", "Quitter Akastan", true, None);
+    let learn = MenuItem::with_id("learn", "Alfred apprend de vous…", false, None);
+    LEARNING.with(|l| *l.borrow_mut() = Some(learn.clone()));
     let menu = Menu::new();
-    menu.append_items(&[&talk, &hush, &PredefinedMenuItem::separator(), &settings, &demo, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&learn, &PredefinedMenuItem::separator(), &talk, &hush, &PredefinedMenuItem::separator(), &settings, &demo, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
 
     let tx = events.clone();
@@ -77,4 +104,13 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     }));
 
     Ok(Tray { _icon: icon, _hotkeys: hotkeys })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn loading_bar() {
+        assert_eq!(super::learning_text(0.3, true), "Alfred apprend de vous ▰▰▰▱▱▱▱▱▱▱ 30 %");
+        assert_eq!(super::learning_text(1.0, true), "Alfred vous connaît ✓");
+    }
 }

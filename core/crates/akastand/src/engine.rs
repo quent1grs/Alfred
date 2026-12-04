@@ -1025,11 +1025,12 @@ impl Engine {
         // débrief téléphonique
         let me = self.clone();
         tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
-        // canaux écrits (fermés tant que les réglages sont vides)
+        // période d'apprentissage du début (relevé continu, barre de chargement)
         let me2 = self.clone();
-        tokio::spawn(async move { crate::text::run(me2, crate::text::Kind::IMessage).await });
+        tokio::spawn(async move { crate::learn::period_loop(me2).await });
+        // canal écrit iMessage / SMS (fermé tant que les réglages sont vides)
         let me2 = self.clone();
-        tokio::spawn(async move { crate::text::run(me2, crate::text::Kind::Telegram).await });
+        tokio::spawn(async move { crate::text::run(me2).await });
         let me = self.clone();
         tokio::spawn(async move {
             if me.settings.read().await.general.keep_awake_on_ac {
@@ -1602,6 +1603,10 @@ impl Engine {
                     match llm {
                         Some(llm) => {
                             self.night_extras(llm.as_ref(), &today).await;
+                            let learned = crate::learn::digest(&self.db, llm.as_ref(), &today).await;
+                            if learned > 0 {
+                                self.add_learned_days(learned).await;
+                            }
                             if busy > 0 {
                                 let r = self.journal.consolidate(&self.notes, llm.as_ref()).await;
                                 let reorganized = akastan_core::blocks::reorganize(&self.blocks, &self.notes, llm.as_ref()).await;
@@ -1625,7 +1630,17 @@ impl Engine {
             b.push_str(&format!("\nSon style d'écriture (pour les brouillons) : {st}"));
         }
         b.push_str(&crate::learn::prompt(&self.db).await);
+        b.push_str(&crate::learn::habits(&self.db).await);
         b
+    }
+
+    /// Journées apprises pendant la période du début : comptées dans les réglages (barre de chargement).
+    async fn add_learned_days(&self, n: u32) {
+        let mut st = self.settings.write().await;
+        st.learning.learned_days = (st.learning.learned_days + n).min(st.learning.days.max(1));
+        if let Err(e) = st.save(&self.settings_path) {
+            tracing::warn!(erreur = %e, "période d'apprentissage : enregistrement");
+        }
     }
 
     /// Travaux de la nuit en plus du rangement : style d'écriture (chaque semaine) et propositions du jour (au

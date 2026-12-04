@@ -37,19 +37,49 @@ pub struct Settings {
     pub maps: Maps,
     pub messages: Messages,
     pub text: TextChannel,
+    pub learning: Learning,
 }
 
-/// Canal écrit quand Monsieur n'est pas devant le Mac, porté par le noyau. Phrase secrète d'abord (la même
-/// qu'au téléphone) ; un seul expéditeur écouté par canal.
+/// Période d'apprentissage du début : Alfred regarde tout ce que fait Monsieur sur le Mac, sans qu'il ait à le
+/// demander, pour apprendre ses habitudes et sa façon de faire. Terminée quand `learned_days` atteint `days`.
+/// ⚠️ Pendant la période, le texte des champs ordinaires est relevé (jamais celui d'un champ secret), gardé
+/// chiffré sur le noyau, résumé chaque nuit par le modèle de la nuit puis effacé.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Learning {
+    /// Monsieur peut la mettre en pause (Réglages > Général, ou à la voix).
+    pub enabled: bool,
+    /// Journées actives à observer pour avoir « entièrement appris ».
+    pub days: u32,
+    /// Journées actives déjà apprises (tenu par le noyau, la nuit).
+    pub learned_days: u32,
+}
+
+impl Default for Learning {
+    fn default() -> Self {
+        Self { enabled: true, days: 14, learned_days: 0 }
+    }
+}
+
+impl Learning {
+    /// La période court encore (active et pas terminée).
+    pub fn running(&self) -> bool {
+        self.enabled && self.learned_days < self.days
+    }
+    /// Avancement, de 0 à 1.
+    pub fn progress(&self) -> f32 {
+        if self.days == 0 { 1.0 } else { (self.learned_days as f32 / self.days as f32).min(1.0) }
+    }
+}
+
+/// Canal écrit quand Monsieur n'est pas devant le Mac, porté par le noyau (iMessage, ou SMS quand il écrit en
+/// SMS). Phrase secrète d'abord (la même qu'au téléphone) ; un seul expéditeur écouté.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextChannel {
     /// iMessage : numéro ou adresse Apple de Monsieur, seul expéditeur lu (vide : canal fermé). ⚠️ Le noyau a
     /// besoin de l'accès complet au disque pour lire les messages reçus.
     pub imessage_from: String,
-    /// Telegram : identifiant de la discussion de Monsieur avec le bot (jeton dans le coffre) ; vide : fermé.
-    /// ⚠️ Telegram n'est pas chiffré de bout en bout : ses serveurs voient les messages.
-    pub telegram_chat: String,
 }
 
 /// Messages envoyés par Alfred (app Messages du Mac).
@@ -286,6 +316,7 @@ impl Default for Settings {
             maps: Maps::default(),
             messages: Messages::default(),
             text: TextChannel::default(),
+            learning: Learning::default(),
             alarms: Alarms::default(),
         }
     }
