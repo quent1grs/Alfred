@@ -162,6 +162,7 @@ impl Connector for Github {
                     Ok(json!({"url": resp["html_url"]}))
                 }
             })
+        .irreversible()
             .summary(|p| format!("Commenter {}#{} :\n{}", p["repo"].as_str().unwrap_or(""), p["number"], p["body"].as_str().unwrap_or("").chars().take(400).collect::<String>())),
             ActionSpec::new("github.create_issue", "Créer une issue.", json!({"type": "object", "required": ["repo", "title"], "properties": {"repo": repo, "title": {"type": "string"}, "body": {"type": "string"}}}), move |p: Value| {
                 let g = b.clone();
@@ -174,6 +175,7 @@ impl Connector for Github {
                     Ok(json!({"url": resp["html_url"]}))
                 }
             })
+        .irreversible()
             .summary(|p| format!("Créer l'issue « {} » sur {}", p["title"].as_str().unwrap_or(""), p["repo"].as_str().unwrap_or(""))),
             ActionSpec::new("github.mark_read", "Marquer une notification comme lue.", json!({"type": "object", "required": ["thread_id"], "properties": {"thread_id": {"type": "string"}}}), move |p: Value| {
                 let g = c.clone();

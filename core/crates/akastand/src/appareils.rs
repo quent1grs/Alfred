@@ -160,6 +160,7 @@ pub fn actions(kit: Arc<Petkit>) -> Vec<ActionSpec> {
                 }
             },
         )
+        .irreversible()
         .policy(|p| match p["commande"].as_str() {
             Some("vider" | "eteindre" | "maintenance") => Policy::Approval,
             _ => Policy::Autonomous,

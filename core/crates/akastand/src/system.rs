@@ -133,6 +133,7 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                 }
             },
         )
+        .outward()
         .summary(|p| format!("Envoyer {}à {} : « {} »", if p["sms"].as_bool() == Some(true) { "par SMS " } else { "" }, p["qui"].as_str().or(p["numero"].as_str()).unwrap_or("?"), p["texte"].as_str().unwrap_or_default().chars().take(160).collect::<String>())),
         ActionSpec::new(
             "message.contact_sms",

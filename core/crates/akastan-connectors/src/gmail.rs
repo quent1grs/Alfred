@@ -316,6 +316,7 @@ impl Connector for Gmail {
                     Ok(json!({"ok": true}))
                 }
             })
+        .outward()
             .summary(|p| format!("Envoyer à {} : « {} »\n\n{}", p["to"].as_str().unwrap_or(""), p["subject"].as_str().unwrap_or(""), p["body"].as_str().unwrap_or("").chars().take(500).collect::<String>())),
         ]
     }

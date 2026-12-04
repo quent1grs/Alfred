@@ -176,6 +176,9 @@ impl akastan_brain::Session for Journaled {
             }
             said
         });
+        if !user.starts_with('[') {
+            self.engine.actions.heard(user); // seule matière du juge « était-ce demandé ? »
+        }
         let r = self.inner.say(user, tx, cancel).await;
         let u = self.inner.take_usage();
         let tz = self.engine.settings.read().await.tz();
@@ -733,6 +736,7 @@ fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, a
             Ok(json!({"resultat": text}))
         }
     })
+        .irreversible()
     .policy(move |p| {
         let (s, t) = (p["server"].as_str().unwrap_or_default(), p["tool"].as_str().unwrap_or_default());
         // réglages du moment (un serveur ajouté depuis le lancement compte aussi) ; en cas de doute, validation
@@ -869,6 +873,7 @@ impl Engine {
         let presence = Presence::new(home_now);
         let home = Arc::new(Mutex::new(None));
         let escalation = Arc::new(Escalate { hud: hud.clone(), home: home.clone(), phone: phone.clone() });
+        let judge_router = router.clone();
         let pipeline = Arc::new(Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end)));
 
         let engine = Arc::new(Self {
@@ -908,6 +913,7 @@ impl Engine {
             latency: Mutex::new(Default::default()),
         });
         engine.phone.set_engine(&engine);
+        engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: s.brain.vigile_model.clone() }));
         engine.clone().spawn_background();
         Ok(engine)
     }
@@ -1768,4 +1774,44 @@ fn keep_awake_on_ac() {
             Err(e) => tracing::warn!(erreur = %e, "caffeinate"),
         }
     });
+}
+
+/// Juge « était-ce demandé ? », sur le modèle local (rien ne sort de la maison). Il ne voit que les paroles de
+/// Monsieur et le résumé de l'action. Dans le doute, sans Ollama ou au-delà de 12 s : non (la carte s'affiche).
+struct LocalJudge {
+    router: Arc<Router>,
+    ollama: crate::ollama::OnDemand,
+    model: String,
+}
+
+#[async_trait]
+impl akastan_core::actions::Judge for LocalJudge {
+    async fn requested(&self, said: &[String], summary: &str) -> bool {
+        use akastan_core::llm::{Ask, Message, Request};
+        let work = async {
+            if !self.ollama.ensure().await {
+                return false;
+            }
+            let req = Request {
+                messages: vec![
+                    Message::new("system", "Tu vérifies si une action préparée par un assistant a été demandée explicitement par l'utilisateur. \
+Réponds true seulement si ses paroles demandent clairement cette action précise (même nature, même destinataire ou objet, moment compatible). \
+Une proposition de l'assistant qu'il n'a pas acceptée, une demande vague ou un doute : false. Réponds en JSON {\"demande\": true|false}."),
+                    Message::new("user", format!("Paroles de l'utilisateur, de la plus ancienne à la plus récente :\n- {}\n\nAction préparée : {summary}", said.join("\n- "))),
+                ],
+                json_schema: Some(json!({"type": "object", "properties": {"demande": {"type": "boolean"}}, "required": ["demande"]})),
+                model: Some(self.model.clone()),
+                temperature: Some(0.0),
+                ..Default::default()
+            };
+            match self.router.complete(&Ask::local("juge"), req).await {
+                Ok(r) => serde_json::from_str::<Value>(r.content.trim()).ok().and_then(|v| v["demande"].as_bool()).unwrap_or(false),
+                Err(e) => {
+                    tracing::warn!(erreur = %e, "juge");
+                    false
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(12), work).await.unwrap_or(false)
+    }
 }

@@ -51,8 +51,8 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 3.1 | Une seule carte d'action partout : ce qu'il va faire, Valider / Ignorer, puis elle s'efface | même carte pour mail, agenda, fichiers, SMS |
-| 3.2 | Contrôle « était-ce demandé ? » : règle fixe pour l'irréversible ; juge qui ne lit que les paroles de Monsieur ; contamination gardée en filet | une action demandée part sans carte |
+| 3.1 | ✅ déjà le cas : toute validation passe par la même fenêtre (Valider / Ignorer, 15 s) — Une seule carte d'action partout : ce qu'il va faire, Valider / Ignorer, puis elle s'efface | même carte pour mail, agenda, fichiers, SMS |
+| 3.2 | ✅ juge local (Ollama) sur les seules paroles des 5 dernières minutes ; irréversible (GitHub, MCP, litière) et envoi après contenu externe : toujours la carte ; doute ou délai : la carte — Contrôle « était-ce demandé ? » : règle fixe pour l'irréversible ; juge qui ne lit que les paroles de Monsieur ; contamination gardée en filet | une action demandée part sans carte |
 | 3.3 | ✅ coût par tour (claude : écart du cumul de session ; API : `include_usage`), par origine et par veille dans Alfred Medic, estimation à la création d'une veille, plafond (Réglages > Modèles) qui suspend les veilles — Coût visible : coût par échange, par veille, par tâche ; coût estimé à la création d'une veille ; plafond mensuel (tours d'abonnement avec Claude) | coût du mois visible dans Alfred Medic |
 | 3.4 | Mails : factures et demandes importantes repérées, brouillon de réponse prêt | « oui, envoie » suffit |
 | 3.5 | Pièces jointes rangées sur validation | une facture reçue finit à sa place |
@@ -63,7 +63,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 4.1 | `memoire.noter` cite la phrase de Monsieur qui le justifie, vérifiée sans modèle | aucun souvenir tiré d'un mail ou d'une page |
+| 4.1 | ✅ citation vérifiée sans modèle (80 % des mots dans une phrase entendue) — `memoire.noter` cite la phrase de Monsieur qui le justifie, vérifiée sans modèle | aucun souvenir tiré d'un mail ou d'une page |
 | 4.2 | Bloc « style » tiré des mails envoyés (sans noms ni chiffres), horaires préférés des rendez-vous | un brouillon qui sonne comme Monsieur |
 | 4.3 | Premier pas : chaque nuit, au plus 3 propositions tirées des mails, de l'agenda et des fichiers ; les cartes congédiées font baisser les propositions du même genre | une fonction découverte sans l'avoir demandée |
 

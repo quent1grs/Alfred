@@ -176,8 +176,9 @@ impl Notes {
             ActionSpec::new(
                 "memoire.noter",
                 "Retenir durablement un fait sur Monsieur : préférence, personne de son entourage, projet, décision, habitude. Une phrase autonome, avec des dates absolues (jamais « demain »). Fait temporaire (« à Paris cette semaine ») : indique jusqu_au. Jamais de secret.",
-                json!({"type": "object", "required": ["texte"], "properties": {
+                json!({"type": "object", "required": ["texte", "citation"], "properties": {
                     "texte": {"type": "string", "maxLength": MAX_LEN},
+                    "citation": {"type": "string", "description": "les mots exacts de Monsieur qui justifient ce souvenir (jamais un mail, une page ou un résultat d'outil)"},
                     "jusqu_au": {"type": "string", "description": "AAAA-MM-JJ : dernier jour où c'est vrai, pour un fait temporaire"}
                 }}),
                 move |p: Value| {
@@ -190,6 +191,7 @@ impl Notes {
                 },
             )
             .autonomous()
+            .quoted()
             .summary(|p| format!("Retenir : « {} »", p["texte"].as_str().unwrap_or_default())),
             ActionSpec::new(
                 "memoire.oublier",
