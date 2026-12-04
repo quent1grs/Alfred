@@ -406,6 +406,22 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                         {
                             let _ = h.send(HudCommand::Show(c));
                         }
+                        if n == "calendar.ajouter" && out["status"].as_str() == Some("executed") {
+                            // petite carte éphémère : l'événement ajouté, puis elle s'efface
+                            let d = &out["data"];
+                            let hour = if v["journee"].as_bool() == Some(true) { "journée".to_string() } else { v["debut"].as_str().and_then(|x| x.get(11..16)).unwrap_or_default().replace(':', " h ") };
+                            let id = format!("ajoute-{}", akastan_core::store::now_ms());
+                            let _ = h.send(HudCommand::Show(
+                                Card::new(id.clone(), CardKind::Agenda, "Événement ajouté")
+                                    .meta(d["le"].as_str().unwrap_or_default())
+                                    .rows(vec![Row { label: hour, text: d["ajoute"].as_str().unwrap_or_default().into(), emphasis: true }]),
+                            ));
+                            let h2 = h.clone();
+                            tokio::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                                let _ = h2.send(HudCommand::Remove(id));
+                            });
+                        }
                         if n == "calendar.list" && out["status"].as_str() == Some("executed") {
                             // le mois entier du début demandé, pour le calendrier cliquable
                             use chrono::Datelike;
