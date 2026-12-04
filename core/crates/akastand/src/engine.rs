@@ -1005,6 +1005,9 @@ impl Engine {
         // briefing du matin
         let me = self.clone();
         tokio::spawn(async move { me.briefing_loop().await });
+        // briefing 30 min avant un rendez-vous avec des invités
+        let me = self.clone();
+        tokio::spawn(async move { me.meeting_brief_loop().await });
         // débrief téléphonique
         let me = self.clone();
         tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
@@ -1360,8 +1363,45 @@ impl Engine {
             let ctx = self.snapshot().await;
             if let Some(h) = self.home.lock().await.as_ref() {
                 let _ = h.send(HomeCommand::Ask(format!(
-                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda, finances, le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
+                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda du jour, factures à payer (gmail.factures), anomalie bancaire s'il y en a une, mails restés sans réponse à relancer (gmail.boucles_ouvertes), le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
                 )));
+            }
+        }
+    }
+
+    /// Toutes les 5 min : un rendez-vous avec des invités commence dans 25 à 35 min → une carte d'une page
+    /// (derniers échanges avec ces personnes, actualité de leur entreprise), une phrase au plus. À la maison,
+    /// hors heures calmes et « Ne pas déranger » ; une seule fois par rendez-vous.
+    async fn meeting_brief_loop(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(300)).await;
+            let s = self.settings.read().await.clone();
+            let now = Utc::now();
+            let h = chrono::Timelike::hour(&now.with_timezone(&s.tz())) as u8;
+            let (qs, qe) = (s.general.quiet_start, s.general.quiet_end);
+            let quiet = if qs > qe { h >= qs || h < qe } else { h >= qs && h < qe };
+            if quiet || s.alarms.silenced(now) || !self.presence.is_home() || self.devices_online.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                continue;
+            }
+            let p = json!({"start": (now + chrono::Duration::minutes(25)).to_rfc3339(), "end": (now + chrono::Duration::minutes(35)).to_rfc3339()});
+            let Some(list) = self.actions.request("calendar.list", p, "moteur", false).await.ok().and_then(|o| o.data) else { continue };
+            for e in list.as_array().into_iter().flatten() {
+                let people: Vec<String> = e["participants"].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(str::to_string)).take(6).collect();
+                if people.is_empty() || e["journee"].as_bool() == Some(true) {
+                    continue;
+                }
+                let key = format!("brief_rdv:{}:{}", e["id"].as_str().unwrap_or_default(), e["debut"].as_str().unwrap_or_default());
+                if self.db.kv_get(&key).await.ok().flatten().is_some() {
+                    continue;
+                }
+                let _ = self.db.kv_set(&key, &json!(true)).await;
+                if let Some(home) = self.home.lock().await.as_ref() {
+                    let _ = home.send(HomeCommand::Ask(format!(
+                        "[Consigne d'Akastan] Rendez-vous « {} » dans 30 minutes avec {}. Prépare une carte d'une page avec hud_composer : derniers échanges avec ces personnes (gmail__search), actualité de leur entreprise si c'est utile (web), points à ne pas oublier. À voix haute, une phrase au plus.",
+                        e["titre"].as_str().unwrap_or("?"),
+                        people.join(", ")
+                    )));
+                }
             }
         }
     }

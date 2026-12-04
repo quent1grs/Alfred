@@ -54,10 +54,10 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 | 3.1 | ✅ déjà le cas : toute validation passe par la même fenêtre (Valider / Ignorer, 15 s) — Une seule carte d'action partout : ce qu'il va faire, Valider / Ignorer, puis elle s'efface | même carte pour mail, agenda, fichiers, SMS |
 | 3.2 | ✅ juge local (Ollama) sur les seules paroles des 5 dernières minutes ; irréversible (GitHub, MCP, litière) et envoi après contenu externe : toujours la carte ; doute ou délai : la carte — Contrôle « était-ce demandé ? » : règle fixe pour l'irréversible ; juge qui ne lit que les paroles de Monsieur ; contamination gardée en filet | une action demandée part sans carte |
 | 3.3 | ✅ coût par tour (claude : écart du cumul de session ; API : `include_usage`), par origine et par veille dans Alfred Medic, estimation à la création d'une veille, plafond (Réglages > Modèles) qui suspend les veilles — Coût visible : coût par échange, par veille, par tâche ; coût estimé à la création d'une veille ; plafond mensuel (tours d'abonnement avec Claude) | coût du mois visible dans Alfred Medic |
-| 3.4 | Mails : factures et demandes importantes repérées, brouillon de réponse prêt | « oui, envoie » suffit |
-| 3.5 | Pièces jointes rangées sur validation | une facture reçue finit à sa place |
-| 3.6 | Boucles ouvertes : mails sans réponse, remboursements attendus, relances proposées | Alfred signale ce qui traîne |
-| 3.7 | Briefing du matin unique (agenda, urgences, anomalie bancaire, facture à payer) et briefing 30 min avant un rendez-vous avec invités | rien d'oublié, une page |
+| 3.4 | ✅ (code ; essai réel à faire) factures repérées sans modèle (objet, début du texte, pièces jointes) ; consigne « brouillon prêt, je l'envoie ? » — Mails : factures et demandes importantes repérées, brouillon de réponse prêt | « oui, envoie » suffit |
+| 3.5 | ✅ (code) `gmail.pieces_ranger` vers `~/Documents/<dossier>`, sur carte — Pièces jointes rangées sur validation | une facture reçue finit à sa place |
+| 3.6 | ✅ (code) `gmail.boucles` : envoyés il y a 3 à 21 jours, fil sans réponse ; recalcul toutes les 6 h à la relève des mails — Boucles ouvertes : mails sans réponse, remboursements attendus, relances proposées | Alfred signale ce qui traîne |
+| 3.7 | ✅ (code) briefing avec factures, anomalie bancaire et relances ; carte 30 min avant un rendez-vous avec invités (à la maison, hors heures calmes) — Briefing du matin unique (agenda, urgences, anomalie bancaire, facture à payer) et briefing 30 min avant un rendez-vous avec invités | rien d'oublié, une page |
 
 ## Phase 4 — Une mémoire sûre, et le premier pas
 

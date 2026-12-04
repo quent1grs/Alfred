@@ -143,7 +143,7 @@ impl Connector for Calendar {
                     let tz = me.tz;
                     let items = me.list(s, e.min(s + Duration::days(62))).await?;
                     Ok(json!(items.iter().map(|e| json!({
-                        "titre": e.title, "lieu": e.location, "journee": e.all_day,
+                        "id": e.id, "titre": e.title, "lieu": e.location, "journee": e.all_day, "participants": e.attendees,
                         "debut": e.start.with_timezone(&tz).to_rfc3339(), "fin": e.end.with_timezone(&tz).to_rfc3339(),
                     })).collect::<Vec<_>>()))
                 }

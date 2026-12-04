@@ -15,7 +15,8 @@ static SCREEN: LazyLock<Mutex<HashMap<String, Placement>>> = LazyLock::new(Defau
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lecture de l'écran de Monsieur (app au premier plan…) : demandes en attente de la réponse du client.
-static PENDING: LazyLock<Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>>> = LazyLock::new(Default::default);
+type Waiting = HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>;
+static PENDING: LazyLock<Mutex<Waiting>> = LazyLock::new(Default::default);
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 /// Envoi vers l'appareil où se trouve Monsieur (posé par le hub au démarrage).
 type Ask = Box<dyn Fn(akastan_link::proto::ToClient) + Send + Sync>;

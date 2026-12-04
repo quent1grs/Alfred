@@ -42,7 +42,17 @@ pub struct Mail {
     pub references: String,
     pub snippet: String,
     pub bulk: bool,
+    /// Destinataires (adresses).
+    pub to: Vec<String>,
+    /// Noms des pièces jointes.
+    pub attachments: Vec<String>,
+    /// Facture, échéance ou somme à payer (mots-clés de l'objet, du début du texte ou des pièces jointes).
+    pub invoice: bool,
 }
+
+static INVOICE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b(factures?|invoices?|avis d.[ée]ch[ée]ance|[ée]ch[ée]ancier|[àa] payer|montant d[ûu]|re[çc]u de paiement|quittance|relev[ée] de compte|pr[ée]l[èe]vement)\b").unwrap()
+});
 
 /// Analyse une réponse UID FETCH (méta dans la ligne, message dans le littéral).
 pub fn parse_fetch(line: &str, raw: &[u8]) -> Option<Mail> {
@@ -56,6 +66,9 @@ pub fn parse_fetch(line: &str, raw: &[u8]) -> Option<Mail> {
     }).unwrap_or_default();
     let text = msg.body_text(0).map(|t| t.to_string()).or_else(|| msg.body_html(0).map(|h| TAGS.replace_all(&h, " ").to_string())).unwrap_or_default();
     let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(1500).collect();
+    let attachments: Vec<String> = msg.attachments().filter_map(|a| a.attachment_name().map(str::to_string)).take(20).collect();
+    let subject_text = msg.subject().unwrap_or_default();
+    let invoice = INVOICE.is_match(subject_text) || INVOICE.is_match(&snippet.chars().take(400).collect::<String>()) || attachments.iter().any(|a| INVOICE.is_match(a));
     Some(Mail {
         uid: get(0),
         id: get(1),
@@ -70,7 +83,31 @@ pub fn parse_fetch(line: &str, raw: &[u8]) -> Option<Mail> {
         snippet,
         // envoi de masse (newsletter, notification automatique) : signal fiable, 0 jeton
         bulk: msg.list_unsubscribe().is_some() || msg.list_id().is_some(),
+        to: msg.to().map(|l| l.mailboxes().filter_map(|m| m.address().map(|a| a.to_lowercase())).collect()).unwrap_or_default(),
+        attachments,
+        invoice,
     })
+}
+
+/// Nom de fichier sûr : ni chemin, ni caractère de contrôle, 120 caractères au plus.
+fn safe_file_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if c == '/' || c == '\\' || c == ':' || c.is_control() { '_' } else { c }).collect();
+    let n = n.trim().trim_start_matches('.').to_string();
+    let n: String = n.chars().take(120).collect();
+    if n.is_empty() { "piece-jointe".into() } else { n }
+}
+
+/// `~/Documents/<dossier>` (sous-dossiers permis, jamais en dehors de Documents).
+fn documents_subdir(folder: &str) -> Result<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| Error::Remote("dossier personnel inconnu".into()))?;
+    let mut dir = std::path::PathBuf::from(home).join("Documents");
+    for part in folder.split('/').map(str::trim).filter(|p| !p.is_empty()) {
+        if part == ".." || part == "." || part.starts_with('.') {
+            return Err(Error::Remote("dossier invalide".into()));
+        }
+        dir.push(safe_file_name(part));
+    }
+    Ok(dir)
 }
 
 pub struct Gmail {
@@ -79,6 +116,8 @@ pub struct Gmail {
     standard_senders: Vec<String>,
     folders: Mutex<Vec<(String, String)>>,
     unread: Mutex<Vec<Mail>>,
+    /// Boucles ouvertes (mails envoyés restés sans réponse), recalculées toutes les 6 h au plus.
+    loops: Mutex<(Option<std::time::Instant>, Vec<Value>)>,
     /// Une seule session de commande à la fois (l'IDLE a sa propre connexion).
     lock: Mutex<()>,
 }
@@ -91,6 +130,7 @@ impl Gmail {
             standard_senders: standard_senders.into_iter().map(|s| s.to_lowercase()).collect(),
             folders: Mutex::new(Vec::new()),
             unread: Mutex::new(Vec::new()),
+            loops: Mutex::new((None, Vec::new())),
             lock: Mutex::new(()),
         })
     }
@@ -138,6 +178,87 @@ impl Gmail {
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Mail>> {
         let q = query.to_string();
         self.with(true, move |c| Box::pin(async move { Self::search_in(c, &q, limit).await })).await
+    }
+
+    /// Boucles ouvertes : mails envoyés il y a 3 à 21 jours dont le fil n'a rien reçu depuis (le dernier message
+    /// du fil est encore de Monsieur). Envois de masse et adresses « no-reply » exclus.
+    pub async fn open_loops(&self) -> Result<Vec<Value>> {
+        let sent = self.search("in:sent newer_than:21d", 40).await?;
+        let mine: std::collections::HashSet<String> = sent.iter().map(|m| m.uid.clone()).collect();
+        let candidates: Vec<Mail> = sent
+            .into_iter()
+            .filter(|m| m.date.is_some_and(|d| Utc::now() - d > chrono::Duration::days(3)))
+            .filter(|m| !m.to.is_empty() && !m.to.iter().any(|t| t.contains("no-reply") || t.contains("noreply")))
+            .collect();
+        let threads: Vec<(String, Mail)> = {
+            let mut seen = std::collections::HashSet::new();
+            candidates.into_iter().filter(|m| seen.insert(m.thread_id.clone())).map(|m| (m.thread_id.clone(), m)).take(20).collect()
+        };
+        let open = self
+            .with(true, move |c| {
+                Box::pin(async move {
+                    let mut out = Vec::new();
+                    for (tid, m) in threads {
+                        if tid.is_empty() || !tid.chars().all(|ch| ch.is_ascii_digit()) {
+                            continue;
+                        }
+                        let uids = c.uid_search(&format!("X-GM-THRID {tid}")).await?;
+                        let last = uids.iter().max().map(u32::to_string).unwrap_or_default();
+                        if mine.contains(&last) {
+                            out.push(json!({"a": m.to.join(", "), "objet": m.subject, "envoye": m.date.map(|d| d.format("%d/%m").to_string()), "id": m.id}));
+                        }
+                    }
+                    Ok(out)
+                })
+            })
+            .await?;
+        *self.loops.lock().await = (Some(std::time::Instant::now()), open.clone());
+        Ok(open)
+    }
+
+    /// Recalcule les boucles ouvertes si le cache a plus de 6 h (appelé à la relève des mails, jamais à
+    /// l'ouverture d'une conversation).
+    async fn refresh_loops(&self) {
+        let fresh = self.loops.lock().await.0.is_some_and(|t| t.elapsed() < Duration::from_secs(6 * 3600));
+        if !fresh && let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), self.open_loops()).await {
+            tracing::warn!(erreur = %e, "Gmail : boucles ouvertes");
+        }
+    }
+
+    /// Enregistre les pièces jointes d'un mail dans `~/Documents/<dossier>` (25 Mo au plus par pièce) ; noms
+    /// nettoyés, jamais d'écrasement.
+    pub async fn save_attachments(&self, msgid: &str, folder: &str) -> Result<Vec<String>> {
+        let id = msgid.to_string();
+        let raw = self
+            .with(true, move |c| {
+                Box::pin(async move {
+                    let uid = Self::uid_for(c, &id).await?;
+                    let resp = c.command(&format!("UID FETCH {uid} (BODY.PEEK[])")).await?;
+                    resp.iter().find_map(|u| u.literals.first().cloned()).ok_or_else(|| Error::Remote("message vide".into()))
+                })
+            })
+            .await?;
+        let msg = MessageParser::default().parse(&raw).ok_or_else(|| Error::Remote("message illisible".into()))?;
+        let dir = documents_subdir(folder)?;
+        std::fs::create_dir_all(&dir).map_err(|e| Error::Remote(e.to_string()))?;
+        let mut saved = Vec::new();
+        for a in msg.attachments() {
+            let Some(name) = a.attachment_name() else { continue };
+            let data = a.decoded();
+            if data.len() > 25 << 20 {
+                continue;
+            }
+            let clean = safe_file_name(name);
+            let mut path = dir.join(&clean);
+            let mut n = 2;
+            while path.exists() {
+                path = dir.join(format!("{n} - {clean}"));
+                n += 1;
+            }
+            std::fs::write(&path, &data).map_err(|e| Error::Remote(e.to_string()))?;
+            saved.push(path.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default());
+        }
+        Ok(saved)
     }
 
     async fn uid_for(c: &mut Imap, msgid: &str) -> Result<String> {
@@ -230,6 +351,12 @@ impl Connector for Gmail {
                 e.bulk = m.bulk;
                 e.public_title = Some("Nouveau mail important".into());
                 e = e.hint("from", m.from.clone());
+                if m.invoice {
+                    e = e.hint("facture", "oui");
+                }
+                if !m.attachments.is_empty() {
+                    e = e.hint("pieces_jointes", m.attachments.join(", "));
+                }
                 if m.bulk && !m.labels.contains("Important") {
                     e = e.force(Level::Silence, "envoi de masse non important (Gmail)");
                 }
@@ -237,11 +364,18 @@ impl Connector for Gmail {
             })
             .collect();
         *self.unread.lock().await = msgs;
+        self.refresh_loops().await;
         Ok(events)
     }
 
     async fn snapshot(&self) -> Value {
-        json!({"unread": self.unread.lock().await.iter().take(15).map(|m| json!({"id": m.id, "de": m.from, "objet": m.subject})).collect::<Vec<_>>()})
+        let unread = self.unread.lock().await.clone();
+        let loops = self.loops.lock().await.1.clone();
+        json!({
+            "unread": unread.iter().take(15).map(|m| json!({"id": m.id, "de": m.from, "objet": m.subject})).collect::<Vec<_>>(),
+            "factures": unread.iter().filter(|m| m.invoice).take(10).map(|m| json!({"id": m.id, "de": m.from, "objet": m.subject, "pieces_jointes": m.attachments})).collect::<Vec<_>>(),
+            "boucles_ouvertes": loops,
+        })
     }
 
     fn actions(self: Arc<Self>) -> Vec<ActionSpec> {
@@ -250,12 +384,26 @@ impl Connector for Gmail {
             "reply_to_message_id": {"type": "string", "description": "id Gmail du mail auquel on répond (même fil)"}}});
         let msg_id = json!({"type": "object", "required": ["message_id"], "properties": {"message_id": {"type": "string"}}});
         let (a, b, c, d, e) = (self.clone(), self.clone(), self.clone(), self.clone(), self.clone());
+        let (f, g2) = (self.clone(), self.clone());
         vec![
+            ActionSpec::new("gmail.boucles", "Boucles ouvertes : mails que Monsieur a envoyés il y a 3 à 21 jours et restés sans réponse (pour proposer une relance).", json!({"type": "object", "properties": {}}), move |_| {
+                let g = f.clone();
+                async move { Ok(json!(g.open_loops().await?)) }
+            })
+            .read_only(),
+            ActionSpec::new("gmail.pieces_ranger", "Enregistrer les pièces jointes d'un mail dans un dossier de Documents (« Impôts/2026 », « Factures »…).", json!({"type": "object", "required": ["message_id", "dossier"], "properties": {"message_id": {"type": "string"}, "dossier": {"type": "string", "description": "sous-dossier de Documents"}}}), move |p: Value| {
+                let g = g2.clone();
+                async move {
+                    let saved = g.save_attachments(p["message_id"].as_str().unwrap_or_default(), p["dossier"].as_str().unwrap_or("Pièces jointes")).await?;
+                    Ok(json!({"ok": true, "enregistrees": saved, "dossier": format!("Documents/{}", p["dossier"].as_str().unwrap_or("Pièces jointes"))}))
+                }
+            })
+            .summary(|p| format!("Ranger les pièces jointes dans Documents/{}", p["dossier"].as_str().unwrap_or("?"))),
             ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail).", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}), move |p: Value| {
                 let g = a.clone();
                 async move {
                     let msgs = g.search(p["query"].as_str().unwrap_or("in:inbox"), 10).await?;
-                    Ok(json!(msgs.iter().map(|m| json!({"id": m.id, "fil": m.thread_id, "de": m.from, "objet": m.subject, "date": m.date, "extrait": m.snippet.chars().take(400).collect::<String>()})).collect::<Vec<_>>()))
+                    Ok(json!(msgs.iter().map(|m| json!({"id": m.id, "fil": m.thread_id, "de": m.from, "objet": m.subject, "date": m.date, "facture": m.invoice, "pieces_jointes": m.attachments, "extrait": m.snippet.chars().take(400).collect::<String>()})).collect::<Vec<_>>()))
                 }
             })
             .read_only(),
@@ -337,5 +485,18 @@ mod tests {
         assert_eq!(m.snippet, "Bonjour, merci de signer.");
         assert!(m.bulk);
         assert_eq!(m.message_id_header, "<abc@x>");
+        assert!(!m.invoice);
+        let raw2 = b"From: EDF <noreply@edf.fr>\r\nTo: Moi <moi@example.com>\r\nSubject: Votre facture de novembre\r\n\r\nMontant : 84 euros.\r\n";
+        let m2 = parse_fetch(line, raw2).unwrap();
+        assert!(m2.invoice);
+        assert_eq!(m2.to, vec!["moi@example.com".to_string()]);
+    }
+
+    #[test]
+    fn attachment_paths_stay_in_documents() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "_.._etc_passwd");
+        assert_eq!(safe_file_name(".cache"), "cache");
+        assert!(documents_subdir("../Bureau").is_err());
+        assert!(documents_subdir("Impôts/2026").unwrap().ends_with("Documents/Impôts/2026"));
     }
 }
