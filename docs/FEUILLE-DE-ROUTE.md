@@ -105,7 +105,7 @@ et pose des questions quand il ne sait pas.
 |---|---|---|
 | 8.1 | ✅ Les deux (décidé le 04/12) : l'outil de Monsieur d'abord, un produit ensuite, même code | décision écrite dans `VISION.md` |
 | 8.2 | ✅ (agenda, rappels, contacts, Accessibilité : fenêtre de macOS ; accès complet au disque, sans fenêtre possible : le bon panneau s'ouvre seul) Accès système demandés par la fenêtre de macOS au moment utile, jamais un renvoi vers les réglages | aucun réglage à aller chercher |
-| 8.3 | « Se connecter avec… » (OAuth) pour mails et banque ; jetons sur l'appareil, relais sans stockage (en Rust) | aucune clé collée |
+| 8.3 | ✅ (décidé le 04/12) Pas de client OAuth : comptes personnels (mot de passe d'application, clés du compte de Monsieur), comme aujourd'hui | — |
 | 8.4 | ✅ (assistant et Réglages > Cerveau) Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
 | 8.5 | Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |
 
