@@ -80,6 +80,8 @@ pub mod names {
     /// Litière PetKit : compte (de préférence dédié à Alfred, la litière lui étant partagée).
     pub const PETKIT_EMAIL: &str = "petkit_email";
     pub const PETKIT_PASSWORD: &str = "petkit_password";
+    /// Bot Telegram d'Alfred (jeton donné par @BotFather).
+    pub const TELEGRAM_BOT_TOKEN: &str = "telegram_bot_token";
 
     /// Liste affichée dans les réglages (nom, libellé).
     pub const KNOWN: &[(&str, &str)] = &[
@@ -96,6 +98,7 @@ pub mod names {
         (MAPTILER_KEY, "MapTiler (carte sombre)"),
         (PETKIT_EMAIL, "PetKit : e-mail du compte"),
         (PETKIT_PASSWORD, "PetKit : mot de passe"),
+        (TELEGRAM_BOT_TOKEN, "Telegram : jeton du bot"),
     ];
 }
 

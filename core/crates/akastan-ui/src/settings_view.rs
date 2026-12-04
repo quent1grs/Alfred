@@ -2092,6 +2092,11 @@ impl SettingsWindow {
                 self.text_row("debrief", "Débrief quotidien", "HH:MM. Vide pour le désactiver.", s.phone.debrief_time.clone(), |s, v| s.phone.debrief_time = v, window, cx),
                 self.stepper_row("maxmin", "Durée maximale", "", s.phone.max_minutes as f64, 1.0, 60.0, 1.0, " min", |s, v| s.phone.max_minutes = v as u32, cx),
             ], Some("Alfred ne dit rien de personnel avant d'avoir entendu la phrase secrète.")),
+            group(Some("Par écrit"), vec![
+                self.text_row("imsg", "iMessage", "Votre numéro ou adresse Apple : Alfred vous répond dans Messages. Demande l'accès complet au disque pour le noyau (akastand).", s.text.imessage_from.clone(), |s, v| s.text.imessage_from = v.trim().to_string(), window, cx),
+                self.secret_row(names::TELEGRAM_BOT_TOKEN.into(), "Telegram : jeton du bot", window, cx),
+                self.text_row("tgchat", "Telegram : discussion", "Écrivez au bot : il vous donne ce numéro.", s.text.telegram_chat.clone(), |s, v| s.text.telegram_chat = v.trim().to_string(), window, cx),
+            ], Some("Phrase secrète d'abord, comme au téléphone. ⚠️ Telegram n'est pas chiffré de bout en bout.")),
             group(Some("Absence"), vec![
                 self.stepper_row("away", "Absent après", "Sans activité sur aucun de vos appareils, Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
             ], None),

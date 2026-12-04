@@ -95,7 +95,7 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 7.1 | Canal texte porté par le noyau : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus, accordé le 04/12), Telegram en option (⚠️ pas de chiffrement de bout en bout, accordé le 04/12) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
+| 7.1 | ✅ (code ; essai réel à faire) Canal texte porté par le noyau (`akastand/src/text.rs`) : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus, accordé le 04/12), Telegram en option (⚠️ pas de chiffrement de bout en bout, accordé le 04/12) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
 | 7.2 | Les questions de la phase 6.4 et les cartes Valider passent aussi par ce canal en absence | une validation faite depuis le téléphone |
 
 ## Phase 8 — Installation en 60 secondes

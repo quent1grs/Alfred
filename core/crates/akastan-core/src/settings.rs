@@ -36,6 +36,20 @@ pub struct Settings {
     pub search: Search,
     pub maps: Maps,
     pub messages: Messages,
+    pub text: TextChannel,
+}
+
+/// Canal écrit quand Monsieur n'est pas devant le Mac, porté par le noyau. Phrase secrète d'abord (la même
+/// qu'au téléphone) ; un seul expéditeur écouté par canal.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextChannel {
+    /// iMessage : numéro ou adresse Apple de Monsieur, seul expéditeur lu (vide : canal fermé). ⚠️ Le noyau a
+    /// besoin de l'accès complet au disque pour lire les messages reçus.
+    pub imessage_from: String,
+    /// Telegram : identifiant de la discussion de Monsieur avec le bot (jeton dans le coffre) ; vide : fermé.
+    /// ⚠️ Telegram n'est pas chiffré de bout en bout : ses serveurs voient les messages.
+    pub telegram_chat: String,
 }
 
 /// Messages envoyés par Alfred (app Messages du Mac).
@@ -271,6 +285,7 @@ impl Default for Settings {
             search: Search::default(),
             maps: Maps::default(),
             messages: Messages::default(),
+            text: TextChannel::default(),
             alarms: Alarms::default(),
         }
     }

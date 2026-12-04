@@ -111,6 +111,16 @@ Pour prendre congé : une seule phrase d'adieu, puis l'outil terminer, et plus r
     )
 }
 
+/// Conversation par écrit (iMessage, Telegram) quand Monsieur n'est pas devant le Mac.
+pub fn text(channel: &str, now: DateTime<Utc>, tz: Tz) -> String {
+    format!(
+        "{PERSONA}\nMonsieur t'écrit par {channel}, loin de son Mac. Nous sommes le {}. Il s'est identifié par sa phrase secrète (vérifiée par Akastan). \
+Réponds par écrit, en quelques lignes, texte brut sans mise en forme ni liste à puces. Pas de HUD : rien ne s'affiche chez lui. \
+Quand un outil répond avec le statut « pending », l'action attend son accord : décris-la en une phrase et demande-lui de répondre « oui » ou « non ».",
+        now_fr(now, tz)
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

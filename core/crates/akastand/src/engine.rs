@@ -1013,6 +1013,11 @@ impl Engine {
         // débrief téléphonique
         let me = self.clone();
         tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
+        // canaux écrits (fermés tant que les réglages sont vides)
+        let me2 = self.clone();
+        tokio::spawn(async move { crate::text::run(me2, crate::text::Kind::IMessage).await });
+        let me2 = self.clone();
+        tokio::spawn(async move { crate::text::run(me2, crate::text::Kind::Telegram).await });
         let me = self.clone();
         tokio::spawn(async move {
             if me.settings.read().await.general.keep_awake_on_ac {
@@ -1704,6 +1709,22 @@ impl Engine {
                 Ok((session, tools))
             })
         })
+    }
+
+    /// Conversation par écrit (iMessage, Telegram) : Monsieur est déjà identifié par sa phrase secrète ; il reçoit
+    /// ses notes et la situation du moment, comme au téléphone après la phrase.
+    pub async fn open_text_session(self: &Arc<Self>, channel: &'static str) -> Result<(Box<dyn akastan_brain::Session>, akastan_brain::tools::ToolBox), String> {
+        let s = self.settings.read().await.clone();
+        let id = s.phone_provider_id().to_string();
+        let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
+        let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, None);
+        let (known, external) = self.knowledge().await;
+        if external {
+            tools.taint();
+        }
+        let system = persona::text(channel, Utc::now(), s.tz()) + known.as_str();
+        let inner = akastan_brain::open(&provider, &self.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
+        Ok((Box::new(Journaled { inner, journal: self.journal.clone(), conv: new_id(), channel, engine: self.clone() }), tools))
     }
 
     /// « Je confirme » / « annulez » : la dernière action en attente.
