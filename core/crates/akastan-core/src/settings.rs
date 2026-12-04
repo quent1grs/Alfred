@@ -38,6 +38,15 @@ pub struct Settings {
     pub messages: Messages,
     pub text: TextChannel,
     pub learning: Learning,
+    pub browser: BrowserSites,
+}
+
+/// Navigateur du noyau : sites dont les identifiants sont au coffre (`site:<site>:login`, `site:<site>:password`),
+/// remplis par le noyau sur ce site seulement, jamais montrés au modèle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSites {
+    pub sites: Vec<String>,
 }
 
 /// Période d'apprentissage du début : Alfred regarde tout ce que fait Monsieur sur le Mac, sans qu'il ait à le
@@ -317,6 +326,7 @@ impl Default for Settings {
             messages: Messages::default(),
             text: TextChannel::default(),
             learning: Learning::default(),
+            browser: BrowserSites::default(),
             alarms: Alarms::default(),
         }
     }

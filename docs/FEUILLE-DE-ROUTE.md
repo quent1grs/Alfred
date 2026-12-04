@@ -35,7 +35,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 |---|---|---|
 | 1.1 | ✅ (consignes, essai 2/2) Après un accord (« oui », « vas-y »), il agit et répond en deux ou trois mots, sans redire la règle | sur 10 accords, aucune reformulation |
 | 1.2 | ✅ (consignes + garde : après « montre-moi… », la voix se tait dès que l'affichage est fait) Il ne commente plus ce qui s'affiche | aucune description de carte à voix haute |
-| 1.3 | Réponses courtes par défaut, détail sur demande | réplique moyenne mesurée et en baisse |
+| 1.3 | ✅ (mesure dans Alfred Medic : mots par réponse, semaine et précédente) Réponses courtes par défaut, détail sur demande | réplique moyenne mesurée et en baisse |
 | 1.4 | ✅ `akastand selftest ton` (4 cas, cerveau réel) — Jeu d'essai de conversations relancé à chaque changement de consignes | les régressions de ton se voient avant Monsieur |
 
 ## Phase 2 — Il voit ce que je regarde
@@ -74,7 +74,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 |---|---|---|
 | 5.1 | ✅ (essai `akastand selftest navigateur` réussi) Chrome du Mac, ou Chromium téléchargé s'il manque, sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
 | 5.2 | ✅ Le modèle voit l'arbre d'accessibilité de la page, une capture réduite seulement en secours | moins de jetons qu'avec le HTML |
-| 5.3 | 🟡 (remplissage fait ; manque l'écran d'enregistrement des identifiants) Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
+| 5.3 | ✅ (Réglages > Confidentialité > Identifiants de sites) Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
 | 5.4 | ✅ Sur le client : une carte montre l'étape en cours et le résultat, rien d'autre | client inchangé en charge |
 
 ## Phase 6 — Il apprend : observer, comprendre, demander
@@ -87,9 +87,9 @@ et pose des questions quand il ne sait pas.
 | 6.0 | ✅ (code) **Période d'apprentissage du début**, sans rien demander : relevé continu, habitudes tirées chaque nuit, gestes effacés, barre de chargement dans le menu et les réglages, pause à la voix ou d'un geste | la barre avance chaque journée active |
 | 6.1 | ✅ (code ; essai réel à faire) **Mode apprentissage** (déclenché et signalé), **sur tout le Mac, pas seulement le navigateur** (décidé le 04/12) : le client relève app, fenêtre, adresse, clics et saisies avec leur cible d'accessibilité (jamais un mot de passe), sans capture d'écran ; quelques octets par geste, rien hors de ce mode | une démonstration enregistrée sans ralentir le Mac |
 | 6.2 | 🟡 (Alfred tire intention, déclencheur, variables, conditions de la démonstration ; le lien avec mails et agenda reste à faire) **Comprendre le contexte** : le noyau relie la démonstration à ce qu'il sait (mail qui l'a déclenchée, agenda, mémoire, fois précédentes) et en tire l'**intention** (« déclarer les revenus du mois »), les **variables** (montant, date, destinataire et d'où elles viennent), les **conditions** (« seulement si la facture dépasse 100 € »), les **préférences** implicites | la procédure s'écrit en intention, pas en clics |
-| 6.3 | 🟡 (enregistré en intention, refait sur le web par le navigateur du noyau ; refaire dans les apps du Mac reste à faire) **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau pour le web, et dans les apps du Mac par l'accessibilité pour le reste, avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
+| 6.3 | ✅ (code : web par le navigateur du noyau, apps du Mac par l'accessibilité : `mac.lire`, `mac.agir`) **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau pour le web, et dans les apps du Mac par l'accessibilité pour le reste, avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
 | 6.4 | 🟡 (questions gardées avec le savoir-faire, posées une à une en conversation ; pas encore par écrit) **Il demande quand il doute** : après une démonstration (« le montant change-t-il chaque mois ? »), devant un cas nouveau, ou quand deux souvenirs se contredisent. Les questions sont regroupées et posées au bon moment : à voix haute pendant une pause de Monsieur, sinon en carte, sinon par écrit en absence ; jamais pendant les heures calmes ; quelques questions par jour au plus | une question utile posée au bon moment, aucune la nuit |
-| 6.5 | **Apprendre des corrections** : chaque brouillon modifié, carte refusée ou valeur corrigée sert de leçon (écart entre ce qu'il a proposé et ce que Monsieur a gardé) | la même correction n'est plus à refaire |
+| 6.5 | 🟡 (cartes refusées gardées comme leçons et jointes aux connaissances ; brouillons modifiés : consigne seulement) **Apprendre des corrections** : chaque brouillon modifié, carte refusée ou valeur corrigée sert de leçon (écart entre ce qu'il a proposé et ce que Monsieur a gardé) | la même correction n'est plus à refaire |
 | 6.6 | ✅ (code) **Autonomie progressive** : validations sans modification comptées par savoir-faire ; après 3 ou 4, il propose de le faire seul ; révocable en un clic ; jamais pour l'argent ni l'irréversible | une première tâche déléguée |
 
 ## Phase 7 — Joignable partout
@@ -106,7 +106,7 @@ et pose des questions quand il ne sait pas.
 | 8.1 | ✅ Les deux (décidé le 04/12) : l'outil de Monsieur d'abord, un produit ensuite, même code | décision écrite dans `VISION.md` |
 | 8.2 | 🟡 (agenda, Accessibilité faits) Accès système demandés par la fenêtre de macOS au moment utile, jamais un renvoi vers les réglages | aucun réglage à aller chercher |
 | 8.3 | « Se connecter avec… » (OAuth) pour mails et banque ; jetons sur l'appareil, relais sans stockage (en Rust) | aucune clé collée |
-| 8.4 | Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
+| 8.4 | 🟡 (bouton dans Réglages > Cerveau ; pas encore dans l'assistant) Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
 | 8.5 | Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |
 
 ## Phase 9 — Modèles

@@ -1665,6 +1665,16 @@ impl SettingsWindow {
             div()
                 .flex()
                 .justify_end()
+                .gap(px(8.0))
+                .child(small_button("add-openrouter", "Ajouter OpenRouter (des centaines de modèles)", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    // préréglé : il ne reste que la clé d'OpenRouter à coller ; « openrouter/auto » choisit le modèle
+                    this.open_dialog(Dialog::Provider(this.draft.providers.len()));
+                    let _ = this.edit(|st| {
+                        let id = if st.providers.iter().any(|p| p.id == "openrouter") { format!("openrouter-{}", st.providers.len()) } else { "openrouter".into() };
+                        st.providers.push(Provider { id, label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true });
+                    });
+                    cx.notify();
+                })))
                 .child(small_button("add-provider", "Ajouter un fournisseur compatible OpenAI…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                     let _ = this.edit(|st| {
@@ -2694,13 +2704,22 @@ impl SettingsWindow {
         ]
     }
 
-    fn privacy(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn privacy(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
+        // identifiants de sites pour le navigateur d'Alfred : une paire de secrets par site
+        let mut sites = vec![self.text_row("sites", "Sites", "Séparés par des virgules, ex. impots.gouv.fr, ameli.fr.", s.browser.sites.join(", "), |s, v| {
+            s.browser.sites = v.split(',').map(|x| x.trim().trim_start_matches("https://").trim_start_matches("www.").trim_end_matches('/').to_lowercase()).filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))).collect();
+        }, window, cx)];
+        for site in &s.browser.sites {
+            sites.push(self.secret_row(format!("site:{site}:login"), &format!("{site} : identifiant"), window, cx));
+            sites.push(self.secret_row(format!("site:{site}:password"), &format!("{site} : mot de passe"), window, cx));
+        }
         let pol = if s.brain.sensitive_policy == SensitivePolicy::Anonymize { "anonymize" } else { "ask" };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
                 self.segmented_row("policy", "Politique", "Mails, banque et outils sensibles.", &[("ask", "Demander"), ("anonymize", "Pseudonymiser")], pol, |s, v| s.brain.sensitive_policy = if v == "anonymize" { SensitivePolicy::Anonymize } else { SensitivePolicy::Ask }, cx),
             ], Some("« Demander » bloque l'envoi jusqu'à votre accord. « Pseudonymiser » remplace noms, adresses et numéros en local avant l'envoi.")),
+            group(Some("Identifiants de sites"), sites, Some("Pour le navigateur d'Alfred : le noyau les remplit lui-même sur ce site seulement ; le modèle ne les voit jamais. ⚠️ Pas de carte bancaire.")),
             div()
                 .id("to-map")
                 .flex()
@@ -2925,7 +2944,7 @@ impl Render for SettingsWindow {
             Page::Phone => self.phone(window, cx),
             Page::Memory => self.memory(cx),
             Page::Reminders => self.reminders_page(cx),
-            Page::Privacy => self.privacy(cx),
+            Page::Privacy => self.privacy(window, cx),
             Page::Models => self.models(cx),
             Page::Map => self.map(cx),
             Page::Devices => self.devices_page(window, cx),

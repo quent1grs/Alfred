@@ -188,6 +188,16 @@ impl akastan_brain::Session for Journaled {
         let tz = self.engine.settings.read().await.tz();
         let _ = akastan_core::usage::record(&self.engine.db, tz, self.channel, None, akastan_core::usage::Turn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost_usd: u.cost_usd }).await;
         if let Ok(said) = copy.await {
+            // longueur des répliques parlées (Alfred Medic) : moyenne par semaine, pour viser court
+            if self.channel != "iMessage" && !user.starts_with('[') {
+                let words = said.split_whitespace().count() as u64;
+                let week = Utc::now().format("%G-S%V").to_string();
+                let key = format!("repliques:{week}");
+                let mut v = self.engine.db.kv_get(&key).await.ok().flatten().unwrap_or(json!({"n": 0, "mots": 0}));
+                v["n"] = json!(v["n"].as_u64().unwrap_or(0) + 1);
+                v["mots"] = json!(v["mots"].as_u64().unwrap_or(0) + words);
+                let _ = self.engine.db.kv_set(&key, &v).await;
+            }
             let _ = self.journal.record(&self.conv, self.channel, "alfred", &said).await;
         }
         r
@@ -1631,7 +1641,27 @@ impl Engine {
         }
         b.push_str(&crate::learn::prompt(&self.db).await);
         b.push_str(&crate::learn::habits(&self.db).await);
+        if let Some(r) = self.db.kv_get("refus").await.ok().flatten().and_then(|v| v.as_array().cloned()).filter(|r| !r.is_empty()) {
+            let items: Vec<String> = r.iter().rev().take(10).filter_map(|x| Some(format!("{} ({})", x["action"].as_str()?, x["le"].as_str().unwrap_or_default()))).collect();
+            b.push_str(&format!("\nCe qu'il a refusé récemment (leçons : ne le repropose pas de la même façon, comprends pourquoi) : {}", items.join(" ; ")));
+        }
+        let sites = self.settings.read().await.browser.sites.clone();
+        if !sites.is_empty() {
+            b.push_str(&format!("\nIdentifiants au coffre pour ton navigateur (écris {{{{identifiant:site}}}} / {{{{motdepasse:site}}}}) : {}", sites.join(", ")));
+        }
         b
+    }
+
+    /// Une carte refusée devient une leçon (les 15 dernières, jointes aux connaissances d'Alfred).
+    pub async fn remember_refusal(&self, action_id: &str) {
+        let Some((_, summary)) = self.actions.pending().await.ok().into_iter().flatten().find(|(id, _)| id == action_id) else { return };
+        let mut list = self.db.kv_get("refus").await.ok().flatten().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        list.push(json!({"action": summary.chars().take(200).collect::<String>(), "le": Utc::now().format("%Y-%m-%d").to_string()}));
+        let n = list.len();
+        if n > 15 {
+            list.drain(..n - 15);
+        }
+        let _ = self.db.kv_set("refus", &Value::Array(list)).await;
     }
 
     /// Journées apprises pendant la période du début : comptées dans les réglages (barre de chargement).
@@ -1763,6 +1793,9 @@ impl Engine {
             let me = me.clone();
             Box::pin(async move {
                 let (id, summary) = me.actions.pending().await.ok()?.into_iter().next()?;
+                if !approve {
+                    me.remember_refusal(&id).await;
+                }
                 let o = if approve { me.actions.approve(&id, "voix").await.ok()? } else { me.actions.reject(&id, "voix").await.ok()? };
                 Some(match o.status {
                     Status::Executed => format!("C'est fait : {summary}."),
@@ -1790,6 +1823,9 @@ impl Engine {
     pub async fn handle(self: &Arc<Self>, ev: HudEvent) {
         match ev {
             HudEvent::Decide { action_id, approve } => {
+                if !approve {
+                    self.remember_refusal(&action_id).await;
+                }
                 let r = if approve { self.actions.approve(&action_id, "hud").await } else { self.actions.reject(&action_id, "hud").await };
                 if let Err(e) = r {
                     tracing::warn!(erreur = %e, "validation");

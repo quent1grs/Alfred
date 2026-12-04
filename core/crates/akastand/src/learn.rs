@@ -254,7 +254,37 @@ pub async fn prompt(db: &Db) -> String {
 
 pub fn actions(db: Db) -> Vec<ActionSpec> {
     let (d1, d2, d3, d4) = (db.clone(), db.clone(), db.clone(), db);
+    let mac = |app: String, geste: &str, cible: String, texte: String| {
+        let geste = geste.to_string();
+        async move {
+            crate::screen::ask_device(move |id| akastan_link::proto::ToClient::Act { id, app, geste, cible, texte }, 15).await.map_err(Error::Other)
+        }
+    };
     vec![
+        ActionSpec::new(
+            "mac.lire",
+            "Ce qu'il y a dans la fenêtre d'une app du Mac de Monsieur (amenée au premier plan) : boutons, champs, menus, textes, par leur nom. Pour refaire un savoir-faire « mac ».",
+            json!({"type": "object", "required": ["app"], "properties": {"app": {"type": "string", "description": "nom de l'app, ex. Numbers, Finder, Mail"}}}),
+            move |p: Value| mac(p["app"].as_str().unwrap_or_default().to_string(), "lire", String::new(), String::new()),
+        )
+        .read_only(),
+        ActionSpec::new(
+            "mac.agir",
+            "Dans une app du Mac de Monsieur : cliquer sur un élément, ou saisir un texte dans un champ, désigné par son nom tel que mac__lire le donne. Payer, envoyer, supprimer : Monsieur valide toujours.",
+            json!({"type": "object", "required": ["app", "geste", "cible"], "properties": {
+                "app": {"type": "string"}, "geste": {"type": "string", "enum": ["cliquer", "saisir"]},
+                "cible": {"type": "string", "description": "nom de l'élément (bouton, champ, menu)"}, "texte": {"type": "string", "description": "pour saisir"}
+            }}),
+            move |p: Value| {
+                let g = if p["geste"].as_str() == Some("saisir") { "saisir" } else { "cliquer" };
+                mac(p["app"].as_str().unwrap_or_default().to_string(), g, p["cible"].as_str().unwrap_or_default().to_string(), p["texte"].as_str().unwrap_or_default().to_string())
+            },
+        )
+        // demandé (juge) : sans carte ; un bouton qui engage : toujours une carte
+        .policy(|_| akastan_core::actions::Policy::Approval)
+        .taint_safe()
+        .irreversible_when(|p| p["geste"].as_str() != Some("saisir") && crate::browser::RISKY.is_match(p["cible"].as_str().unwrap_or_default()))
+        .summary(|p| format!("{} : {} « {} »", p["app"].as_str().unwrap_or("?"), if p["geste"].as_str() == Some("saisir") { "saisir dans" } else { "cliquer sur" }, p["cible"].as_str().unwrap_or("?"))),
         ActionSpec::new(
             "savoir_faire.enregistrer",
             "Enregistre (ou met à jour, même nom) un savoir-faire tiré d'une démonstration de Monsieur ou de ses réponses : écrit en intention, jamais en clics. Les questions restées floues y sont gardées pour plus tard ; retire celles qui ont leur réponse.",

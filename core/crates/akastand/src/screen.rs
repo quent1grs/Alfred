@@ -50,6 +50,22 @@ pub async fn read_user_screen() -> Result<Value, String> {
 type Glance = (Option<(std::time::Instant, Value)>, String);
 static GLANCE: LazyLock<Mutex<Glance>> = LazyLock::new(Default::default);
 
+/// Question à l'appareil où se trouve Monsieur, réponse attendue `secs` secondes au plus (même file que la
+/// lecture de l'écran).
+pub async fn ask_device(make: impl FnOnce(u64) -> akastan_link::proto::ToClient, secs: u64) -> Result<Value, String> {
+    let ask = ASK.get().ok_or("aucun appareil relié")?;
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    PENDING.lock().unwrap().insert(id, tx);
+    ask(make(id));
+    let r = tokio::time::timeout(std::time::Duration::from_secs(secs), rx).await;
+    PENDING.lock().unwrap().remove(&id);
+    match r {
+        Ok(Ok(v)) => v,
+        _ => Err("l'appareil n'a pas répondu".into()),
+    }
+}
+
 /// Réponse du client à une lecture, ou coup d'œil spontané (id 0) pendant qu'Alfred est éveillé.
 pub fn screen_reply(id: u64, context: Result<Value, String>) {
     if id == 0 {

@@ -132,6 +132,15 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     if s.voice.stt_device == "scribe" {
         checks.push(check("voix", "Transcription de l'appareil (Scribe)", true, if e.vault.has(names::ELEVENLABS_API_KEY) { Health::Ok } else { Health::Down }, lat.get("scribe").copied(), "via le noyau, après « Alfred »"));
     }
+    // longueur des répliques : cette semaine et la précédente (on vise court)
+    let now = chrono::Utc::now();
+    let avg = |v: Option<serde_json::Value>| v.and_then(|v| Some((v["mots"].as_u64()? as f64 / v["n"].as_u64().filter(|n| *n > 0)? as f64, v["n"].as_u64()?)));
+    let this = avg(e.db.kv_get(&format!("repliques:{}", now.format("%G-S%V"))).await.ok().flatten());
+    let last = avg(e.db.kv_get(&format!("repliques:{}", (now - chrono::Duration::days(7)).format("%G-S%V"))).await.ok().flatten());
+    if let Some((a, n)) = this {
+        let trend = last.map(|(b, _)| format!(" · semaine dernière {b:.0} mots")).unwrap_or_default();
+        checks.push(check("voix", "Longueur des réponses", true, if a > 40.0 { Health::Warn } else { Health::Ok }, None, format!("{a:.0} mots en moyenne ({n} réponses){trend}")));
+    }
     // coûts du cerveau (équivalent API avec l'abonnement Claude)
     let tz = s.tz();
     let m = akastan_core::usage::month(&e.db, tz).await.unwrap_or_default();

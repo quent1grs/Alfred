@@ -309,6 +309,11 @@ impl Device {
                         }));
                     }
                 }
+                Ok(Some(ToClient::Act { id, app, geste, cible, texte })) => {
+                    // geste d'Alfred dans une app (savoir-faire refait, déjà validé par le noyau)
+                    let remote = self.remote.clone();
+                    tokio::task::spawn_blocking(move || remote.send(ToCore::Acted { id, result: crate::learn::act(&app, &geste, &cible, &texte) }));
+                }
                 Ok(Some(ToClient::ReadScreen { id })) => {
                     // lecture complète (texte du PDF compris), à la demande d'Alfred
                     let remote = self.remote.clone();

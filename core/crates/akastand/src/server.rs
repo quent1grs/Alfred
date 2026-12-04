@@ -168,6 +168,7 @@ impl Core {
                 ToCore::Playback { .. } => {}
                 ToCore::Screen { id, context } => crate::screen::screen_reply(id, context),
                 ToCore::Learned { steps } => crate::learn::received(steps),
+                ToCore::Acted { id, result } => crate::screen::screen_reply(id, result),
                 ToCore::Request { id, req } => {
                     let (me, hub, device, tx) = (self.clone(), hub.clone(), device.clone(), tx.clone());
                     tokio::spawn(async move {

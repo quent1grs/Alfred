@@ -25,6 +25,17 @@ pub fn record(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, send: impl Fn
     }
 }
 
+/// Geste d'Alfred dans une app du Mac (savoir-faire refait) : « lire », « cliquer » ou « saisir ».
+pub fn act(app: &str, geste: &str, cible: &str, texte: &str) -> Result<Value, String> {
+    #[cfg(target_os = "macos")]
+    return imp::act(app, geste, cible, texte);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (app, geste, cible, texte);
+        Err("macOS seulement pour l'instant".into())
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -48,6 +59,8 @@ mod imp {
         fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
         fn CGEventCreate(source: Ref) -> Ref;
         fn CGEventGetLocation(ev: Ref) -> CGPoint;
+        fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
+        fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, value: Ref) -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -56,6 +69,11 @@ mod imp {
         fn CFGetTypeID(x: Ref) -> usize;
         fn CFStringGetTypeID() -> usize;
         fn CFRelease(x: Ref);
+        fn CFRetain(x: Ref) -> Ref;
+        fn CFArrayGetCount(a: Ref) -> isize;
+        fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
+        fn CFArrayGetTypeID() -> usize;
+        static kCFBooleanTrue: Ref;
     }
     const UTF8: u32 = 0x0800_0100;
 
@@ -148,6 +166,93 @@ mod imp {
             name,
             text(el.0, "AXValue").chars().take(500).collect(),
         ))
+    }
+
+    fn children(el: Ref) -> Vec<Owned> {
+        let Some(arr) = attr(el, "AXChildren") else { return Vec::new() };
+        // SAFETY : type vérifié ; chaque enfant est retenu avant d'être possédé.
+        unsafe {
+            if CFGetTypeID(arr.0) != CFArrayGetTypeID() {
+                return Vec::new();
+            }
+            (0..CFArrayGetCount(arr.0)).map(|i| Owned(CFRetain(CFArrayGetValueAtIndex(arr.0, i)))).collect()
+        }
+    }
+
+    /// Éléments de la fenêtre au premier plan (rôle, nom, élément), parcours en largeur borné.
+    /// (rôle, nom, élément).
+    type Element = (String, String, Owned);
+
+    fn window_elements(sys: Ref) -> Result<(String, Vec<Element>), String> {
+        let app = attr(sys, "AXFocusedApplication").ok_or("aucune app au premier plan (Accessibilité autorisée ?)")?;
+        let name = text(app.0, "AXTitle");
+        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow")).ok_or("aucune fenêtre ouverte")?;
+        let mut out = Vec::new();
+        let mut queue = std::collections::VecDeque::from([(win, 0u32)]);
+        let mut seen = 0;
+        while let Some((el, depth)) = queue.pop_front() {
+            seen += 1;
+            if seen > 4000 {
+                break;
+            }
+            let (role, mut label) = describe(el.0);
+            if label.is_empty() && role == "AXStaticText" {
+                label = text(el.0, "AXValue").chars().take(100).collect();
+            }
+            if depth < 30 {
+                for c in children(el.0) {
+                    queue.push_back((c, depth + 1));
+                }
+            }
+            if !label.is_empty() || matches!(role.as_str(), "AXTextField" | "AXTextArea") {
+                out.push((role, label, el));
+            }
+        }
+        Ok((name, out))
+    }
+
+    const ACTIONABLE: [&str; 9] = ["AXButton", "AXMenuButton", "AXPopUpButton", "AXCheckBox", "AXRadioButton", "AXLink", "AXMenuItem", "AXCell", "AXRow"];
+
+    pub fn act(app: &str, geste: &str, cible: &str, texte: &str) -> Result<Value, String> {
+        if !app.trim().is_empty() {
+            let _ = std::process::Command::new("/usr/bin/open").arg("-a").arg(app.trim()).status();
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        // SAFETY : élément système, libéré à la fin.
+        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        let (front, items) = window_elements(sys.0)?;
+        if !app.trim().is_empty() && !front.to_lowercase().contains(&app.trim().to_lowercase()) {
+            return Err(format!("{app} n'est pas passée au premier plan (au premier plan : {front})"));
+        }
+        if geste == "lire" {
+            let lines: Vec<String> = items.iter().take(300).map(|(r, n, _)| format!("{} « {n} »", r.trim_start_matches("AX"))).collect();
+            return Ok(json!({"app": front, "fenetre": lines.join("\n")}));
+        }
+        let want = cible.trim().to_lowercase();
+        let fields = |r: &str| matches!(r, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField");
+        let fits = |r: &str| if geste == "saisir" { fields(r) } else { ACTIONABLE.contains(&r) || !fields(r) };
+        let pick = items.iter().filter(|(r, _, _)| fits(r)).find(|(_, n, _)| n.to_lowercase() == want).or_else(|| items.iter().filter(|(r, _, _)| fits(r)).find(|(_, n, _)| n.to_lowercase().contains(&want)));
+        let Some((role, name, el)) = pick else { return Err(format!("« {cible} » introuvable dans {front} : relis la fenêtre avec mac__lire")) };
+        if geste == "saisir" {
+            if text(el.0, "AXSubrole") == "AXSecureTextField" {
+                return Err("champ secret : Monsieur le remplit lui-même".into());
+            }
+            let (f, v, val) = (cfstr("AXFocused"), cfstr("AXValue"), cfstr(texte));
+            // SAFETY : élément valide ; valeurs Core Foundation valides pendant l'appel.
+            unsafe {
+                AXUIElementSetAttributeValue(el.0, f.0, kCFBooleanTrue);
+                if AXUIElementSetAttributeValue(el.0, v.0, val.0) != 0 {
+                    return Err(format!("impossible d'écrire dans « {name} »"));
+                }
+            }
+        } else {
+            let press = cfstr("AXPress");
+            // SAFETY : élément valide, action nommée par une chaîne Core Foundation valide.
+            if unsafe { AXUIElementPerformAction(el.0, press.0) } != 0 {
+                return Err(format!("« {name} » ne se clique pas ({role})"));
+            }
+        }
+        Ok(json!({"ok": true, "app": front, "element": name}))
     }
 
     pub fn record(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, send: impl Fn(Vec<Value>)) {

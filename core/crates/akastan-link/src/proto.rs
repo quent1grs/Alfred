@@ -51,6 +51,8 @@ pub enum ToCore {
     /// Mode apprentissage : gestes de Monsieur relevés depuis le dernier envoi (app, fenêtre, cible
     /// d'accessibilité, texte saisi hors champs secrets).
     Learned { steps: Vec<serde_json::Value> },
+    /// Réponse à [`ToClient::Act`].
+    Acted { id: u64, result: Result<serde_json::Value, String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -140,6 +142,9 @@ pub enum ToClient {
     ReadScreen { id: u64 },
     /// Mode apprentissage (« regarde-moi faire ») : relever les gestes de Monsieur sur tout le Mac, ou arrêter.
     Learn { on: bool },
+    /// Geste d'Alfred dans une app du Mac (savoir-faire refait) : `geste` = « lire », « cliquer » ou « saisir »,
+    /// élément visé par son nom d'accessibilité dans la fenêtre de `app` (amenée au premier plan).
+    Act { id: u64, app: String, geste: String, cible: String, texte: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

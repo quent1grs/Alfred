@@ -43,7 +43,7 @@ const INTERACTIVE: [&str; 15] = ["button", "link", "textbox", "searchbox", "comb
 static LABELS: LazyLock<Mutex<HashMap<u32, (String, String)>>> = LazyLock::new(Default::default);
 
 /// Mots d'un bouton qui engagent : toujours une carte Valider.
-static RISKY: LazyLock<Regex> = LazyLock::new(|| {
+pub static RISKY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(pa(y|yer|iement|yez)|acheter|achat|commander|commande|r[ée]server|souscri|abonner|confirmer|valider|envoyer|send|publier|post|supprimer|delete|effacer|virement|transf[ée]rer|signer|r[ée]silier|order|buy|purchase|checkout|submit|soumettre|d[ée]clarer)").unwrap()
 });
 
