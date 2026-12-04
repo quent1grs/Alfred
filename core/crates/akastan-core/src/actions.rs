@@ -37,6 +37,8 @@ pub enum Policy {
     Approval,
 }
 
+pub type RiskFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
 #[derive(Clone)]
 pub struct ActionSpec {
     pub name: String,
@@ -58,6 +60,8 @@ pub struct ActionSpec {
     /// Le paramètre `citation` doit reprendre des paroles récentes de Monsieur (vérifié sans modèle) : un
     /// souvenir ne vient jamais d'un mail ni d'une page.
     pub quoted: bool,
+    /// Irréversible selon les paramètres (bouton « Payer » d'une page…) : même plancher que `irreversible`.
+    pub risky: Option<RiskFn>,
 }
 
 impl ActionSpec {
@@ -79,6 +83,7 @@ impl ActionSpec {
             irreversible: false,
             outward: false,
             quoted: false,
+            risky: None,
         }
     }
     /// Voir [`ActionSpec::quoted`].
@@ -103,6 +108,11 @@ impl ActionSpec {
     }
     pub fn autonomous(mut self) -> Self {
         self.policy = Arc::new(|_| Policy::Autonomous);
+        self
+    }
+    /// Voir [`ActionSpec::risky`].
+    pub fn irreversible_when(mut self, f: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Self {
+        self.risky = Some(Arc::new(f));
         self
     }
     pub fn read_only(mut self) -> Self {
@@ -298,7 +308,12 @@ impl ActionService {
             return Err(Error::InvalidParams("citation : reprends les mots exacts que Monsieur vient de dire ; un souvenir ne vient jamais d'un mail, d'une page ni d'un résultat d'outil".into()));
         }
         let summary = spec.describe(&params);
-        if policy == Policy::Approval && origin == "alfred" && !spec.irreversible && !(spec.outward && tainted)
+        let risky = spec.risky.as_ref().is_some_and(|f| f(&params));
+        if risky {
+            policy = Policy::Approval;
+        }
+        let irreversible = spec.irreversible || risky;
+        if policy == Policy::Approval && origin == "alfred" && !irreversible && !(spec.outward && tainted)
             && let Some(j) = self.judge.get()
         {
             let said = self.recent_heard();

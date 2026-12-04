@@ -72,10 +72,10 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 5.1 | (accordé le 04/12) Chromium sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
-| 5.2 | Le modèle voit l'arbre d'accessibilité de la page, une capture réduite seulement en secours | moins de jetons qu'avec le HTML |
-| 5.3 | Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
-| 5.4 | Sur le client : une carte montre l'étape en cours et le résultat, rien d'autre | client inchangé en charge |
+| 5.1 | ✅ (essai `akastand selftest navigateur` réussi) Chrome du Mac, ou Chromium téléchargé s'il manque, sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
+| 5.2 | ✅ Le modèle voit l'arbre d'accessibilité de la page, une capture réduite seulement en secours | moins de jetons qu'avec le HTML |
+| 5.3 | 🟡 (remplissage fait ; manque l'écran d'enregistrement des identifiants) Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
+| 5.4 | ✅ Sur le client : une carte montre l'étape en cours et le résultat, rien d'autre | client inchangé en charge |
 
 ## Phase 6 — Il apprend : observer, comprendre, demander
 

@@ -123,6 +123,8 @@ pub struct Engine {
     pub status: Mutex<std::collections::HashMap<String, Status_>>,
     /// Latences mesurées des dernières conversations (Alfred Medic) : (premier mot du cerveau, ouverture).
     pub latency: Mutex<std::collections::HashMap<&'static str, u32>>,
+    /// Navigateur du noyau (phase 5).
+    pub browser: Arc<crate::browser::CoreBrowser>,
 }
 
 struct Warm {
@@ -852,6 +854,12 @@ impl Engine {
         registry.register(route_action(maps.clone(), settings.clone(), hud.clone()))?;
         registry.register(place_action(maps.clone(), hud.clone()))?;
         registry.register(around_action(maps.clone(), settings.clone(), hud.clone()))?;
+        // navigateur du noyau (lancé à la première page, arrêté après 5 min sans usage)
+        let core_dir = settings_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+        let browser = crate::browser::CoreBrowser::new(core_dir.join("navigateur"), vault.clone(), hud.clone());
+        for a in crate::browser::actions(browser.clone()) {
+            registry.register(a)?;
+        }
         let notes = Notes::new(db.clone());
         let journal = Journal::new(db.clone());
         for a in notes.actions() {
@@ -913,6 +921,7 @@ impl Engine {
             settings_path,
             status: Mutex::new(Default::default()),
             latency: Mutex::new(Default::default()),
+            browser,
         });
         engine.phone.set_engine(&engine);
         engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: s.brain.vigile_model.clone() }));
@@ -1508,6 +1517,7 @@ impl Engine {
             w.session.close().await;
         }
         self.ollama.stop().await;
+        self.browser.close().await;
     }
 
     /// Session de la maison prête d'avance (réglage « Cerveau prêt d'avance ») : ouverte en arrière-plan, renouvelée

@@ -11,6 +11,7 @@
 mod alarms;
 mod appareils;
 mod alfred;
+mod browser;
 mod call;
 mod code_mode;
 mod devices;
@@ -43,7 +44,7 @@ use tokio::sync::mpsc::unbounded_channel;
 /// Journal structuré : niveaux, durées, identifiants. Jamais de texte dicté ni généré (audit S6) : aucun module
 /// d'Akastan ne journalise de transcription, et le bruit des bibliothèques est filtré.
 fn logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AKASTAN_LOG").unwrap_or_else(|_| "info,rsipstack=warn,whisper_rs=warn,hyper=warn,reqwest=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AKASTAN_LOG").unwrap_or_else(|_| "info,rsipstack=warn,whisper_rs=warn,hyper=warn,reqwest=warn,chromiumoxide=error".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
 }
 
@@ -75,6 +76,7 @@ fn main() {
     match (arg(0), arg(1)) {
         (Some("selftest"), Some("net")) => std::process::exit(selftest_net()),
         (Some("selftest"), Some("ton")) => std::process::exit(selftest_tone()),
+        (Some("selftest"), Some("navigateur")) => std::process::exit(selftest_browser()),
         (Some("selftest"), _) => std::process::exit(selftest()),
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
@@ -582,6 +584,39 @@ mod bank {
         let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b);
         b.iter().map(|x| format!("{x:02x}")).collect()
     }
+}
+
+/// Navigateur du noyau : ouvre une page, la lit, clique un lien, puis s'arrête (profil temporaire effacé).
+fn selftest_browser() -> i32 {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async {
+        let dir = std::env::temp_dir().join(format!("akastan-navigateur-{}", std::process::id()));
+        let (hud, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let b = browser::CoreBrowser::new(dir.clone(), akastan_core::secrets::Vault::in_memory(), hud);
+        let mut ok = true;
+        let t0 = std::time::Instant::now();
+        match b.open("https://example.com").await {
+            Ok(v) => println!("ouverture ({} ms) :\n{}", t0.elapsed().as_millis(), v["page"].as_str().unwrap_or_default()),
+            Err(e) => {
+                ok = false;
+                println!("ouverture : ÉCHEC {e}");
+            }
+        }
+        match b.click(1).await {
+            Ok(v) => println!("après clic [1] : {}", v["adresse"]),
+            Err(e) => println!("clic : {e}"),
+        }
+        match b.open("http://192.168.1.1").await {
+            Err(e) => println!("réseau local : {e}"),
+            Ok(_) => {
+                ok = false;
+                println!("réseau local : ÉCHEC, ouvert");
+            }
+        }
+        b.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+        if ok { 0 } else { 1 }
+    })
 }
 
 fn selftest_net() -> i32 {
