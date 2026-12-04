@@ -4,7 +4,10 @@
 //! - **Profil à part** (`<noyau>/navigateur/profil`) : cookies et sessions restent sur le noyau, jamais mêlés au
 //!   navigateur de Monsieur.
 //! - **Ce que voit le modèle** : l'arbre d'accessibilité de la page (rôle, nom, valeur), numéroté ; pas le HTML.
-//! - **Réseau local refusé** (box, imprimante, NAS…), comme pour `web.lire`.
+//! - **Réseau local refusé** (box, imprimante, NAS, services du Mac lui-même…), comme pour `web.lire`, et pour
+//!   **chaque requête** de la page (lien suivi, redirection, image, script), pas seulement la première adresse :
+//!   une page piégée ne peut pas faire viser la box ni Ollama. Coût : une vérification d'adresse par site (gardée
+//!   en mémoire), quelques millisecondes à la première requête vers un site.
 //! - **Identifiants** : Alfred écrit `{{identifiant:site.fr}}` ou `{{motdepasse:site.fr}}` ; le noyau remplace par
 //!   la valeur du coffre directement dans le champ, seulement sur ce site. Le modèle ne voit jamais la valeur.
 //! - **Plancher** : un clic sur « payer », « commander », « supprimer », « envoyer »… passe toujours par une carte
@@ -58,7 +61,59 @@ struct Live {
     browser: Browser,
     page: Page,
     handler: tokio::task::JoinHandle<()>,
+    /// Garde du réseau local : chaque requête de la page passe par elle.
+    guard: tokio::task::JoinHandle<()>,
     nodes: HashMap<u32, BackendNodeId>,
+}
+
+/// Une adresse est-elle sur Internet (et pas sur le réseau local ni le Mac lui-même) ? `data:`, `blob:` et
+/// `about:` restent dans la page. Résultat gardé par site.
+async fn public_url(url: &str, seen: &tokio::sync::Mutex<HashMap<String, bool>>) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else { return false };
+    match u.scheme() {
+        "data" | "blob" | "about" => return true,
+        "http" | "https" | "ws" | "wss" => {}
+        _ => return false,
+    }
+    let Some(host) = u.host_str().map(|h| h.trim_start_matches('[').trim_end_matches(']').to_lowercase()) else { return false };
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return akastan_connectors::web::is_public(ip);
+    }
+    if let Some(ok) = seen.lock().await.get(&host) {
+        return *ok;
+    }
+    let port = u.port_or_known_default().unwrap_or(443);
+    let ok = match tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host.as_str(), port))).await {
+        Ok(Ok(addrs)) => {
+            let addrs: Vec<_> = addrs.collect();
+            !addrs.is_empty() && addrs.iter().all(|a| akastan_connectors::web::is_public(a.ip()))
+        }
+        _ => false,
+    };
+    seen.lock().await.insert(host, ok);
+    ok
+}
+
+/// Intercepte chaque requête de la page : poursuivie si l'adresse est publique, refusée sinon.
+async fn guard_network(page: Page) -> Result<tokio::task::JoinHandle<()>, String> {
+    use chromiumoxide::cdp::browser_protocol::fetch::{ContinueRequestParams, EnableParams, EventRequestPaused, FailRequestParams, RequestPattern};
+    use chromiumoxide::cdp::browser_protocol::network::ErrorReason;
+    let mut events = page.event_listener::<EventRequestPaused>().await.map_err(|e| e.to_string())?;
+    page.execute(EnableParams::builder().pattern(RequestPattern::builder().url_pattern("*").build()).build()).await.map_err(|e| format!("garde du réseau : {e}"))?;
+    let seen: Arc<tokio::sync::Mutex<HashMap<String, bool>>> = Default::default();
+    Ok(tokio::spawn(async move {
+        while let Some(ev) = events.next().await {
+            let (page, seen) = (page.clone(), seen.clone());
+            tokio::spawn(async move {
+                if public_url(&ev.request.url, &seen).await {
+                    let _ = page.execute(ContinueRequestParams::new(ev.request_id.clone())).await;
+                } else {
+                    tracing::warn!("navigateur du noyau : requête vers le réseau local refusée");
+                    let _ = page.execute(FailRequestParams::new(ev.request_id.clone(), ErrorReason::BlockedByClient)).await;
+                }
+            });
+        }
+    }))
 }
 
 pub struct CoreBrowser {
@@ -121,8 +176,18 @@ impl CoreBrowser {
             let (browser, mut handler) = Browser::launch(cfg).await.map_err(|e| format!("lancement du navigateur : {e}"))?;
             let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
             let page = browser.new_page("about:blank").await.map_err(|e| e.to_string())?;
+            let guard = match guard_network(page.clone()).await {
+                Ok(g) => g,
+                Err(e) => {
+                    // sans garde, pas de navigateur
+                    let mut browser = browser;
+                    let _ = browser.kill().await;
+                    handler.abort();
+                    return Err(e);
+                }
+            };
             tracing::info!("navigateur du noyau lancé");
-            *g = Some(Live { browser, page, handler, nodes: HashMap::new() });
+            *g = Some(Live { browser, page, handler, guard, nodes: HashMap::new() });
         }
         Ok(tokio::sync::MutexGuard::map(g, |o| o.as_mut().expect("lancé ci-dessus")))
     }
@@ -133,6 +198,7 @@ impl CoreBrowser {
         let _ = tokio::time::timeout(Duration::from_secs(5), l.browser.wait()).await;
         let _ = l.browser.kill().await;
         l.handler.abort();
+        l.guard.abort();
         LABELS.lock().unwrap().clear();
         let _ = self.hud.send(HudCommand::Remove("navigateur".into()));
         tracing::info!("navigateur du noyau arrêté");
@@ -250,6 +316,10 @@ impl CoreBrowser {
         real.push_str(&text[last..]);
         self.card(&host, &format!("saisie : {}", label(n)));
         Self::call(&l, n, "function(){this.scrollIntoView({block:'center'});this.focus();if(this.select)this.select();}").await?;
+        // un identifiant ne part que si la page n'a pas changé de site entre-temps (redirection piégée)
+        if real != text && Self::host(&l).await != host {
+            return Err("la page a changé de site avant la saisie : identifiant non rempli".into());
+        }
         l.page.execute(InsertTextParams::new(real)).await.map_err(|e| e.to_string())?;
         self.read_locked(&mut l).await
     }
@@ -318,6 +388,20 @@ pub fn actions(b: Arc<CoreBrowser>) -> Vec<ActionSpec> {
         .autonomous()
         .taint_safe(),
     ]
+}
+
+#[cfg(test)]
+mod guard_tests {
+    #[tokio::test]
+    async fn local_addresses_refused() {
+        let seen = Default::default();
+        for u in ["http://192.168.1.1/", "http://127.0.0.1:11434/api/tags", "http://[::1]/", "http://localhost:47470/", "file:///etc/passwd", "chrome://settings"] {
+            assert!(!super::public_url(u, &seen).await, "{u}");
+        }
+        for u in ["data:text/html,x", "about:blank", "https://1.1.1.1/"] {
+            assert!(super::public_url(u, &seen).await, "{u}");
+        }
+    }
 }
 
 #[cfg(test)]

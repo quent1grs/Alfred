@@ -9,11 +9,48 @@
 //! Coût : rien hors de ce mode. Pendant : un fil qui regarde le bouton de la souris 20 fois par seconde et
 //! interroge l'accessibilité de macOS 4 fois par seconde (moins d'une milliseconde) ; dans un navigateur,
 //! `osascript` toutes les 5 s pour l'adresse ; quelques octets par geste vers le noyau. ⚠️ Le texte des champs
-//! ordinaires est relevé (il faut les valeurs pour comprendre la tâche) ; jamais celui d'un champ secret.
+//! ordinaires est relevé (il faut les valeurs pour comprendre la tâche) ; jamais celui d'un champ secret. Les
+//! longues suites de chiffres (carte, IBAN, numéro de sécurité sociale) y sont masquées, et l'adresse des pages est
+//! gardée sans sa partie après « ? » ou « # » (jetons de connexion, liens de réinitialisation).
 
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+/// Adresse sans paramètres ni ancre (`?…`, `#…`) : là que vivent jetons et codes de connexion.
+pub fn clean_url(u: &str) -> String {
+    u.split(['?', '#']).next().unwrap_or_default().to_string()
+}
+
+/// Masque les suites d'au moins 8 chiffres (espaces, tirets et points permis entre eux) : carte bancaire, IBAN,
+/// numéro de sécurité sociale, code reçu.
+pub fn redact(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let (mut j, mut digits, mut end) = (i, 0, i);
+            while j < chars.len() && (chars[j].is_ascii_digit() || (matches!(chars[j], ' ' | '-' | '.') && chars.get(j + 1).is_some_and(char::is_ascii_digit))) {
+                if chars[j].is_ascii_digit() {
+                    digits += 1;
+                    end = j + 1;
+                }
+                j += 1;
+            }
+            if digits >= 8 {
+                out.push_str("[numéro]");
+            } else {
+                out.extend(&chars[i..end]);
+            }
+            i = end;
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
 
 /// Relève les gestes jusqu'à ce que `stop` passe à vrai ; chaque lot part par `send`.
 pub fn record(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, send: impl Fn(Vec<Value>)) {
@@ -283,7 +320,7 @@ mod imp {
                     && f.as_ref().is_none_or(|(r, n, _)| r != role || n != name)
                     && !value.is_empty()
                 {
-                    batch.push(json!({"t": now_ms(), "geste": "saisie", "app": place.0, "champ": name, "texte": value}));
+                    batch.push(json!({"t": now_ms(), "geste": "saisie", "app": place.0, "champ": name, "texte": super::redact(value)}));
                 }
                 field = f;
             }
@@ -327,7 +364,7 @@ mod imp {
                     && u != last_url
                 {
                     last_url = u.to_string();
-                    batch.push(json!({"t": now_ms(), "geste": "page", "app": place.0, "url": u, "titre": v["titre"]}));
+                    batch.push(json!({"t": now_ms(), "geste": "page", "app": place.0, "url": super::clean_url(u), "titre": v["titre"]}));
                 }
             }
             if !batch.is_empty() && last_flush.elapsed() > Duration::from_secs(2) {
@@ -339,10 +376,23 @@ mod imp {
         if let Some((_, name, value)) = field
             && !value.is_empty()
         {
-            batch.push(json!({"t": now_ms(), "geste": "saisie", "app": place.0, "champ": name, "texte": value}));
+            batch.push(json!({"t": now_ms(), "geste": "saisie", "app": place.0, "champ": name, "texte": super::redact(&value)}));
         }
         if !batch.is_empty() {
             send(batch);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers_and_tokens_are_hidden() {
+        assert_eq!(super::redact("Carte 4970 1012 3456 7890, exp 12/27"), "Carte [numéro], exp 12/27");
+        assert_eq!(super::redact("IBAN FR76 3000 6000 0112 3456 7890 189"), "IBAN FR[numéro]");
+        assert_eq!(super::redact("Rendez-vous le 12 à 15 h, 3 personnes"), "Rendez-vous le 12 à 15 h, 3 personnes");
+        assert_eq!(super::redact("06 12 34 56 78"), "[numéro]");
+        assert_eq!(super::clean_url("https://site.fr/reset?token=abc#x"), "https://site.fr/reset");
+        assert_eq!(super::clean_url("https://site.fr/a"), "https://site.fr/a");
     }
 }

@@ -8,6 +8,10 @@
 //! pendant une heure), conversation refermée après 30 min sans message. En absence, une action qui attend son
 //! accord lui est signalée par écrit, sans détail avant la phrase. De même, une question en suspens sur un
 //! savoir-faire (phase 6.4) : une par jour au plus, hors heures calmes, sans détail avant la phrase.
+//!
+//! **SMS** : l'expéditeur d'un SMS peut être usurpé. La conversation reste liée au service de la phrase secrète
+//! (un message d'un autre service la referme), et **aucune validation par SMS** : seulement par iMessage
+//! (chiffré et authentifié par Apple) ou sur le Mac.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -70,7 +74,9 @@ pub async fn run(engine: Arc<Engine>) {
         {
             let ids: Vec<String> = p.iter().map(|(id, _)| id.clone()).collect();
             if ids.iter().any(|id| !notified.contains(id)) {
-                let text = if convo.check.unlocked {
+                let text = if convo.check.unlocked && convo.sms == Some(true) {
+                    format!("Une action attend votre accord. {NO_SMS_APPROVAL}")
+                } else if convo.check.unlocked {
                     convo.proposed = true;
                     format!("Une action attend votre accord : {}. Oui ou non ?", p.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ; "))
                 } else {
@@ -101,8 +107,8 @@ pub async fn run(engine: Arc<Engine>) {
                 tracing::warn!(canal = LABEL, erreur = %e, "question par écrit");
             }
         }
-        for m in msgs {
-            if let Some(reply) = convo.handle(&engine, &m).await
+        for (m, sms) in msgs {
+            if let Some(reply) = convo.handle(&engine, &m, sms).await
                 && let Err(e) = l.send(&reply).await
             {
                 tracing::warn!(canal = LABEL, erreur = %e, "réponse écrite");
@@ -122,7 +128,11 @@ struct Convo {
     proposed: bool,
     /// Question annoncée, posée après la phrase secrète.
     question: Option<String>,
+    /// Service de la phrase secrète (vrai : SMS) : un message d'un autre service referme la conversation.
+    sms: Option<bool>,
 }
+
+const NO_SMS_APPROVAL: &str = "Par SMS, je ne valide rien : répondez depuis iMessage ou sur le Mac, Monsieur.";
 
 /// Une question en suspens à poser aujourd'hui (hors heures calmes et « Ne pas déranger », une par jour au plus,
 /// aucune décision en attente) ; elle est comptée comme posée.
@@ -159,12 +169,19 @@ impl Convo {
         }
     }
 
-    async fn handle(&mut self, engine: &Arc<Engine>, msg: &str) -> Option<String> {
+    async fn handle(&mut self, engine: &Arc<Engine>, msg: &str, sms: bool) -> Option<String> {
         let msg = msg.trim();
         if msg.is_empty() || self.locked_until.is_some_and(|t| Instant::now() < t) {
             return None;
         }
         self.expire().await;
+        // un autre service que celui de la phrase secrète : on referme, la phrase est redemandée
+        if self.check.unlocked && self.sms.is_some_and(|s| s != sms) {
+            if let Some((mut s, _)) = self.session.take() {
+                s.close().await;
+            }
+            *self = Convo { locked_until: self.locked_until, ..Default::default() };
+        }
         self.last = Some(Instant::now());
         if !self.check.unlocked {
             let Some(secret) = engine.vault.get(names::VOICE_PASSPHRASE) else {
@@ -173,6 +190,7 @@ impl Convo {
             return match self.check.hear(msg, secret.expose()) {
                 Unlock::Ok => match engine.open_text_session(LABEL).await {
                     Ok(mut s) => {
+                        self.sms = Some(sms);
                         // une question annoncée, s'il n'y a pas de décision en attente
                         if let Some(q) = self.question.take()
                             && engine.actions.pending().await.map(|p| p.is_empty()).unwrap_or(false)
@@ -184,6 +202,7 @@ impl Convo {
                         self.session = Some(s);
                         // une décision attendait : elle d'abord
                         match engine.actions.pending().await {
+                            Ok(p) if !p.is_empty() && sms => Some(format!("Une action attend votre accord ({}). {NO_SMS_APPROVAL}", p.len())),
                             Ok(p) if !p.is_empty() => {
                                 self.proposed = true;
                                 Some(format!("Une action attend votre accord : {}. Oui ou non ?", p.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" ; ")))
@@ -208,6 +227,9 @@ impl Convo {
         }
         // accord ou refus d'une action en attente
         let d = decision(msg).or_else(|| self.proposed.then(|| soft_decision(msg)).flatten());
+        if d.is_some() && sms {
+            return Some(NO_SMS_APPROVAL.into());
+        }
         if let Some(ok) = d
             && let Some(r) = engine.decider()(ok).await
         {
@@ -261,7 +283,7 @@ impl Link {
         Ok(Link { who: who.to_string(), cursor, sms: false })
     }
 
-    async fn recv(&mut self) -> Result<Vec<String>, String> {
+    async fn recv(&mut self) -> Result<Vec<(String, bool)>, String> {
         tokio::time::sleep(Duration::from_secs(3)).await;
         let (who, cursor) = (self.who.clone(), self.cursor);
         let (last, msgs) = tokio::task::spawn_blocking(move || imessage::since(cursor, &who)).await.map_err(|e| e.to_string())??;
@@ -269,7 +291,7 @@ impl Link {
         if let Some((_, sms)) = msgs.last() {
             self.sms = *sms;
         }
-        Ok(msgs.into_iter().map(|(t, _)| t).collect())
+        Ok(msgs)
     }
 
     async fn send(&self, text: &str) -> Result<(), String> {
