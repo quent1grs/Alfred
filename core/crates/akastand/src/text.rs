@@ -250,8 +250,13 @@ impl Link {
         let cursor = tokio::task::spawn_blocking(imessage::max_rowid).await.map_err(|e| e.to_string())?.inspect_err(|_| {
             let _ = engine.hud.send(akastan_core::hud::HudCommand::Show(
                 akastan_core::hud::Card::new("imessage-acces", akastan_core::hud::CardKind::Alert, "iMessage : accès complet au disque")
-                    .meta("Réglages Système > Confidentialité > Accès complet au disque > akastand"),
+                    .meta("Activez akastand dans la fenêtre qui vient de s'ouvrir"),
             ));
+            // macOS n'a pas de fenêtre de demande pour cet accès : on ouvre le bon panneau, une fois par lancement
+            static OPENED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !OPENED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles").spawn().map(|mut c| std::thread::spawn(move || c.wait()));
+            }
         })?;
         Ok(Link { who: who.to_string(), cursor, sms: false })
     }
