@@ -2,6 +2,10 @@
 //! est comparé au mail que Monsieur a réellement envoyé (même objet). S'il l'a retouché, le modèle de la nuit en
 //! tire une leçon générale (ton, longueur, formules), jointe aux connaissances d'Alfred : la même correction n'est
 //! plus à refaire. Les brouillons comparés ou trop vieux (14 jours) sont effacés.
+//!
+//! De même pour les **valeurs corrigées** : la même action refaite dans les 3 minutes avec une ou deux valeurs
+//! changées (« non, plutôt 15 h ») est une correction ; la nuit, le modèle en tire une préférence générale
+//! (durée par défaut, heure, format) quand il y en a une.
 
 use std::sync::Arc;
 
@@ -87,16 +91,97 @@ pub fn similarity(draft: &str, sent: &str) -> f32 {
     (2 * common) as f32 / (a.len() + b.len()).max(1) as f32
 }
 
-/// Nuit : compare les brouillons gardés aux mails envoyés ; une leçon par brouillon retouché.
+/// Fenêtre dans laquelle une action refaite avec d'autres valeurs compte comme une correction.
+const CORRECTION_MS: i64 = 3 * 60 * 1000;
+
+fn short(v: &Value) -> String {
+    let s = match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "rien".into(),
+        x => x.to_string(),
+    };
+    s.chars().take(80).collect()
+}
+
+/// Corrections de valeurs dans une suite d'actions (nom, paramètres, instant en ms), dans l'ordre : la même
+/// action refaite dans les 3 minutes, une ou deux valeurs changées, au moins une gardée (sinon c'est une autre
+/// action, pas une correction).
+pub fn value_corrections(rows: &[(String, Value, i64)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for w in rows.windows(2) {
+        let ((na, pa, ta), (nb, pb, tb)) = (&w[0], &w[1]);
+        if na != nb || tb - ta > CORRECTION_MS || pa == pb {
+            continue;
+        }
+        let (Some(a), Some(b)) = (pa.as_object(), pb.as_object()) else { continue };
+        let keys: std::collections::BTreeSet<&String> = a.keys().chain(b.keys()).filter(|k| k.as_str() != "citation").collect();
+        let changed: Vec<&&String> = keys.iter().filter(|k| a.get(k.as_str()) != b.get(k.as_str())).collect();
+        let kept = keys.iter().any(|k| a.get(k.as_str()).is_some_and(|x| !x.is_null() && x != "") && a.get(k.as_str()) == b.get(k.as_str()));
+        if (1..=2).contains(&changed.len()) && kept {
+            let diffs: Vec<String> = changed.iter().map(|k| format!("{k} « {} » corrigé en « {} »", short(a.get(k.as_str()).unwrap_or(&Value::Null)), short(b.get(k.as_str()).unwrap_or(&Value::Null)))).collect();
+            out.push(format!("{na} : {}", diffs.join(", ")));
+        }
+    }
+    out
+}
+
+/// Actions demandées par Alfred ces dernières 24 h (hors lecture seule), dans l'ordre.
+async fn recent_actions(db: &Db, actions: &ActionService) -> Vec<(String, Value, i64)> {
+    let since = akastan_core::store::now_ms() - 24 * 3600 * 1000;
+    let rows = db
+        .call(move |c| {
+            let mut st = c.prepare("SELECT name, params, created_at FROM pending_actions WHERE origin = 'alfred' AND created_at > ?1 ORDER BY created_at")?;
+            let r = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()).collect::<Vec<_>>();
+            Ok(r)
+        })
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter(|(n, _, _)| actions.registry().get(n).is_ok_and(|s| !s.read_only))
+        .filter_map(|(n, p, t)| Some((n, serde_json::from_str(&p).ok()?, t)))
+        .collect()
+}
+
+/// Nuit : les valeurs corrigées du jour deviennent des préférences générales, s'il y en a.
+async fn values_nightly(db: &Db, actions: &ActionService, llm: &dyn akastan_core::llm::Backend) -> Vec<String> {
+    use akastan_core::llm::{Message, Request};
+    let found = value_corrections(&recent_actions(db, actions).await);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let req = Request {
+        messages: vec![
+            Message::new(
+                "system",
+                "Un assistant a fait des actions (agenda, rappels, messages…) ; juste après, la personne lui a fait refaire avec une valeur corrigée. Pour chaque correction qui révèle une préférence générale (durée par défaut d'un rendez-vous, heure habituelle, format, destinataire, dossier), écris-la en une phrase courte au vouvoiement de l'assistant (« Ses rendez-vous durent 30 minutes par défaut »). Ignore les corrections propres à un seul cas. Jamais de nom propre, d'adresse ni de numéro. Liste vide si rien de général.",
+            ),
+            Message::new("user", format!("Corrections :\n- {}", found.join("\n- "))),
+        ],
+        json_schema: Some(json!({"type": "object", "properties": {"lecons": {"type": "array", "items": {"type": "string"}, "maxItems": 3}}, "required": ["lecons"]})),
+        temperature: Some(0.2),
+        ..Default::default()
+    };
+    let Ok(r) = llm.chat(req).await else { return Vec::new() };
+    serde_json::from_str::<Value>(r.content.trim())
+        .ok()
+        .and_then(|v| v["lecons"].as_array().cloned())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|x| x.as_str().map(|s| s.trim().chars().take(240).collect::<String>()))
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect()
+}
+
+/// Nuit : compare les brouillons gardés aux mails envoyés (une leçon par brouillon retouché), puis les valeurs
+/// corrigées du jour.
 pub async fn nightly(db: &Db, actions: &ActionService, llm: &dyn akastan_core::llm::Backend) {
     use akastan_core::llm::{Message, Request};
+    let mut lessons = values_nightly(db, actions, llm).await;
     let drafts = db.kv_get(DRAFTS).await.ok().flatten().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-    if drafts.is_empty() {
-        return;
-    }
     let today = Utc::now().date_naive();
     let mut keep = Vec::new();
-    let mut lessons = Vec::new();
+    let drafts_empty = drafts.is_empty();
     for d in drafts {
         let age = d["le"].as_str().and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()).map_or(MAX_AGE_DAYS, |x| (today - x).num_days());
         if age >= MAX_AGE_DAYS {
@@ -137,7 +222,9 @@ pub async fn nightly(db: &Db, actions: &ActionService, llm: &dyn akastan_core::l
             lessons.push(l);
         }
     }
-    let _ = db.kv_set(DRAFTS, &Value::Array(keep)).await;
+    if !drafts_empty {
+        let _ = db.kv_set(DRAFTS, &Value::Array(keep)).await;
+    }
     if lessons.is_empty() {
         return;
     }
@@ -151,7 +238,7 @@ pub async fn nightly(db: &Db, actions: &ActionService, llm: &dyn akastan_core::l
         list.drain(..n - KEEP_LESSONS);
     }
     let _ = db.kv_set(LESSONS, &Value::Array(list)).await;
-    tracing::info!(n = lessons.len(), "leçons tirées des brouillons retouchés");
+    tracing::info!(n = lessons.len(), "leçons tirées des corrections (brouillons retouchés, valeurs corrigées)");
 }
 
 /// Leçons des brouillons retouchés, pour les connaissances d'Alfred (vide s'il n'y en a pas).
@@ -160,12 +247,27 @@ pub async fn prompt(db: &Db) -> String {
         return String::new();
     };
     let items: Vec<&str> = list.iter().rev().take(10).filter_map(|x| x["lecon"].as_str()).collect();
-    format!("\nCe que Monsieur corrige dans tes brouillons (applique-le d'emblée) : {}", items.join(" ; "))
+    format!("\nCe que Monsieur corrige d'habitude (brouillons, valeurs ; applique-le d'emblée) : {}", items.join(" ; "))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn value_corrections_found() {
+        let ev = |t: i64, debut: &str, titre: &str| ("calendar.ajouter".to_string(), json!({"titre": titre, "debut": debut, "citation": "x"}), t);
+        // corrigé dans les 3 minutes : heure changée, titre gardé
+        let rows = vec![ev(0, "14:00", "Dentiste"), ev(60_000, "15:00", "Dentiste")];
+        assert_eq!(value_corrections(&rows), vec!["calendar.ajouter : debut « 14:00 » corrigé en « 15:00 »"]);
+        // deux événements différents : pas une correction
+        assert!(value_corrections(&[ev(0, "14:00", "Dentiste"), ev(60_000, "18:00", "Sport")]).is_empty());
+        // trop tard
+        assert!(value_corrections(&[ev(0, "14:00", "Dentiste"), ev(10 * 60_000, "15:00", "Dentiste")]).is_empty());
+        // autre action
+        let other = ("tasks.add".to_string(), json!({"titre": "Dentiste", "debut": "15:00"}), 60_000);
+        assert!(value_corrections(&[ev(0, "14:00", "Dentiste"), other]).is_empty());
+    }
 
     #[test]
     fn subject_is_normalized() {
