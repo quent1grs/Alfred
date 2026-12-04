@@ -248,6 +248,56 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         )
         .tainting(),
     );
+    let h = hud.clone();
+    tools.push(Tool::new(
+        "apprentissage_commencer",
+        "Monsieur veut te montrer une tâche (« regarde-moi faire », « je vais te montrer ») : tu relèves ses gestes sur tout le Mac jusqu'à ce qu'il dise que c'est fini. Réponds seulement « Je regarde. »",
+        json!({"type": "object", "properties": {"but": {"type": "string", "description": "ce qu'il a dit vouloir montrer, s'il l'a dit"}}}),
+        move |v, _| {
+            let h = h.clone();
+            async move {
+                let id = crate::learn::start(v["but"].as_str().unwrap_or_default());
+                if !crate::screen::tell(akastan_link::proto::ToClient::Learn { on: true }) {
+                    crate::learn::stop();
+                    return json!({"erreur": "aucun appareil relié"});
+                }
+                // signalé tant que ça dure
+                let _ = h.send(HudCommand::Show(Card::new("apprentissage", CardKind::Info, "Je vous regarde").meta("dites « c'est fini »")));
+                let h2 = h.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20 * 60)).await;
+                    if crate::learn::expire(id) {
+                        crate::screen::tell(akastan_link::proto::ToClient::Learn { on: false });
+                        let _ = h2.send(HudCommand::Remove("apprentissage".into()));
+                    }
+                });
+                json!({"ok": true, "a_dire": "Je regarde."})
+            }
+        },
+    ));
+    let h = hud.clone();
+    tools.push(
+        Tool::new(
+            "apprentissage_terminer",
+            "Monsieur a fini de te montrer (« c'est fini », « voilà »). Renvoie ses gestes. Déduis-en l'intention (pas les clics), le déclencheur, les valeurs qui changeront la prochaine fois et d'où elles viennent, les conditions. Dis-lui en une phrase ce que tu as compris, pose au plus deux questions sur ce qui reste flou (le reste attendra), puis enregistre avec savoir_faire__enregistrer.",
+            json!({"type": "object", "properties": {}}),
+            move |_, _| {
+                let h = h.clone();
+                async move {
+                    crate::screen::tell(akastan_link::proto::ToClient::Learn { on: false });
+                    let _ = h.send(HudCommand::Remove("apprentissage".into()));
+                    // derniers gestes en route
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    match crate::learn::stop() {
+                        Some((but, gestes, secs)) if !gestes.is_empty() => json!({"but_annonce": but, "duree_s": secs, "gestes": gestes.join("\n")}),
+                        Some(_) => json!({"erreur": "aucun geste relevé (l'Accessibilité est-elle autorisée pour Akastan ?)"}),
+                        None => json!({"erreur": "aucune démonstration en cours"}),
+                    }
+                }
+            },
+        )
+        .tainting(),
+    );
     tools.push(Tool::new(
         "hud_voir",
         "Ce que Monsieur a en ce moment sur son écran (HUD) : cartes et surfaces avec leur contenu. Sers-t'en quand il parle de ce qu'il voit (« la deuxième ligne », « ce chiffre-là », « et celle-ci ? »), sans le lui décrire.",

@@ -17,6 +17,7 @@ mod code_mode;
 mod devices;
 mod engine;
 mod fastpath;
+mod learn;
 mod text;
 mod files;
 mod widgets;

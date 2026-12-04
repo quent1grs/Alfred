@@ -48,6 +48,9 @@ pub enum ToCore {
     /// Réponse à [`ToClient::ReadScreen`] : ce qui est au premier plan sur l'appareil (app, fenêtre, sélection,
     /// adresse de la page, texte d'un PDF…), ou une erreur (autorisation refusée…).
     Screen { id: u64, context: Result<serde_json::Value, String> },
+    /// Mode apprentissage : gestes de Monsieur relevés depuis le dernier envoi (app, fenêtre, cible
+    /// d'accessibilité, texte saisi hors champs secrets).
+    Learned { steps: Vec<serde_json::Value> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -135,6 +138,8 @@ pub enum ToClient {
     Reply { id: u64, result: Result<Response, String> },
     /// Alfred, pendant une conversation, a besoin de ce que Monsieur regarde : lecture unique, à la demande.
     ReadScreen { id: u64 },
+    /// Mode apprentissage (« regarde-moi faire ») : relever les gestes de Monsieur sur tout le Mac, ou arrêter.
+    Learn { on: bool },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

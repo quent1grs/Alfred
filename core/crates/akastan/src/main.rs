@@ -7,6 +7,7 @@
 //! - `akastan --demo` / `--settings`.
 
 mod device;
+mod learn;
 mod screen_read;
 
 use std::sync::Arc;

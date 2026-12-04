@@ -870,6 +870,9 @@ impl Engine {
             registry.register(a)?;
         }
         registry.register(akastan_core::blocks::search_action(db.clone()))?;
+        for a in crate::learn::actions(db.clone()) {
+            registry.register(a)?;
+        }
         let autonomous = settings.read().await.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect();
         registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone(), autonomous))?;
         let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
@@ -1621,6 +1624,7 @@ impl Engine {
         if let Some(st) = self.db.kv_get("style_ecriture").await.ok().flatten().and_then(|v| v["texte"].as_str().map(str::to_string)) {
             b.push_str(&format!("\nSon style d'écriture (pour les brouillons) : {st}"));
         }
+        b.push_str(&crate::learn::prompt(&self.db).await);
         b
     }
 

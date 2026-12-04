@@ -268,6 +268,8 @@ impl Device {
         });
         tracing::info!("liaison avec le noyau établie");
         let eyes = tokio::spawn(eyes(self.remote.clone(), self.conversation.subscribe()));
+        // mode apprentissage en cours : drapeau d'arrêt du relevé
+        let mut learning: Option<Arc<AtomicBool>> = None;
         loop {
             match transport::recv::<ToClient>(&mut recv).await {
                 Ok(Some(ToClient::Hud(cmd))) => {
@@ -290,6 +292,19 @@ impl Device {
                     }
                     self.remote.resolve(id, result);
                 }
+                Ok(Some(ToClient::Learn { on })) => {
+                    if let Some(old) = learning.take() {
+                        old.store(true, Ordering::Relaxed);
+                    }
+                    if on {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        learning = Some(stop.clone());
+                        let remote = self.remote.clone();
+                        tokio::task::spawn_blocking(move || crate::learn::record(stop, |steps| {
+                            remote.send(ToCore::Learned { steps });
+                        }));
+                    }
+                }
                 Ok(Some(ToClient::ReadScreen { id })) => {
                     // lecture complète (texte du PDF compris), à la demande d'Alfred
                     let remote = self.remote.clone();
@@ -308,6 +323,9 @@ impl Device {
         }
         writer.abort();
         eyes.abort();
+        if let Some(l) = learning {
+            l.store(true, Ordering::Relaxed);
+        }
         if let Some(v) = voice {
             v.abort();
         }

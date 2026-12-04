@@ -26,6 +26,11 @@ pub fn set_asker(f: Ask) {
     let _ = ASK.set(f);
 }
 
+/// Message pour l'appareil où se trouve Monsieur (mode apprentissage…) ; `false` si aucun appareil relié.
+pub fn tell(msg: akastan_link::proto::ToClient) -> bool {
+    ASK.get().map(|ask| ask(msg)).is_some()
+}
+
 /// Demande à l'appareil ce que Monsieur regarde (une lecture, 8 s au plus).
 pub async fn read_user_screen() -> Result<Value, String> {
     let ask = ASK.get().ok_or("aucun appareil relié")?;
