@@ -107,7 +107,7 @@ et pose des questions quand il ne sait pas.
 | 8.2 | ✅ (agenda, rappels, contacts, Accessibilité : fenêtre de macOS ; accès complet au disque, sans fenêtre possible : le bon panneau s'ouvre seul) Accès système demandés par la fenêtre de macOS au moment utile, jamais un renvoi vers les réglages | aucun réglage à aller chercher |
 | 8.3 | ✅ (décidé le 04/12) Pas de client OAuth : comptes personnels (mot de passe d'application, clés du compte de Monsieur), comme aujourd'hui | — |
 | 8.4 | ✅ (assistant et Réglages > Cerveau) Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
-| 8.5 | Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |
+| 8.5 | ⏸ Mis de côté pour plus tard (décidé le 04/12) — Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |
 
 ## Phase 9 — Modèles
 
