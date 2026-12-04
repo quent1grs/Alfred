@@ -6,7 +6,8 @@
 //!
 //! Un seul expéditeur écouté, **rien avant la phrase secrète** (la même qu'au téléphone ; 3 essais, puis silence
 //! pendant une heure), conversation refermée après 30 min sans message. En absence, une action qui attend son
-//! accord lui est signalée par écrit, sans détail avant la phrase.
+//! accord lui est signalée par écrit, sans détail avant la phrase. De même, une question en suspens sur un
+//! savoir-faire (phase 6.4) : une par jour au plus, hors heures calmes, sans détail avant la phrase.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -81,6 +82,25 @@ pub async fn run(engine: Arc<Engine>) {
             }
             notified = ids;
         }
+        // en absence : une question en suspens sur un savoir-faire, une par jour, hors heures calmes
+        if !engine.presence.is_home()
+            && convo.question.is_none()
+            && let Some(q) = question_due(&engine).await
+        {
+            let text = match convo.session.as_mut() {
+                Some((s, _)) if convo.check.unlocked => {
+                    s.note(&ask_note(&q)).await;
+                    format!("Une question, Monsieur, quand vous aurez un instant : {}", q.split_once(" : ").map_or(q.as_str(), |(_, x)| x))
+                }
+                _ => {
+                    convo.question = Some(q);
+                    "Monsieur, j'ai une question pour vous quand vous aurez un instant. Votre phrase convenue, je vous prie.".to_string()
+                }
+            };
+            if let Err(e) = l.send(&text).await {
+                tracing::warn!(canal = LABEL, erreur = %e, "question par écrit");
+            }
+        }
         for m in msgs {
             if let Some(reply) = convo.handle(&engine, &m).await
                 && let Err(e) = l.send(&reply).await
@@ -100,6 +120,33 @@ struct Convo {
     last: Option<Instant>,
     /// Alfred vient de proposer une action en attente : « oui » / « non » y répondent.
     proposed: bool,
+    /// Question annoncée, posée après la phrase secrète.
+    question: Option<String>,
+}
+
+/// Une question en suspens à poser aujourd'hui (hors heures calmes et « Ne pas déranger », une par jour au plus,
+/// aucune décision en attente) ; elle est comptée comme posée.
+async fn question_due(engine: &Engine) -> Option<String> {
+    let s = engine.settings.read().await.clone();
+    let now = chrono::Utc::now();
+    let local = now.with_timezone(&s.tz());
+    let h = chrono::Timelike::hour(&local) as u8;
+    let (qs, qe) = (s.general.quiet_start, s.general.quiet_end);
+    let quiet = if qs > qe { h >= qs || h < qe } else { h >= qs && h < qe };
+    if quiet || s.alarms.silenced(now) || engine.actions.pending().await.map(|p| !p.is_empty()).unwrap_or(true) {
+        return None;
+    }
+    let today = local.format("%Y-%m-%d").to_string();
+    if engine.db.kv_get("question_ecrit").await.ok().flatten().and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some(today.as_str()) {
+        return None;
+    }
+    let q = crate::learn::questions(&engine.db).await.into_iter().next()?;
+    let _ = engine.db.kv_set("question_ecrit", &serde_json::json!(today)).await;
+    Some(q)
+}
+
+fn ask_note(q: &str) -> String {
+    format!("[Consigne d'Akastan] Tu viens de lui poser par écrit cette question sur un savoir-faire : « {q} ». Sa réponse suit : enregistre-la avec savoir_faire__enregistrer (et retire la question).")
 }
 
 impl Convo {
@@ -125,7 +172,15 @@ impl Convo {
             };
             return match self.check.hear(msg, secret.expose()) {
                 Unlock::Ok => match engine.open_text_session(LABEL).await {
-                    Ok(s) => {
+                    Ok(mut s) => {
+                        // une question annoncée, s'il n'y a pas de décision en attente
+                        if let Some(q) = self.question.take()
+                            && engine.actions.pending().await.map(|p| p.is_empty()).unwrap_or(false)
+                        {
+                            s.0.note(&ask_note(&q)).await;
+                            self.session = Some(s);
+                            return Some(format!("Ma question, Monsieur : {}", q.split_once(" : ").map_or(q.as_str(), |(_, x)| x)));
+                        }
                         self.session = Some(s);
                         // une décision attendait : elle d'abord
                         match engine.actions.pending().await {

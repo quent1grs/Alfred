@@ -14,6 +14,7 @@ mod alfred;
 mod browser;
 mod call;
 mod code_mode;
+mod corrections;
 mod devices;
 mod engine;
 mod fastpath;

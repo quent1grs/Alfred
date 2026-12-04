@@ -226,6 +226,15 @@ async fn all(db: &Db) -> serde_json::Map<String, Value> {
     db.kv_get(KEY).await.ok().flatten().and_then(|v| v.as_object().cloned()).unwrap_or_default()
 }
 
+/// Questions en suspens sur les savoir-faire (« nom : question »), pour les poser par écrit en absence.
+pub async fn questions(db: &Db) -> Vec<String> {
+    all(db)
+        .await
+        .iter()
+        .flat_map(|(k, v)| v["questions"].as_array().into_iter().flatten().filter_map(Value::as_str).map(move |q| format!("{k} : {q}")).collect::<Vec<_>>())
+        .collect()
+}
+
 /// Ce qu'Alfred sait faire, pour ses connaissances de début de conversation, avec les questions en suspens.
 pub async fn prompt(db: &Db) -> String {
     let skills = all(db).await;

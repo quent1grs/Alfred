@@ -834,7 +834,7 @@ impl Engine {
         registry.register(crate::phone::schedule_action(phone.clone(), settings_path.clone()))?;
         for c in &connectors {
             for a in c.clone().actions() {
-                registry.register(a)?;
+                registry.register(crate::corrections::watch_drafts(a, &db))?;
             }
         }
         let alarms = crate::alarms::Alarms::new(reminders.clone(), hud.clone(), settings.clone(), settings_path.clone());
@@ -1613,6 +1613,7 @@ impl Engine {
                     match llm {
                         Some(llm) => {
                             self.night_extras(llm.as_ref(), &today).await;
+                            crate::corrections::nightly(&self.db, &self.actions, llm.as_ref()).await;
                             let learned = crate::learn::digest(&self.db, llm.as_ref(), &today).await;
                             if learned > 0 {
                                 self.add_learned_days(learned).await;
@@ -1641,6 +1642,7 @@ impl Engine {
         }
         b.push_str(&crate::learn::prompt(&self.db).await);
         b.push_str(&crate::learn::habits(&self.db).await);
+        b.push_str(&crate::corrections::prompt(&self.db).await);
         if let Some(r) = self.db.kv_get("refus").await.ok().flatten().and_then(|v| v.as_array().cloned()).filter(|r| !r.is_empty()) {
             let items: Vec<String> = r.iter().rev().take(10).filter_map(|x| Some(format!("{} ({})", x["action"].as_str()?, x["le"].as_str().unwrap_or_default()))).collect();
             b.push_str(&format!("\nCe qu'il a refusé récemment (leçons : ne le repropose pas de la même façon, comprends pourquoi) : {}", items.join(" ; ")));
