@@ -336,6 +336,17 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         json!({"type": "object", "properties": {}}),
         |_, _| async { json!({"a_l_ecran": crate::screen::contents()}) },
     ));
+    tools.push(Tool::new(
+        "hud_verifier",
+        "Vérifie la disposition de ce que tu viens d'afficher, sans image : place et taille de chaque carte, et problèmes repérés (dépasse de l'écran, chevauchement, trop petite, texte probablement coupé). Après une carte composée ou chargée ; corrige en silence ce qui est signalé (moins de texte, autre zone, autre taille).",
+        json!({"type": "object", "properties": {}}),
+        |_, _| async {
+            match crate::screen::ask_device(|id| akastan_link::proto::ToClient::HudLayout { id }, 3).await {
+                Ok(report) => crate::screen::check_layout(&report, &crate::screen::contents()),
+                Err(e) => json!({"erreur": e}),
+            }
+        },
+    ));
     let h = hud.clone();
     tools.push(Tool::new(
         "hud_afficher",

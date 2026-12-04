@@ -9,6 +9,7 @@ mod cards;
 mod chart;
 mod confirm_view;
 mod hud_view;
+pub mod layout;
 pub mod idle;
 mod native;
 mod onboarding;
@@ -233,11 +234,16 @@ impl Ui {
         }
         self.tracking = !hits.borrow().is_empty();
         let rects: Vec<Bounds<gpui_kit::Pixels>> = hits.borrow().iter().map(|(_, b)| *b).collect();
+        layout::set_cards(hits.borrow().iter().map(|(id, b)| (id.clone(), layout::rect(*b))).collect());
         let _ = self._hud.update(cx, |_, window, _| native::track(window, &rects, hold));
     }
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
     fn tick(&mut self, cx: &mut App) {
+        // relevé de la disposition (écran du HUD, fenêtres des surfaces), lu par le noyau à la demande
+        let screen = self._hud.update(cx, |_, window, _| layout::rect(window.bounds())).unwrap_or_default();
+        let windows = self.surface_windows.iter().filter_map(|(id, (w, _))| w.update(cx, |_, window, _| (id.clone(), layout::rect(window.bounds()))).ok()).collect();
+        layout::set_frame(screen, windows);
         if tiles::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.hud_view.update(cx, |_, cx| cx.notify());
             for (w, _) in self.surface_windows.values() {

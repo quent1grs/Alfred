@@ -140,6 +140,8 @@ pub enum ToClient {
     Reply { id: u64, result: Result<Response, String> },
     /// Alfred, pendant une conversation, a besoin de ce que Monsieur regarde : lecture unique, à la demande.
     ReadScreen { id: u64 },
+    /// Où sont les cartes du HUD (cadres en points, écran) : réponse par [`ToCore::Screen`] du même `id`.
+    HudLayout { id: u64 },
     /// Mode apprentissage (« regarde-moi faire ») : relever les gestes de Monsieur sur tout le Mac, ou arrêter.
     Learn { on: bool },
     /// Geste d'Alfred dans une app du Mac (savoir-faire refait) : `geste` = « lire », « cliquer » ou « saisir »,

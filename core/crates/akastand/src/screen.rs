@@ -219,6 +219,66 @@ pub fn contents() -> Value {
     Value::Array(out)
 }
 
+/// Vérifie la disposition du HUD sans image (phase 2.5) : cadres relevés par le client (`report`) et texte de
+/// chaque élément (`contents`). Signale ce qui sort de l'écran, se chevauche, est trop petit ou trop haut, et le
+/// texte probablement coupé (estimé : environ 7,5 × 18 points par caractère).
+pub fn check_layout(report: &Value, contents: &Value) -> Value {
+    let (sw, sh) = (report["ecran"]["largeur"].as_f64().unwrap_or(0.0), report["ecran"]["hauteur"].as_f64().unwrap_or(0.0));
+    let text_len = |id: &str| {
+        contents.as_array().into_iter().flatten().find(|c| c["id"] == id).map_or(0, |c| c["titre"].as_str().unwrap_or_default().chars().count() + c["contenu"].as_str().unwrap_or_default().chars().count())
+    };
+    let els: Vec<(String, [f64; 4])> = report["elements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some((e["id"].as_str()?.to_string(), [e["x"].as_f64()?, e["y"].as_f64()?, e["largeur"].as_f64()?, e["hauteur"].as_f64()?])))
+        .collect();
+    let mut issues = Vec::new();
+    for (id, [x, y, w, h]) in &els {
+        let mut sides = Vec::new();
+        if sw > 0.0 {
+            if *x < -2.0 {
+                sides.push("gauche");
+            }
+            if x + w > sw + 2.0 {
+                sides.push("droit");
+            }
+        }
+        if sh > 0.0 {
+            if *y < -2.0 {
+                sides.push("haut");
+            }
+            if y + h > sh + 2.0 {
+                sides.push("bas");
+            }
+        }
+        if !sides.is_empty() {
+            issues.push(format!("{id} : dépasse de l'écran (bord {})", sides.join(", ")));
+        }
+        if *w < 100.0 || *h < 28.0 {
+            issues.push(format!("{id} : trop petite ({w:.0} × {h:.0} points)"));
+        }
+        if sh > 0.0 && *h > 0.85 * sh {
+            issues.push(format!("{id} : presque toute la hauteur de l'écran ({h:.0} points sur {sh:.0})"));
+        }
+        let capacity = ((w - 32.0).max(0.0) / 7.5) * ((h - 40.0).max(0.0) / 18.0);
+        let n = text_len(id) as f64;
+        if n > 40.0 && n > capacity * 1.1 {
+            issues.push(format!("{id} : texte probablement coupé ou trop serré ({n:.0} caractères pour la place d'environ {capacity:.0})"));
+        }
+    }
+    for (i, (a, [ax, ay, aw, ah])) in els.iter().enumerate() {
+        for (b, [bx, by, bw, bh]) in &els[i + 1..] {
+            let ix = (ax + aw).min(bx + bw) - ax.max(*bx);
+            let iy = (ay + ah).min(by + bh) - ay.max(*by);
+            if ix > 0.0 && iy > 0.0 && ix * iy > 0.15 * (aw * ah).min(bw * bh) {
+                issues.push(format!("{a} et {b} se chevauchent"));
+            }
+        }
+    }
+    json!({"ecran": report["ecran"], "elements": report["elements"], "problemes": issues})
+}
+
 /// Clés sans texte pour Monsieur (structure, liens, géométrie).
 const SKIP: &[&str] = &["id", "child", "children", "action", "url", "component", "variant", "shapes", "route", "height", "width", "zoom", "points", "threshold", "template", "at", "center", "kind", "emphasis", "c", "v"];
 
@@ -250,6 +310,27 @@ fn join(words: Vec<String>) -> String {
     let mut seen = std::collections::HashSet::new();
     let text = words.into_iter().filter(|w| seen.insert(w.clone())).collect::<Vec<_>>().join(" · ");
     text.chars().take(500).collect()
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use serde_json::json;
+
+    #[test]
+    fn finds_offscreen_overlap_and_crowded_text() {
+        let report = json!({"ecran": {"largeur": 1440.0, "hauteur": 900.0}, "elements": [
+            {"id": "meteo", "x": 1300.0, "y": 20.0, "largeur": 300.0, "hauteur": 120.0},
+            {"id": "agenda", "x": 1250.0, "y": 60.0, "largeur": 180.0, "hauteur": 200.0},
+            {"id": "solde", "x": 20.0, "y": 20.0, "largeur": 300.0, "hauteur": 60.0},
+            {"id": "ok", "x": 20.0, "y": 400.0, "largeur": 360.0, "hauteur": 200.0}
+        ]});
+        let contents = json!([{"id": "solde", "titre": "Solde", "contenu": "x".repeat(300)}, {"id": "ok", "titre": "Bien", "contenu": "court"}]);
+        let p: Vec<String> = serde_json::from_value(super::check_layout(&report, &contents)["problemes"].clone()).unwrap();
+        assert!(p.iter().any(|x| x.starts_with("meteo : dépasse") && x.contains("droit")), "{p:?}");
+        assert!(p.iter().any(|x| x == "meteo et agenda se chevauchent"), "{p:?}");
+        assert!(p.iter().any(|x| x.starts_with("solde : texte probablement coupé")), "{p:?}");
+        assert!(!p.iter().any(|x| x.starts_with("ok")), "{p:?}");
+    }
 }
 
 #[cfg(test)]

@@ -319,6 +319,9 @@ impl Device {
                     let remote = self.remote.clone();
                     tokio::task::spawn_blocking(move || remote.send(ToCore::Screen { id, context: crate::screen_read::read() }));
                 }
+                Ok(Some(ToClient::HudLayout { id })) => {
+                    self.remote.send(ToCore::Screen { id, context: Ok(akastan_ui::layout::report()) });
+                }
                 Ok(Some(_)) => {}
                 Ok(None) => {
                     tracing::warn!(raison = ?conn.close_reason(), "liaison fermée par le noyau");

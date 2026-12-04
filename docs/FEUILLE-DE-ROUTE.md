@@ -46,7 +46,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 | 2.2 | ✅ Coup d'œil toutes les 2 s pendant qu'Alfred est éveillé (app, fenêtre, page, sélection), joint à la phrase de Monsieur quand il change ; texte entier (PDF) par `ecran_lire` ; plus de carte « Écran lu » (décidé le 04/12) | « ça » désigne ce qu'il a devant lui, sans appel d'outil |
 | 2.3 | ✅ (code ; essai réel à faire) `calendar.ajouter` (EventKit), sans carte, Alfred dit « Événement ajouté » — Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, aucune carte |
 | 2.4 | ✅ outil `hud_voir` — **Il voit son propre HUD, en contenu** : le noyau garde le contenu de chaque surface affichée (texte, chiffres, lieu, résultats), pas seulement sa place ; Alfred sait ce que Monsieur a sous les yeux sans le décrire | « la deuxième ligne, c'est quoi ? » trouve la bonne réponse |
-| 2.5 | **Il voit son propre HUD, en image**, sur demande ou pour vérifier une carte qu'il vient de composer : le client capture seulement ses propres fenêtres, réduites, et les envoie au noyau ; rien en continu | Alfred repère lui-même une carte illisible ou mal placée |
+| 2.5 | ✅ (code, sans image, décidé le 04/12 : outil `hud_verifier`, cadres relevés par le client, dépassement, chevauchement, taille, texte trop serré ; une image seulement sur demande, plus tard) **Il voit son propre HUD, en image**, sur demande ou pour vérifier une carte qu'il vient de composer : le client capture seulement ses propres fenêtres, réduites, et les envoie au noyau ; rien en continu | Alfred repère lui-même une carte illisible ou mal placée |
 
 ## Phase 3 — Prêt à valider, en confiance
 
