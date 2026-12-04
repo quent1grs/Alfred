@@ -64,8 +64,8 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 | # | Tâche | Terminé quand |
 |---|---|---|
 | 4.1 | ✅ citation vérifiée sans modèle (80 % des mots dans une phrase entendue) — `memoire.noter` cite la phrase de Monsieur qui le justifie, vérifiée sans modèle | aucun souvenir tiré d'un mail ou d'une page |
-| 4.2 | Bloc « style » tiré des mails envoyés (sans noms ni chiffres), horaires préférés des rendez-vous | un brouillon qui sonne comme Monsieur |
-| 4.3 | Premier pas : chaque nuit, au plus 3 propositions tirées des mails, de l'agenda et des fichiers ; les cartes congédiées font baisser les propositions du même genre | une fonction découverte sans l'avoir demandée |
+| 4.2 | ✅ (code) style appris chaque semaine des mails envoyés (modèle de la nuit, sans noms ni chiffres), joint à la mémoire de travail ; horaires préférés : à faire — Bloc « style » tiré des mails envoyés (sans noms ni chiffres), horaires préférés des rendez-vous | un brouillon qui sonne comme Monsieur |
+| 4.3 | ✅ (code) chaque nuit, au plus 3 propositions (mails, factures, relances, tâches) ; une reprise au briefing ; apprentissage des refus : à faire — Premier pas : chaque nuit, au plus 3 propositions tirées des mails, de l'agenda et des fichiers ; les cartes congédiées font baisser les propositions du même genre | une fonction découverte sans l'avoir demandée |
 
 ## Phase 5 — Le navigateur du noyau
 
