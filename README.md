@@ -13,7 +13,7 @@ Linux) et un **client** sur chaque appareil (`akastan`, macOS, Windows, Linux), 
 
 macOS d'abord ; Windows et Linux compilés par l'intégration continue.
 
-Code, commandes et organisation : [`core/README.md`](core/README.md). Plan et état : [`docs/PLAN-RUST.md`](docs/PLAN-RUST.md).
+Code, commandes et organisation : [`core/README.md`](core/README.md). Vision : [`docs/VISION.md`](docs/VISION.md). Feuille de route : [`docs/FEUILLE-DE-ROUTE.md`](docs/FEUILLE-DE-ROUTE.md). Plan et état : [`docs/PLAN-RUST.md`](docs/PLAN-RUST.md).
 Audit de sécurité : [`docs/AUDIT.md`](docs/AUDIT.md).
 
 La version Python d'origine (FastAPI + Next.js) est conservée dans l'historique git (commit `3c7f749`).

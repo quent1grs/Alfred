@@ -124,12 +124,18 @@ impl Pipeline {
             .await
     }
 
-    /// Pendant les heures calmes, un NOTIFY devient DASHBOARD ; un CALL passe.
+    /// Pendant les heures calmes, un NOTIFY devient DASHBOARD et un CALL devient NOTIFY : personne n'est réveillé
+    /// la nuit pour une alerte (découvert, mail, veille), qui attend le retour ou le débrief. Les alarmes et les
+    /// appels demandés par Monsieur ne passent pas par ici et sonnent toujours.
     pub fn quiet_hours(&self, level: Level, now: DateTime<Utc>) -> Level {
         let (start, end) = self.quiet;
         let h = now.with_timezone(&self.tz).hour() as u8;
         let quiet = if start > end { h >= start || h < end } else { h >= start && h < end };
-        if quiet && level == Level::Notify { Level::Dashboard } else { level }
+        match level {
+            Level::Notify if quiet => Level::Dashboard,
+            Level::Call if quiet => Level::Notify,
+            l => l,
+        }
     }
 }
 
@@ -196,7 +202,9 @@ mod tests {
         let (p, _) = pipeline(true, (23, 7));
         let night = Utc.with_ymd_and_hms(2026, 11, 26, 23, 30, 0).unwrap(); // 0 h 30 à Paris
         assert_eq!(p.quiet_hours(Level::Notify, night), Level::Dashboard);
-        assert_eq!(p.quiet_hours(Level::Call, night), Level::Call);
+        assert_eq!(p.quiet_hours(Level::Call, night), Level::Notify); // jamais réveillé par une alerte
+        let noon_call = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
+        assert_eq!(p.quiet_hours(Level::Call, noon_call), Level::Call);
         let noon = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
         assert_eq!(p.quiet_hours(Level::Notify, noon), Level::Notify);
         // Vigile hors ligne : DASHBOARD, jamais de dérangement

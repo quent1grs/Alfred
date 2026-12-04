@@ -806,6 +806,7 @@ impl Engine {
         let phone = Arc::new(crate::phone::Phone::new(settings.clone(), vault.clone(), db.clone()));
         let mut registry = Registry::default();
         registry.register(crate::phone::request_action(phone.clone()))?;
+        registry.register(crate::phone::schedule_action(phone.clone(), settings_path.clone()))?;
         for c in &connectors {
             for a in c.clone().actions() {
                 registry.register(a)?;
@@ -994,6 +995,12 @@ impl Engine {
         // débrief téléphonique
         let me = self.clone();
         tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
+        let me = self.clone();
+        tokio::spawn(async move {
+            if me.settings.read().await.general.keep_awake_on_ac {
+                keep_awake_on_ac();
+            }
+        });
     }
 
     /// Passe des événements au pipeline, en réveillant Ollama si le Vigile doit trier.
@@ -1166,6 +1173,11 @@ impl Engine {
     async fn run_watch(self: Arc<Self>, w: crate::watches::Watch) {
         let s = self.settings.read().await.clone();
         let tz = s.tz();
+        if w.schedule.too_late(w.next_at, Utc::now()) {
+            tracing::info!(veille = %&w.id[..8], prevu = %w.next_at.with_timezone(&tz).format("%d/%m %H:%M"), "veille : passage manqué (Mac en veille ?), sauté");
+            let _ = self.watches.done(&w, None, tz).await;
+            return;
+        }
         if !self.watches.take_run(tz).await.unwrap_or(false) {
             tracing::warn!("veilles : {} passages aujourd'hui, les suivants attendent demain", crate::watches::MAX_RUNS_PER_DAY);
             let _ = self.watches.done(&w, None, tz).await;
@@ -1308,19 +1320,24 @@ impl Engine {
                 let s = self.settings.read().await;
                 (s.general.briefing_time.clone(), s.tz())
             };
-            if time.is_empty() {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
-                continue;
+            let at = if time.is_empty() { None } else { next_daily(&time, tz, Utc::now()).ok() };
+            let wait = at.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.phone.schedule_changed.notified() => continue,
             }
-            let Ok(at) = next_daily(&time, tz, Utc::now()) else { return };
-            tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
-            if !self.presence.is_home() {
-                continue;
+            let Some(at) = at else { continue };
+            let now = Utc::now();
+            if now < at {
+                continue; // réveil d'attente (au plus une heure) : on recalcule
+            }
+            if now - at > chrono::Duration::minutes(90) || !self.presence.is_home() {
+                continue; // Mac en veille à l'heure dite, ou Monsieur absent
             }
             let ctx = self.snapshot().await;
             if let Some(h) = self.home.lock().await.as_ref() {
                 let _ = h.send(HomeCommand::Ask(format!(
-                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda, finances, le reste. Montre l'agenda et la météo sur le HUD. Données : {ctx}"
+                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda, finances, le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
                 )));
             }
         }
@@ -1620,6 +1637,7 @@ impl Engine {
                     self.web.set_engines(s.search.engines.clone());
                     self.maps.configure(s.maps.clone(), self.vault.get(names::NAVITIA_API_KEY));
                     *self.settings.write().await = s;
+                    self.phone.schedule_changed.notify_waiters(); // heures du briefing et du débrief
                     if changed {
                         self.mcp_changed().await; // nouveaux outils dès la conversation suivante
                     } else {
@@ -1719,4 +1737,18 @@ mod tests {
         assert!(when(&json!({"quand": future}), tz).is_ok(), "date locale sans fuseau");
         assert!(when(&json!({}), tz).is_err());
     }
+}
+
+/// Le Mac reste éveillé tant qu'il est sur secteur, le temps que vit le noyau : `caffeinate -s` (outil d'Apple,
+/// assertion valable sur secteur seulement ; sur batterie, la veille reprend), lié au processus du noyau par `-w`.
+/// Une seule fois, quel que soit le nombre de profils.
+fn keep_awake_on_ac() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[cfg(target_os = "macos")]
+        match std::process::Command::new("/usr/bin/caffeinate").args(["-s", "-w", &std::process::id().to_string()]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() {
+            Ok(_) => tracing::info!("Mac maintenu éveillé sur secteur (caffeinate -s)"),
+            Err(e) => tracing::warn!(erreur = %e, "caffeinate"),
+        }
+    });
 }

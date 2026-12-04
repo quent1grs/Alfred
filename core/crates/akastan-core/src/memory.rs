@@ -74,7 +74,12 @@ impl Memory {
             .await
     }
 
-    fn cooldown(&self, level: Level) -> Duration {
+    /// Un état qui dure (trésorerie : le même découvert revu à chaque relevé) ne redérange qu'une fois par jour ;
+    /// un événement ponctuel garde les délais ordinaires.
+    fn cooldown(&self, level: Level, topic: &str) -> Duration {
+        if topic.starts_with("bank:treasury") {
+            return Duration::hours(20);
+        }
         if level >= Level::Call { self.cooldowns.call } else { self.cooldowns.notify }
     }
 
@@ -85,7 +90,7 @@ impl Memory {
             return Ok(level);
         }
         let now = now.unwrap_or_else(Utc::now);
-        let cooldown = self.cooldown(level);
+        let cooldown = self.cooldown(level, &alert.topic);
         let (topic, title) = (alert.topic.clone(), alert.title.clone());
         self.db
             .call(move |c| {
@@ -211,7 +216,16 @@ mod tests {
         let t0 = Utc::now();
         assert_eq!(m.gate(&alert(Level::Notify), Some(t0)).await.unwrap(), Level::Notify);
         assert_eq!(m.gate(&alert(Level::Notify), Some(t0 + Duration::minutes(10))).await.unwrap(), Level::Dashboard);
-        assert_eq!(m.gate(&alert(Level::Notify), Some(t0 + Duration::minutes(200))).await.unwrap(), Level::Notify);
+        // trésorerie : le même découvert revu à chaque relevé ne redérange qu'une fois par jour
+        assert_eq!(m.gate(&alert(Level::Notify), Some(t0 + Duration::minutes(200))).await.unwrap(), Level::Dashboard);
+        assert_eq!(m.gate(&alert(Level::Notify), Some(t0 + Duration::hours(21))).await.unwrap(), Level::Notify);
+        let mut call = alert(Level::Call);
+        assert_eq!(m.gate(&call, Some(t0 + Duration::hours(22))).await.unwrap(), Level::Call);
+        assert_eq!(m.gate(&call, Some(t0 + Duration::hours(23))).await.unwrap(), Level::Dashboard);
+        // un sujet ordinaire garde les délais courts
+        call.topic = "gmail:x".into();
+        assert_eq!(m.gate(&call, Some(t0)).await.unwrap(), Level::Call);
+        assert_eq!(m.gate(&call, Some(t0 + Duration::minutes(40))).await.unwrap(), Level::Call);
     }
 
     #[tokio::test]

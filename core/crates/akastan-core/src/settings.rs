@@ -285,7 +285,7 @@ pub struct General {
     pub home_city: String,
     /// Point de départ des trajets (envoyé à OpenStreetMap seulement au calcul d'un trajet ; vide = la ville).
     pub home_address: String,
-    /// Heures calmes : seules les alertes d'appel passent.
+    /// Heures calmes : aucune alerte ne réveille (elles attendent le matin) ; alarmes et appels demandés sonnent.
     pub quiet_start: u8,
     pub quiet_end: u8,
     /// Briefing du matin (« HH:MM », vide = désactivé).
@@ -294,6 +294,9 @@ pub struct General {
     pub away_after_min: u32,
     /// Manifeste de mise à jour signé (HTTPS ; vide = pas de vérification).
     pub update_url: String,
+    /// macOS : le Mac ne se met pas en veille tant qu'il est sur secteur (`caffeinate -s`), pour que briefing,
+    /// débrief, alarmes et veilles arrivent à l'heure. Un peu plus d'énergie ; l'écran s'éteint comme d'habitude.
+    pub keep_awake_on_ac: bool,
 }
 
 impl Default for General {
@@ -308,6 +311,7 @@ impl Default for General {
             briefing_time: "07:30".into(),
             away_after_min: 10,
             update_url: String::new(),
+            keep_awake_on_ac: true,
         }
     }
 }

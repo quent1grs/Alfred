@@ -1,0 +1,124 @@
+# Feuille de route (04/12/2026)
+
+Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](VISION.md)), ce qu'on reprend de Nod
+([`ETUDE-NOD.md`](ETUDE-NOD.md)) et les corrections du 04/12. Historique technique : [`PLAN-RUST.md`](PLAN-RUST.md).
+
+**Règles valables pour toutes les phases**
+
+- **Alfred apprend de Monsieur**, pas l'inverse : il comprend le pourquoi, pas seulement le geste.
+- **Client léger, noyau lourd** : le client écoute, parle, affiche des cartes ; navigateur, modèles, analyse et
+  apprentissage tournent sur le noyau.
+- **L'écran n'est lu qu'à l'appel ou en mode apprentissage**, toujours signalé.
+- **Jamais d'autonomie pour l'argent ni l'irréversible**, quelle que soit la confiance acquise.
+- **Rien sans essai réel** : chaque phase se termine par un essai avec Monsieur, pas seulement par des tests.
+- Les modèles (parole à parole, routeur) viennent en dernier (phase 9).
+
+## Phase 0 — Fiabilité (tout de suite)
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 0.1 | Recompiler et relancer avec les corrections du 04/12 (pas d'appel la nuit pour une alerte, débrief réglable à la voix, passages manqués sautés) | le noyau qui tourne contient ces corrections |
+| 0.2 | ✅ (code) Régler l'heure du débrief ou du briefing retire la veille qui faisait doublon ; reste à le dire une fois à Alfred | un seul débrief à 19 h 30 |
+| 0.3 | ✅ (code) Une alerte de trésorerie par jour et par compte au plus ; reste à vérifier si celle du 04/12 était vraie | plus d'alerte répétée pour le même découvert |
+| 0.4 | ✅ (code) Mac éveillé sur secteur (`caffeinate -s`, réglage Général > Rythme de la journée ; ⚠️ un peu plus d'énergie) | le débrief arrive même Mac fermé sur secteur |
+| 0.5 | 🟡 Outil `horaire.programmer` (débrief, briefing) ; reste à relever les autres demandes sans outil dans les conversations | chaque réglage courant se change à la voix |
+| 0.6 | Noyau lancé comme service depuis `/Applications`, journal dans `~/Library/Logs/akastand.log` | journal lisible après un redémarrage |
+| 0.7 | ✅ Les 8 plantages : fermeture de ggml/Metal en quittant, corrigée par `31cf134` ; aucun depuis | aucun plantage non compris |
+| 0.8 | Essais réels restants : agenda du Mac (EventKit), Scribe en appel, mémoire à la voix | chacun essayé une fois |
+| 0.9 | Commit des corrections, de la vision et du plan | historique à jour |
+
+## Phase 1 — Un Alfred naturel
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 1.1 | Après un accord (« oui », « vas-y »), il agit et répond en deux ou trois mots, sans redire la règle | sur 10 accords, aucune reformulation |
+| 1.2 | Il ne commente plus ce qui s'affiche : il montre sans raconter | aucune description de carte à voix haute |
+| 1.3 | Réponses courtes par défaut, détail sur demande | réplique moyenne mesurée et en baisse |
+| 1.4 | Jeu d'essai de conversations relancé à chaque changement de consignes | les régressions de ton se voient avant Monsieur |
+
+## Phase 2 — Il voit ce que je regarde
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 2.1 | À l'appel (voix ou ⌥ Espace) : texte sélectionné, fenêtre active (accessibilité), page web (Safari, Chrome), PDF (Aperçu) | « résume-moi ça » marche sans copier-coller |
+| 2.2 | Témoin visible pendant toute lecture de l'écran | lecture toujours signalée |
+| 2.3 | Lecture et action enchaînées : « résume ce contrat et note la date de préavis dans mon agenda » | une phrase, une carte Valider |
+| 2.4 | **Il voit son propre HUD, en contenu** : le noyau garde le contenu de chaque surface affichée (texte, chiffres, lieu, résultats), pas seulement sa place ; Alfred sait ce que Monsieur a sous les yeux sans le décrire | « la deuxième ligne, c'est quoi ? » trouve la bonne réponse |
+| 2.5 | **Il voit son propre HUD, en image**, sur demande ou pour vérifier une carte qu'il vient de composer : le client capture seulement ses propres fenêtres, réduites, et les envoie au noyau ; rien en continu | Alfred repère lui-même une carte illisible ou mal placée |
+
+## Phase 3 — Prêt à valider, en confiance
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 3.1 | Une seule carte d'action partout : ce qu'il va faire, Valider / Ignorer, puis elle s'efface | même carte pour mail, agenda, fichiers, SMS |
+| 3.2 | Contrôle « était-ce demandé ? » : règle fixe pour l'irréversible ; juge qui ne lit que les paroles de Monsieur ; contamination gardée en filet | une action demandée part sans carte |
+| 3.3 | Coût visible : coût par échange, par veille, par tâche ; coût estimé à la création d'une veille ; plafond mensuel (tours d'abonnement avec Claude) | coût du mois visible dans Alfred Medic |
+| 3.4 | Mails : factures et demandes importantes repérées, brouillon de réponse prêt | « oui, envoie » suffit |
+| 3.5 | Pièces jointes rangées sur validation | une facture reçue finit à sa place |
+| 3.6 | Boucles ouvertes : mails sans réponse, remboursements attendus, relances proposées | Alfred signale ce qui traîne |
+| 3.7 | Briefing du matin unique (agenda, urgences, anomalie bancaire, facture à payer) et briefing 30 min avant un rendez-vous avec invités | rien d'oublié, une page |
+
+## Phase 4 — Une mémoire sûre, et le premier pas
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 4.1 | `memoire.noter` cite la phrase de Monsieur qui le justifie, vérifiée sans modèle | aucun souvenir tiré d'un mail ou d'une page |
+| 4.2 | Bloc « style » tiré des mails envoyés (sans noms ni chiffres), horaires préférés des rendez-vous | un brouillon qui sonne comme Monsieur |
+| 4.3 | Premier pas : chaque nuit, au plus 3 propositions tirées des mails, de l'agenda et des fichiers ; les cartes congédiées font baisser les propositions du même genre | une fonction découverte sans l'avoir demandée |
+
+## Phase 5 — Le navigateur du noyau
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 5.1 | Chromium sans écran sur le noyau, piloté en Rust (`chromiumoxide`), un profil par personne, réseau local refusé, isolé (conteneur sur Linux) | une page lue et remplie par le noyau |
+| 5.2 | Le modèle voit l'arbre d'accessibilité de la page, une capture réduite seulement en secours | moins de jetons qu'avec le HTML |
+| 5.3 | Coffre : identifiants remplis par le noyau directement dans le champ (`{{identifiant:site}}`), jamais vus par le modèle ; chaque usage journalisé ; codes SMS ou mail remplis de même ; ⚠️ pas de carte bancaire stockée au début | connexion à un site sans que le modèle voie le mot de passe |
+| 5.4 | Sur le client : une carte montre l'étape en cours et le résultat, rien d'autre | client inchangé en charge |
+
+## Phase 6 — Il apprend : observer, comprendre, demander
+
+Il ne recopie pas des gestes : il comprend **ce que Monsieur cherche à obtenir**, ce qui change d'une fois à l'autre,
+et pose des questions quand il ne sait pas.
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 6.1 | **Mode apprentissage** (déclenché et signalé) : le client relève adresse, clics et saisies avec leur cible d'accessibilité (jamais un mot de passe), une capture réduite toutes les 2 s ; quelques Ko par seconde, rien hors de ce mode | une démonstration enregistrée sans ralentir le Mac |
+| 6.2 | **Comprendre le contexte** : le noyau relie la démonstration à ce qu'il sait (mail qui l'a déclenchée, agenda, mémoire, fois précédentes) et en tire l'**intention** (« déclarer les revenus du mois »), les **variables** (montant, date, destinataire et d'où elles viennent), les **conditions** (« seulement si la facture dépasse 100 € »), les **préférences** implicites | la procédure s'écrit en intention, pas en clics |
+| 6.3 | **Savoir-faire réutilisable** : une procédure paramétrée, rejouée dans le navigateur du noyau avec les valeurs du jour, réparée quand un site change (première version réparée sur Valider) ; elle s'adapte à un cas voisin au lieu d'échouer | une tâche apprise une fois, refaite le mois suivant avec d'autres valeurs |
+| 6.4 | **Il demande quand il doute** : après une démonstration (« le montant change-t-il chaque mois ? »), devant un cas nouveau, ou quand deux souvenirs se contredisent. Les questions sont regroupées et posées au bon moment : à voix haute pendant une pause de Monsieur, sinon en carte, sinon par écrit en absence ; jamais pendant les heures calmes ; quelques questions par jour au plus | une question utile posée au bon moment, aucune la nuit |
+| 6.5 | **Apprendre des corrections** : chaque brouillon modifié, carte refusée ou valeur corrigée sert de leçon (écart entre ce qu'il a proposé et ce que Monsieur a gardé) | la même correction n'est plus à refaire |
+| 6.6 | **Autonomie progressive** : validations sans modification comptées par savoir-faire ; après 3 ou 4, il propose de le faire seul ; révocable en un clic ; jamais pour l'argent ni l'irréversible | une première tâche déléguée |
+
+## Phase 7 — Joignable partout
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 7.1 | Canal texte porté par le noyau : iMessage d'abord (⚠️ accès complet au disque pour lire les messages reçus), Telegram en option (⚠️ pas de chiffrement de bout en bout) ; WhatsApp écarté (API réservée aux entreprises) | Alfred répond par écrit, phrase secrète d'abord |
+| 7.2 | Les questions de la phase 6.4 et les cartes Valider passent aussi par ce canal en absence | une validation faite depuis le téléphone |
+
+## Phase 8 — Installation en 60 secondes
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 8.1 | Trancher : outil personnel ou produit | décision écrite dans `VISION.md` |
+| 8.2 | Accès système en une popup chacun, demandés au moment utile | aucun réglage à aller chercher |
+| 8.3 | « Se connecter avec… » (OAuth) pour mails et banque ; jetons sur l'appareil, relais sans stockage (en Rust) | aucune clé collée |
+| 8.4 | Préréglage OpenRouter dans l'assistant de démarrage | des dizaines de modèles sans configuration |
+| 8.5 | Si produit : compte Apple ou Google, clés incluses, prix unique | un inconnu parle à Alfred en moins de 60 s |
+
+## Phase 9 — Modèles
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 9.1 | Façade parole à parole | latence et naturel meilleurs que la chaîne actuelle, mesurés |
+| 9.2 | Routeur derrière : raisonnement et outils, tri local, lecture d'écran, apprentissage | chaque tâche part vers le bon modèle |
+| 9.3 | À vérifier avant : appels d'outils, voix d'Alfred gardée, ⚠️ audio qui quitte le Mac si le modèle est hébergé | choix écrit avec ses coûts |
+| 9.4 | Détecteur dédié du mot « Alfred » | 1 ms au lieu de 100 ms par phrase |
+
+## Plus tard
+
+- D'agent à agent : dentiste, banque, compagnie aérienne, amis.
+- Mesure de la mémoire sur un jeu d'essai public (LongMemEval).
+- Connexion par abonnement ChatGPT (conditions à vérifier).
+- Windows et Linux (intégration continue en pause depuis le 28/11).
+- Transports en commun (Navitia, clé requise) ; webhooks GitHub (adresse publique requise).
