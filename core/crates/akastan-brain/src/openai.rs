@@ -1,6 +1,10 @@
 //! Fournisseur compatible OpenAI (`/chat/completions` en flux) : Eden AI, Mistral, OpenRouter, LM Studio,
 //! et Ollama par son point d'entrée `/v1`. La boucle d'outils tourne ici.
 
+/// Plafond de réponse demandé au fournisseur : sans lui, certaines passerelles (OpenRouter…) réservent le maximum
+/// du modèle (128 000 jetons) sur le solde et refusent la requête (HTTP 402).
+const MAX_TOKENS: u32 = 4096;
+
 use std::time::Duration;
 
 use akastan_core::llm::{Message, ToolCall};
@@ -65,7 +69,7 @@ impl OpenAiSession {
             })
             .collect();
         let tools: Vec<Value> = self.tools.specs().into_iter().map(|t| json!({"type": "function", "function": t})).collect();
-        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, "temperature": 0.7});
+        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, "temperature": 0.7, "max_tokens": MAX_TOKENS});
         if !tools.is_empty() {
             b["tools"] = json!(tools);
         }

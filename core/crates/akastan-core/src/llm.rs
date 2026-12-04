@@ -241,7 +241,8 @@ impl Backend for OpenAiCompatible {
                 o
             })
             .collect();
-        let mut body = json!({"model": model, "messages": messages});
+        // plafond explicite : sans lui, certaines passerelles réservent 128 000 jetons sur le solde (HTTP 402)
+        let mut body = json!({"model": model, "messages": messages, "max_tokens": 4096});
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
         }
