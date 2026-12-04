@@ -73,6 +73,16 @@ impl Schedule {
         !matches!(self, Self::Every { .. }) && now - due > LATE_SKIP
     }
 
+    /// Passages par mois (pour estimer le coût d'une veille), plafonnés par la limite quotidienne.
+    pub fn runs_per_month(&self) -> f64 {
+        match self {
+            Self::Every { minutes } => (24.0 * 60.0 / f64::from((*minutes).max(1))).min(MAX_RUNS_PER_DAY as f64) * 30.0,
+            Self::Daily { .. } => 30.0,
+            Self::Weekly { .. } => 4.3,
+            Self::Once { .. } => 1.0,
+        }
+    }
+
     /// Prochain passage strictement après `now`.
     pub fn next(&self, now: DateTime<Utc>, tz: Tz) -> Option<DateTime<Utc>> {
         match self {
@@ -138,6 +148,10 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Watch> {
 const COLS: &str = "id, instruction, schedule, next_at, last_at, last_said, urgent, active";
 
 impl Watches {
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
     pub async fn new(db: Db) -> Result<Self> {
         db.call(|c| {
             c.execute_batch(

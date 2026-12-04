@@ -28,6 +28,9 @@ pub struct ClaudeSession {
     notes: Vec<String>,
     /// Pour savoir quand « terminer » a été appelé : plus rien n'est dit ensuite.
     tools: ToolBox,
+    /// `total_cost_usd` est cumulé sur la session (entrée en flux) : on garde le dernier pour l'écart du tour.
+    last_total_usd: f64,
+    usage: crate::Usage,
 }
 
 /// Trouve `claude` : PATH, puis les emplacements d'installation habituels.
@@ -107,7 +110,7 @@ impl ClaudeSession {
             .map_err(|e| Error::Provider(format!("lancement de claude : {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Provider("stdin".into()))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| Error::Provider("stdout".into()))?).lines();
-        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools })
+        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -161,6 +164,16 @@ impl Session for ClaudeSession {
                         }
                 }
                 Some("result") => {
+                    // usage : ce tour seulement ; total_cost_usd : cumul de la session
+                    let u = &v["usage"];
+                    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                    let total = v["total_cost_usd"].as_f64().unwrap_or(self.last_total_usd);
+                    self.usage.add(crate::Usage {
+                        input_tokens: n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),
+                        output_tokens: n("output_tokens"),
+                        cost_usd: (total - self.last_total_usd).max(0.0),
+                    });
+                    self.last_total_usd = total.max(self.last_total_usd);
                     if v["is_error"].as_bool() == Some(true) && !interrupted {
                         let msg: String = v["result"].as_str().unwrap_or("erreur").chars().take(200).collect();
                         return Err(Error::Provider(msg));
@@ -175,6 +188,10 @@ impl Session for ClaudeSession {
     async fn note(&mut self, text: &str) {
         // claude répond à chaque tour utilisateur : la note est jointe au prochain message de Monsieur
         self.notes.push(text.to_string());
+    }
+
+    fn take_usage(&mut self) -> crate::Usage {
+        std::mem::take(&mut self.usage)
     }
 
     async fn close(&mut self) {

@@ -332,6 +332,9 @@ pub struct Brain {
     pub night_provider: String,
     /// Garder une session du cerveau prête d'avance (≈ 150 Mo en permanence ; ~1–3 s gagnées).
     pub warm_session: bool,
+    /// Plafond mensuel (dollars, équivalent API) au-delà duquel les veilles s'arrêtent jusqu'au mois suivant ;
+    /// les conversations continuent. 0 = pas de plafond.
+    pub monthly_budget_usd: f64,
 }
 
 impl Default for Brain {
@@ -345,6 +348,7 @@ impl Default for Brain {
             phone_provider: String::new(),
             night_provider: "local".into(),
             warm_session: false,
+            monthly_budget_usd: 0.0,
         }
     }
 }

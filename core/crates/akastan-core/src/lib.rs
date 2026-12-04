@@ -19,6 +19,7 @@ pub mod scheduler;
 pub mod secrets;
 pub mod settings;
 pub mod store;
+pub mod usage;
 pub mod system;
 pub mod ui;
 pub mod vigile;

@@ -33,6 +33,23 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Consommation d'un tour (ou de plusieurs) : jetons et coût annoncé par le fournisseur (0 s'il ne le dit pas ;
+/// avec l'abonnement Claude, c'est une estimation « équivalent API », pas une facture).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_usd: f64,
+}
+
+impl Usage {
+    pub fn add(&mut self, o: Usage) {
+        self.input_tokens += o.input_tokens;
+        self.output_tokens += o.output_tokens;
+        self.cost_usd += o.cost_usd;
+    }
+}
+
 #[async_trait]
 pub trait Session: Send {
     /// Un tour : `user` est ce qu'a dit Monsieur ; le texte d'Alfred part dans `out` au fil de l'eau.
@@ -41,6 +58,10 @@ pub trait Session: Send {
     /// Information du moteur jointe à la conversation (pas dite par Monsieur).
     async fn note(&mut self, text: &str);
     async fn close(&mut self);
+    /// Consommation depuis le dernier appel (remise à zéro).
+    fn take_usage(&mut self) -> Usage {
+        Usage::default()
+    }
 }
 
 /// Ouvre une conversation avec le fournisseur choisi.

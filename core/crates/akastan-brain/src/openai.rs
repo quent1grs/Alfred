@@ -23,6 +23,7 @@ pub struct OpenAiSession {
     model: String,
     history: Vec<Message>,
     tools: ToolBox,
+    usage: std::sync::Mutex<crate::Usage>,
 }
 
 impl OpenAiSession {
@@ -39,6 +40,7 @@ impl OpenAiSession {
             model: model.into(),
             history: vec![Message::system(system)],
             tools,
+            usage: Default::default(),
         })
     }
 
@@ -63,7 +65,7 @@ impl OpenAiSession {
             })
             .collect();
         let tools: Vec<Value> = self.tools.specs().into_iter().map(|t| json!({"type": "function", "function": t})).collect();
-        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "temperature": 0.7});
+        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, "temperature": 0.7});
         if !tools.is_empty() {
             b["tools"] = json!(tools);
         }
@@ -102,6 +104,13 @@ impl OpenAiSession {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                    self.usage.lock().unwrap().add(crate::Usage {
+                        input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+                        output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+                        cost_usd: u["cost"].as_f64().unwrap_or(0.0), // passerelles qui l'annoncent (OpenRouter)
+                    });
+                }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(t) = delta["content"].as_str() {
                     let visible = think.push(t);
@@ -166,6 +175,10 @@ impl Session for OpenAiSession {
     }
 
     async fn close(&mut self) {}
+
+    fn take_usage(&mut self) -> crate::Usage {
+        std::mem::take(&mut *self.usage.lock().unwrap())
+    }
 }
 
 /// Retire les blocs `<think>…</think>` d'un flux (modèles « raisonneurs » comme qwen3).

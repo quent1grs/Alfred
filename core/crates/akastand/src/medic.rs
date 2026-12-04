@@ -132,6 +132,33 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     if s.voice.stt_device == "scribe" {
         checks.push(check("voix", "Transcription de l'appareil (Scribe)", true, if e.vault.has(names::ELEVENLABS_API_KEY) { Health::Ok } else { Health::Down }, lat.get("scribe").copied(), "via le noyau, après « Alfred »"));
     }
+    // coûts du cerveau (équivalent API avec l'abonnement Claude)
+    let tz = s.tz();
+    let m = akastan_core::usage::month(&e.db, tz).await.unwrap_or_default();
+    let usd = |v: &serde_json::Value| v["usd"].as_f64().unwrap_or(0.0);
+    let tours = |v: &serde_json::Value| v["tours"].as_f64().unwrap_or(0.0) as u64;
+    let today = chrono::Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
+    let budget = s.brain.monthly_budget_usd;
+    let over = budget > 0.0 && usd(&m["total"]) >= budget;
+    let month_detail = format!(
+        "{:.2} $ · {} tours{}",
+        usd(&m["total"]),
+        tours(&m["total"]),
+        if budget > 0.0 { format!(" · plafond {budget:.0} $ {}", if over { "atteint : veilles suspendues" } else { "" }) } else { String::new() }
+    );
+    checks.push(check("coûts", "Ce mois-ci", true, if over { Health::Warn } else { Health::Ok }, None, month_detail));
+    checks.push(check("coûts", "Aujourd'hui", true, Health::Ok, None, format!("{:.2} $ · {} tours", usd(&m["jours"][&today]), tours(&m["jours"][&today]))));
+    if let Some(o) = m["origines"].as_object() {
+        let parts: Vec<String> = o.iter().map(|(k, v)| format!("{k} {:.2} $", usd(v))).collect();
+        checks.push(check("coûts", "Par origine", true, Health::Ok, None, parts.join(" · ")));
+    }
+    for w in e.watches.list().await.unwrap_or_default() {
+        let slot = &m["veilles"][&w.id[..8]];
+        let runs = tours(slot);
+        let estimate = if runs > 0 { format!(" · ≈ {:.2} $ par mois", usd(slot) / runs as f64 * w.schedule.runs_per_month()) } else { String::new() };
+        let name: String = w.instruction.chars().take(40).collect();
+        checks.push(check("coûts", &format!("Veille : {name}"), true, if w.active { Health::Ok } else { Health::Off }, None, format!("{} · {:.2} $ ce mois-ci ({runs} passages){estimate}", w.schedule.label(tz), usd(slot))));
+    }
     MedicReport { checks, at: now_ms() }
 }
 

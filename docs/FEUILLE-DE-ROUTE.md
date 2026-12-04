@@ -53,7 +53,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 |---|---|---|
 | 3.1 | Une seule carte d'action partout : ce qu'il va faire, Valider / Ignorer, puis elle s'efface | même carte pour mail, agenda, fichiers, SMS |
 | 3.2 | Contrôle « était-ce demandé ? » : règle fixe pour l'irréversible ; juge qui ne lit que les paroles de Monsieur ; contamination gardée en filet | une action demandée part sans carte |
-| 3.3 | Coût visible : coût par échange, par veille, par tâche ; coût estimé à la création d'une veille ; plafond mensuel (tours d'abonnement avec Claude) | coût du mois visible dans Alfred Medic |
+| 3.3 | ✅ coût par tour (claude : écart du cumul de session ; API : `include_usage`), par origine et par veille dans Alfred Medic, estimation à la création d'une veille, plafond (Réglages > Modèles) qui suspend les veilles — Coût visible : coût par échange, par veille, par tâche ; coût estimé à la création d'une veille ; plafond mensuel (tours d'abonnement avec Claude) | coût du mois visible dans Alfred Medic |
 | 3.4 | Mails : factures et demandes importantes repérées, brouillon de réponse prêt | « oui, envoie » suffit |
 | 3.5 | Pièces jointes rangées sur validation | une facture reçue finit à sa place |
 | 3.6 | Boucles ouvertes : mails sans réponse, remboursements attendus, relances proposées | Alfred signale ce qui traîne |

@@ -177,6 +177,9 @@ impl akastan_brain::Session for Journaled {
             said
         });
         let r = self.inner.say(user, tx, cancel).await;
+        let u = self.inner.take_usage();
+        let tz = self.engine.settings.read().await.tz();
+        let _ = akastan_core::usage::record(&self.engine.db, tz, self.channel, None, akastan_core::usage::Turn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost_usd: u.cost_usd }).await;
         if let Ok(said) = copy.await {
             let _ = self.journal.record(&self.conv, self.channel, "alfred", &said).await;
         }
@@ -623,9 +626,13 @@ fn watch_actions(watches: &crate::watches::Watches, settings: &Arc<RwLock<Settin
                     let tz = s.read().await.tz();
                     let sched = Schedule::from_params(&p, tz)?;
                     let label = sched.label(tz);
+                    let runs = sched.runs_per_month();
                     let watch = w.add(p["consigne"].as_str().unwrap_or_default(), sched, p["urgent"].as_bool().unwrap_or(false), tz).await?;
                     c.notify_one();
-                    Ok(json!({"ok": true, "id": &watch.id[..8], "frequence": label, "premier_passage": watch.next_at.with_timezone(&tz).format("%d/%m %H:%M").to_string()}))
+                    // coût estimé : passage moyen des veilles ce mois-ci × passages par mois
+                    let avg = akastan_core::usage::month(w.db(), tz).await.ok().as_ref().and_then(akastan_core::usage::average_watch_run);
+                    let estimate = avg.map(|a| format!("environ {:.2} $ par mois (équivalent API)", a * runs));
+                    Ok(json!({"ok": true, "id": &watch.id[..8], "frequence": label, "premier_passage": watch.next_at.with_timezone(&tz).format("%d/%m %H:%M").to_string(), "passages_par_mois": runs.round(), "cout_estime": estimate}))
                 }
             },
         )
@@ -1173,6 +1180,14 @@ impl Engine {
     async fn run_watch(self: Arc<Self>, w: crate::watches::Watch) {
         let s = self.settings.read().await.clone();
         let tz = s.tz();
+        if s.brain.monthly_budget_usd > 0.0 {
+            let spent = akastan_core::usage::month(&self.db, tz).await.ok().and_then(|m| m["total"]["usd"].as_f64()).unwrap_or(0.0);
+            if spent >= s.brain.monthly_budget_usd {
+                tracing::warn!(depense = spent, plafond = s.brain.monthly_budget_usd, "veilles suspendues : plafond mensuel atteint");
+                let _ = self.watches.done(&w, None, tz).await;
+                return;
+            }
+        }
         if w.schedule.too_late(w.next_at, Utc::now()) {
             tracing::info!(veille = %&w.id[..8], prevu = %w.next_at.with_timezone(&tz).format("%d/%m %H:%M"), "veille : passage manqué (Mac en veille ?), sauté");
             let _ = self.watches.done(&w, None, tz).await;
@@ -1196,6 +1211,8 @@ impl Engine {
             let (tx, mut rx) = mpsc::unbounded_channel::<String>();
             let cancel = tokio_util::sync::CancellationToken::new();
             let run = tokio::time::timeout(Duration::from_secs(180), session.say(&prompt, tx, cancel.clone())).await;
+            let u = session.take_usage();
+            let _ = akastan_core::usage::record(&self.db, tz, "veille", Some(&w.id[..8]), akastan_core::usage::Turn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost_usd: u.cost_usd }).await;
             session.close().await;
             let mut text = String::new();
             while let Ok(t) = rx.try_recv() {
