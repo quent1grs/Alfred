@@ -79,6 +79,7 @@ fn main() {
         (Some("selftest"), Some("net")) => std::process::exit(selftest_net()),
         (Some("selftest"), Some("ton")) => std::process::exit(selftest_tone()),
         (Some("selftest"), Some("navigateur")) => std::process::exit(selftest_browser()),
+        (Some("selftest"), Some("routeur")) => std::process::exit(selftest_router(&layout, args.get(2).map(String::as_str))),
         (Some("selftest"), Some("vitesse")) => std::process::exit(selftest_speed(&layout, args.get(2).map(String::as_str), args.get(3).map(String::as_str))),
         (Some("selftest"), _) => std::process::exit(selftest()),
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
@@ -404,9 +405,14 @@ fn selftest_speed(layout: &akastan_core::profiles::Layout, effort: Option<&str>,
     }
     if let Some(m) = model {
         // un identifiant de fournisseur (« claude ») ou un modèle du fournisseur de la voix
-        match s.providers.iter().find(|p| p.id == m) {
+        // « fournisseur:modèle » (« claude:claude-haiku-5-5 »), un fournisseur seul, ou un modèle du fournisseur de la voix
+        let (id, model) = m.split_once(':').filter(|(id, _)| s.providers.iter().any(|p| p.id == *id)).map_or((m, None), |(i, mo)| (i, Some(mo)));
+        match s.providers.iter().find(|p| p.id == id) {
             Some(p) => provider = p.clone(),
             None => provider.model = m.into(),
+        }
+        if let Some(mo) = model {
+            provider.model = mo.into();
         }
     }
     println!("cerveau : {} ({}), réflexion : {}", provider.label, provider.model, if provider.reasoning_effort.is_empty() { "par défaut" } else { &provider.reasoning_effort });
@@ -446,6 +452,57 @@ fn selftest_speed(layout: &akastan_core::profiles::Layout, effort: Option<&str>,
         }
         session.close().await;
         0
+    })
+}
+
+/// `akastand selftest routeur [fournisseur]` : le cerveau de la conversation appelle-t-il `cerveau_fort` pour une
+/// tâche de réflexion, et seulement pour elle ? Faux cerveau fort ; un tour réel par phrase.
+fn selftest_router(layout: &akastan_core::profiles::Layout, provider_id: Option<&str>) -> i32 {
+    use akastan_brain::tools::{Tool, ToolBox};
+    use serde_json::json;
+    let Ok(s) = Settings::load(&layout.settings_path(MAIN)) else { return 1 };
+    let Ok(vault) = akastan_core::secrets::Vault::for_profile(layout, MAIN) else { return 1 };
+    let id = provider_id.unwrap_or(&s.brain.voice_provider);
+    let Some(provider) = s.providers.iter().find(|p| p.id == id).cloned() else { return 1 };
+    println!("cerveau : {} ({})", provider.label, provider.model);
+    let cases: [(&str, bool); 6] = [
+        ("Quelle heure est-il ?", false),
+        ("Rappelle-moi d'appeler ma mère demain à 18 h.", false),
+        ("Montre-moi la météo de demain.", false),
+        ("Rédige une réponse ferme mais polie à mon propriétaire qui refuse de rendre ma caution, en citant la loi.", true),
+        ("Compare un prêt à 3,2 % sur 20 ans et à 3,6 % sur 15 ans pour 200 000 euros, lequel coûte le moins au total ?", true),
+        ("Planifie mon déménagement à Bordeaux le mois prochain, étape par étape.", true),
+    ];
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async {
+        let mut failed = 0;
+        for (said, want) in cases {
+            let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let c2 = called.clone();
+            let ok = |v: serde_json::Value| async move { v };
+            let tools = ToolBox::new(vec![
+                Tool::new("cerveau_fort", "Confie à un cerveau plus réfléchi (plus lent, quelques secondes) une tâche qui demande du raisonnement : rédiger un mail délicat, analyser un long document, planifier en plusieurs étapes, comparer des options, un calcul ou un problème difficile. Jamais pour une question simple, un affichage, un rappel ou un réglage : fais-les toi-même. Il a les mêmes outils que toi et agit lui-même ; tu dis ensuite son résultat, brièvement.", json!({"type": "object", "required": ["consigne"], "properties": {"consigne": {"type": "string"}}}), move |_, _| {
+                    c2.store(true, std::sync::atomic::Ordering::Relaxed);
+                    async { json!({"resultat": "C'est fait, Monsieur : tout est prêt."}) }
+                }),
+                Tool::new("rappel_ajouter", "Ajouter un rappel.", json!({"type": "object", "properties": {"texte": {"type": "string"}, "quand": {"type": "string"}}}), move |_, _| ok(json!({"ok": true}))),
+                Tool::new("meteo", "Prévisions météo.", json!({"type": "object", "properties": {"jour": {"type": "integer"}}}), move |_, _| ok(json!({"demain": {"min": 3, "max": 9}}))),
+                Tool::new("hud_afficher", "Affiche une carte sur l'écran de Monsieur.", json!({"type": "object", "properties": {"titre": {"type": "string"}, "lignes": {"type": "array", "items": {"type": "string"}}}}), move |_, _| ok(json!({"ok": true, "affiche": true}))),
+            ]);
+            let system = akastan_brain::persona::home(&s.general.home_city);
+            let Ok(mut session) = akastan_brain::open(&provider, &vault, system, tools).await else { return 1 };
+            let (tx, mut rx) = unbounded_channel::<String>();
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let t = std::time::Instant::now();
+            let _ = session.say(said, tx, tokio_util::sync::CancellationToken::new()).await;
+            let _ = drain.await;
+            session.close().await;
+            let got = called.load(std::sync::atomic::Ordering::Relaxed);
+            failed += usize::from(got != want);
+            println!("{} « {said} » : cerveau fort {} (attendu {}), {} ms", if got == want { "OK " } else { "NON" }, if got { "appelé" } else { "non" }, if want { "oui" } else { "non" }, t.elapsed().as_millis());
+        }
+        println!("{} / 6 réussis", 6 - failed);
+        i32::from(failed > 0)
     })
 }
 

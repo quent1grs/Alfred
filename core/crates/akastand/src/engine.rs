@@ -1574,11 +1574,85 @@ impl Engine {
     async fn open_home_session(self: &Arc<Self>, s: &Settings) -> Result<(Box<dyn akastan_brain::Session>, akastan_brain::tools::ToolBox), String> {
         let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
         let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, Some((self.settings.clone(), self.settings_path.clone())));
+        let tools = match self.heavy_tool(&tools, s) {
+            Some(t) => tools.with(t),
+            None => tools,
+        };
         let system = persona::home(&s.general.home_city) + self.knowledge_stable().await.as_str();
         let t0 = std::time::Instant::now();
         let inner = akastan_brain::open(&provider, &self.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
         self.latency.lock().await.insert("brain_open", t0.elapsed().as_millis() as u32);
         Ok((Box::new(Journaled { inner, journal: self.journal.clone(), conv: new_id(), channel: "maison", engine: self.clone() }), tools))
+    }
+
+    /// Outil `cerveau_fort` : la conversation (cerveau vif, sans réflexion) confie une tâche de réflexion au cerveau
+    /// fort réglé (`brain.heavy_provider`), qui a les mêmes outils, puis en dit le résultat. Contenu externe lu par le
+    /// cerveau fort : la conversation est marquée contaminée à son tour.
+    fn heavy_tool(self: &Arc<Self>, fast: &akastan_brain::tools::ToolBox, s: &Settings) -> Option<akastan_brain::tools::Tool> {
+        let id = s.brain.heavy_provider.trim();
+        if id.is_empty() || id == s.brain.voice_provider {
+            return None;
+        }
+        let Some(provider) = s.provider(id).cloned() else {
+            tracing::warn!(fournisseur = id, "cerveau fort introuvable");
+            return None;
+        };
+        let (me, fast) = (Arc::downgrade(self), fast.clone());
+        Some(akastan_brain::tools::Tool::new(
+            "cerveau_fort",
+            "Confie à un cerveau plus réfléchi (plus lent, quelques secondes) une tâche qui demande du raisonnement : rédiger un mail délicat, analyser un long document, planifier en plusieurs étapes, comparer des options, un calcul ou un problème difficile. Jamais pour une question simple, un affichage, un rappel ou un réglage : fais-les toi-même. Il a les mêmes outils que toi et agit lui-même ; tu dis ensuite son résultat, brièvement.",
+            serde_json::json!({"type": "object", "required": ["consigne"], "properties": {
+                "consigne": {"type": "string", "description": "la tâche complète, avec tout ce que Monsieur a précisé"}
+            }}),
+            move |v, ctx| {
+                let (me, fast, provider) = (me.clone(), fast.clone(), provider.clone());
+                async move {
+                    let Some(me) = me.upgrade() else { return serde_json::json!({"erreur": "noyau arrêté"}) };
+                    let task = v["consigne"].as_str().unwrap_or("").trim().to_string();
+                    if task.is_empty() {
+                        return serde_json::json!({"erreur": "consigne vide"});
+                    }
+                    let s = me.settings.read().await.clone();
+                    let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_view().await, Some((me.settings.clone(), me.settings_path.clone())));
+                    if ctx.tainted {
+                        tools.taint();
+                    }
+                    let system = persona::home(&s.general.home_city)
+                        + me.knowledge_stable().await.as_str()
+                        + "\n[Tu travailles en coulisse pour Alfred, le cerveau de la conversation : fais la tâche avec tes outils, sans rien demander, puis rends un résultat bref, prêt à être dit à Monsieur.]";
+                    let t0 = std::time::Instant::now();
+                    let mut session = match akastan_brain::open(&provider, &me.vault, system, tools.clone()).await {
+                        Ok(x) => x,
+                        Err(e) => return serde_json::json!({"erreur": e.to_string()}),
+                    };
+                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let collect = tokio::spawn(async move {
+                        let mut text = String::new();
+                        while let Some(t) = rx.recv().await {
+                            text.push_str(&t);
+                        }
+                        text
+                    });
+                    let cancel = tokio_util::sync::CancellationToken::new();
+                    let limit = Duration::from_secs(s.brain.timeout_secs.max(30));
+                    let r = tokio::time::timeout(limit, session.say(&task, tx, cancel.clone())).await;
+                    if r.is_err() {
+                        cancel.cancel();
+                    }
+                    session.close().await;
+                    let text = collect.await.unwrap_or_default();
+                    if tools.tainted() {
+                        fast.taint();
+                    }
+                    tracing::info!(ms = t0.elapsed().as_millis() as u64, "cerveau fort");
+                    match r {
+                        Ok(Ok(())) => serde_json::json!({"resultat": text.trim()}),
+                        Ok(Err(e)) => serde_json::json!({"erreur": e.to_string(), "partiel": text.trim()}),
+                        Err(_) => serde_json::json!({"erreur": "trop long", "partiel": text.trim()}),
+                    }
+                }
+            },
+        ))
     }
 
     pub async fn knowledge(&self) -> (String, bool) {

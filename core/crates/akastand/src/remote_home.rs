@@ -28,6 +28,76 @@ pub enum Out {
 /// 20 ms à 24 kHz.
 const FRAME: usize = 480;
 
+/// Accusés de réception dits quand un outil prend du temps et qu'Alfred n'a encore rien dit : synthétisés une fois
+/// avec la voix d'Alfred, gardés sur le disque, joués sans réseau. « Monsieur » une fois sur trois.
+const ACKS: [&str; 3] = ["Un instant, Monsieur.", "Je regarde.", "Je m'en occupe."];
+/// Un outil qui travaille depuis plus longtemps que ceci, sans un mot d'Alfred : accusé de réception.
+const ACK_AFTER_MS: i64 = 400;
+/// Rang de l'accusé de réception suivant (les phrases tournent).
+static NEXT_ACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Capte la voix synthétisée au lieu de la jouer (mise en cache des accusés de réception).
+#[derive(Default)]
+struct Capture {
+    samples: Mutex<Vec<f32>>,
+    rate: std::sync::atomic::AtomicU32,
+}
+
+impl AudioOut for Capture {
+    fn push(&self, samples: &[f32], rate: u32) {
+        self.rate.store(rate, std::sync::atomic::Ordering::Relaxed);
+        self.samples.lock().unwrap().extend_from_slice(samples);
+    }
+    fn flush(&self) {}
+    fn pending_secs(&self) -> f32 {
+        0.0
+    }
+    fn level(&self) -> f32 {
+        0.0
+    }
+}
+
+/// Fichier de cache d'une phrase (voix, modèle et texte) : fréquence (u32) puis échantillons f32, petit-boutistes.
+fn ack_path(dir: &std::path::Path, voice: &str, model: &str, text: &str) -> std::path::PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a : stable d'une version de Rust à l'autre
+    for b in format!("{voice}|{model}|{text}").bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    dir.join(format!("{h:016x}.pcm"))
+}
+
+fn read_ack(path: &std::path::Path) -> Option<(Vec<f32>, u32)> {
+    let b = std::fs::read(path).ok()?;
+    let rate = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+    let s: Vec<f32> = b[4..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    (rate > 0 && !s.is_empty()).then_some((s, rate))
+}
+
+/// Accusé de réception n° `i` : depuis le cache, sinon synthétisé (une fois) et rangé.
+async fn ack(engine: &crate::engine::Engine, i: usize) -> Option<(Vec<f32>, u32, &'static str)> {
+    let text = ACKS[i % ACKS.len()];
+    let (voice, model) = {
+        let s = engine.settings.read().await;
+        (s.voice.elevenlabs_voice_id.clone(), s.voice.elevenlabs_model.clone())
+    };
+    let dir = engine.settings_path.parent()?.join("voix-cache");
+    let path = ack_path(&dir, &voice, &model, text);
+    if let Some((s, r)) = read_ack(&path) {
+        return Some((s, r, text));
+    }
+    let tts = engine.tts().await.ok()?;
+    let cap = Capture::default();
+    tts.speak(text, &cap, &CancellationToken::new()).await.ok()?;
+    let (s, r) = (std::mem::take(&mut *cap.samples.lock().unwrap()), cap.rate.load(std::sync::atomic::Ordering::Relaxed));
+    if s.is_empty() || r == 0 {
+        return None;
+    }
+    let mut bytes = r.to_le_bytes().to_vec();
+    bytes.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes));
+    Some((s, r, text))
+}
+
 struct VoiceState {
     target: Option<mpsc::UnboundedSender<Out>>,
     encoder: Option<opus::Encoder>,
@@ -191,6 +261,13 @@ impl RemoteHome {
         let mut hide_at: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut queue: Vec<HomeCommand> = Vec::new();
+        // accusés de réception prêts d'avance (trois courtes synthèses, une seule fois pour une voix donnée), en fond
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            for i in 0..ACKS.len() {
+                let _ = ack(&engine, i).await;
+            }
+        });
         loop {
             let cmd = if let Some(c) = (!queue.is_empty()).then(|| queue.remove(0)) {
                 c
@@ -555,12 +632,41 @@ impl RemoteHome {
             }
         };
         let session = c.session.as_mut();
+        let thought = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thought_t = thought.clone();
         let think = async {
             if let Err(e) = session.say(said, text_tx, cancel.clone()).await {
                 tracing::warn!(erreur = %e, "cerveau");
             }
+            thought_t.store(true, std::sync::atomic::Ordering::Relaxed);
         };
-        let work = async { tokio::join!(think, speak) };
+        // un outil travaille depuis un moment et Alfred n'a rien dit : « Un instant, Monsieur », joué sans réseau
+        // (une fois par tour ; jamais pour un simple affichage, que Monsieur voit)
+        let (tools, voice_a, started_a, cancel_a, engine) = (c.tools.clone(), self.voice.clone(), started.clone(), cancel.clone(), self.engine.clone());
+        let acknowledge = async move {
+            if silent_after.is_some() {
+                return;
+            }
+            while !thought.load(std::sync::atomic::Ordering::Relaxed) && !cancel_a.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if started_a.load(std::sync::atomic::Ordering::Relaxed) || voice_a.pending_secs() > 0.05 {
+                    return;
+                }
+                if tools.busy_ms().is_some_and(|ms| ms >= ACK_AFTER_MS) {
+                    let i = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some((pcm, rate, text)) = ack(&engine, i).await
+                        && !started_a.load(std::sync::atomic::Ordering::Relaxed)
+                        && !cancel_a.is_cancelled()
+                    {
+                        voice_a.remember(text);
+                        voice_a.push(&pcm, rate);
+                        tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : accusé de réception");
+                    }
+                    return;
+                }
+            }
+        };
+        let work = async { tokio::join!(think, speak, acknowledge) };
         tokio::pin!(work);
         let end = loop {
             tokio::select! {

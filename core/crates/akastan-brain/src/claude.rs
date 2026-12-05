@@ -71,7 +71,9 @@ fn private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
 
 impl ClaudeSession {
     /// `token` : jeton d'abonnement (`claude setup-token`) quand le noyau n'a pas de session `claude` ouverte.
-    pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>) -> Result<Self> {
+    /// `effort` : réflexion avant de répondre (`--effort` de claude : low, medium, high…) ; vide : low, le plus vif.
+    pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>, effort: &str) -> Result<Self> {
+        let effort = if effort.trim().is_empty() { "low" } else { effort.trim() };
         let claude = find_claude().ok_or_else(|| Error::Provider("programme « claude » introuvable".into()))?;
         let bridge = BridgeServer::start(tools.clone())?;
         let mcp = json!({"mcpServers": {"akastan": {
@@ -97,7 +99,7 @@ impl ClaudeSession {
             .arg("--system-prompt-file")
             .arg(&system_file)
             .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
-            .args(["--permission-mode", "dontAsk", "--allowedTools", "mcp__akastan", "--effort", "low"])
+            .args(["--permission-mode", "dontAsk", "--allowedTools", "mcp__akastan", "--effort", effort])
             .arg("--mcp-config")
             .arg(&mcp_file)
             .current_dir(dir.path())
@@ -209,7 +211,7 @@ mod live {
     #[tokio::test]
     #[ignore]
     async fn background_turn_collects_text() {
-        let mut s = ClaudeSession::start("claude-haiku-5-5", &crate::persona::watcher(chrono::Utc::now(), chrono_tz::Europe::Paris), ToolBox::new(vec![]), None).await.unwrap();
+        let mut s = ClaudeSession::start("claude-haiku-5-5", &crate::persona::watcher(chrono::Utc::now(), chrono_tz::Europe::Paris), ToolBox::new(vec![]), None, "").await.unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         s.say("Consigne de veille de Monsieur : dis-moi seulement si 2 + 2 ne fait plus 4.\nTon dernier compte rendu : aucun.", tx, tokio_util::sync::CancellationToken::new()).await.unwrap();
         s.close().await;
