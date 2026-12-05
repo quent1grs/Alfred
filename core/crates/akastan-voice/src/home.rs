@@ -95,18 +95,25 @@ pub struct Segmenter {
     pub turn: Option<Arc<crate::turn::SmartTurn>>,
     /// Silence maximal (échantillons) avant de clore une phrase jugée inachevée.
     patience: usize,
+    /// Signaler le début de chaque pause ([`Seg::Pause`]) : transcription anticipée.
+    pub pauses: bool,
+    /// Longueur de la phrase en cours à la dernière trame de voix.
+    voice_len: usize,
+    paused: bool,
 }
 
 pub enum Seg {
     None,
     /// Début de parole (pour l'interruption).
     Started,
+    /// Début d'une pause dans la phrase (si [`Segmenter::pauses`]) : tout ce qui a été dit jusque-là.
+    Pause(Vec<f32>),
     Done(Vec<f32>),
 }
 
 impl Segmenter {
     pub fn new(vad: Vad) -> Self {
-        Self { vad, ring: Vec::new(), current: None, silent: 0, since_check: 0, turn: None, patience: samples(END_SILENCE) }
+        Self { vad, ring: Vec::new(), current: None, silent: 0, since_check: 0, turn: None, patience: samples(END_SILENCE), pauses: false, voice_len: 0, paused: false }
     }
 
     /// Active Smart Turn : une phrase finie est close dès ~250 ms de silence, une hésitation attend `patience`.
@@ -148,14 +155,21 @@ impl Segmenter {
                 let pre = (RATE as f32 * PRE_ROLL) as usize;
                 self.current = Some(self.ring[self.ring.len().saturating_sub(pre)..].to_vec());
                 self.silent = 0;
+                self.voice_len = self.current.as_ref().map_or(0, Vec::len);
+                self.paused = false;
                 Seg::Started
             }
             None => Seg::None,
             Some(c) => {
+                let mut pause = false;
                 if p >= STOP_PROB {
                     self.silent = 0;
+                    self.voice_len = c.len();
+                    self.paused = false;
                 } else {
                     self.silent += step;
+                    pause = !self.paused;
+                    self.paused = true;
                 }
                 let too_long = c.len() as f32 / RATE as f32 > MAX_SEGMENT;
                 let done = too_long
@@ -166,13 +180,24 @@ impl Segmenter {
                                 || (self.silent >= samples(SEMANTIC_PAUSE) && t.complete(c).map(|p| p >= COMPLETE_PROB).unwrap_or(self.silent >= samples(END_SILENCE)))
                         }
                     };
-                if done { Seg::Done(self.current.take().unwrap_or_default()) } else { Seg::None }
+                if done {
+                    Seg::Done(self.current.take().unwrap_or_default())
+                } else if pause && self.pauses {
+                    Seg::Pause(c.clone())
+                } else {
+                    Seg::None
+                }
             }
         }
     }
 
     pub fn reset(&mut self) {
         self.current = None;
+    }
+
+    /// Longueur (échantillons) de la phrase en cours ou tout juste close à sa dernière trame de voix.
+    pub fn voice_len(&self) -> usize {
+        self.voice_len
     }
 
     /// Phrase en cours (pré-enregistrement compris), vide hors parole.
@@ -263,6 +288,12 @@ pub async fn turn(tts: &ElevenLabs, speaker: &dyn AudioOut, hud: Option<&mpsc::U
     }
 }
 
+/// Transcription lancée au début d'une pause : `len` échantillons de la phrase.
+struct Early {
+    len: usize,
+    task: tokio::task::JoinHandle<String>,
+}
+
 /// Ce que l'écoute de l'appareil transmet au noyau.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Heard {
@@ -315,6 +346,35 @@ impl Ears {
         Some(w)
     }
 
+    /// Transcription anticipée : lancée en fond au début d'une pause, sur tout ce qui a été dit jusque-là.
+    async fn start_early(&self, audio: Vec<f32>) -> Option<Early> {
+        let w = self.stt().await?;
+        let len = audio.len();
+        let task = tokio::task::spawn_blocking(move || w.transcribe(&audio, STT_PROMPT).unwrap_or_default());
+        Some(Early { len, task })
+    }
+
+    /// Texte anticipé s'il couvre toute la phrase (aucune voix après la pause). Attend toujours la tâche : deux
+    /// modèles en même temps sur la carte graphique se gênent.
+    async fn take_early(early: Option<Early>, voice_len: usize, secs: f32) -> Option<String> {
+        let e = early?;
+        let t0 = std::time::Instant::now();
+        let text = e.task.await.unwrap_or_default();
+        if e.len < voice_len {
+            return None;
+        }
+        tracing::info!(parole_s = format!("{secs:.1}"), attente_ms = t0.elapsed().as_millis() as u64, "minutage : transcription anticipée");
+        Some(text)
+    }
+
+    /// Texte de la phrase close : la transcription anticipée si aucune voix n'a suivi la pause, sinon la complète.
+    async fn finish(&self, rec: Vec<f32>, voice_len: usize, early: Option<Early>) -> String {
+        match Self::take_early(early, voice_len, rec.len() as f32 / RATE as f32).await {
+            Some(t) => t,
+            None => self.full(rec).await,
+        }
+    }
+
     async fn full(&self, audio: Vec<f32>) -> String {
         let (t0, secs) = (std::time::Instant::now(), audio.len() as f32 / RATE as f32);
         let out = match self.stt().await {
@@ -332,6 +392,9 @@ impl Ears {
         let turn = crate::models::turn().await;
         let mut smart = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
         let mut seg = Segmenter::new(Vad::load(&self.vad)?).with_turn(if smart { turn.clone() } else { None });
+        seg.pauses = true;
+        // transcription anticipée de la phrase en cours (conversation ouverte ou écoute sans mot d'appel)
+        let mut early: Option<Early> = None;
         let mut last_use = std::time::Instant::now();
         // parole commencée pendant qu'Alfred parlait : elle ne l'interrompt qu'une fois confirmée
         let mut barging = false;
@@ -357,7 +420,27 @@ impl Ears {
             let active = *conversation.borrow();
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
             match seg.push(&block) {
-                Seg::Started if talking => barging = true,
+                Seg::Started => {
+                    early = None;
+                    barging = talking;
+                }
+                Seg::Pause(so_far) => {
+                    let free = !self.scribe.load(std::sync::atomic::Ordering::Relaxed) && !barging && early.as_ref().is_none_or(|e| e.task.is_finished());
+                    let open = active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed);
+                    // une seule à la fois ; hors conversation, seulement si le détecteur dédié entend « Alfred »
+                    // (quelques ms) : la télé ne réveille pas le grand modèle
+                    let wanted = free
+                        && (open || match self.kws.clone() {
+                            Some(det) if so_far.len() as f32 / RATE as f32 <= MAX_SEGMENT => {
+                                let (pcm, threshold) = (so_far.clone(), det.voice.threshold);
+                                tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY) <= threshold
+                            }
+                            _ => false,
+                        });
+                    if wanted {
+                        early = self.start_early(so_far).await;
+                    }
+                }
                 Seg::Done(rec) if barging && rec.len() < confirm => {
                     // parole brève pendant qu'Alfred parlait : un « stop », « chut », « arrête » le fait taire ;
                     // sinon c'est un bruit ou un reste d'écho (ni interruption, ni phrase)
@@ -376,7 +459,7 @@ impl Ears {
                             let _ = out.send(Heard::Audio { pcm: rec, wake: !active });
                             continue;
                         }
-                        let said = self.full(rec).await;
+                        let said = self.finish(rec, seg.voice_len(), early.take()).await;
                         if !said.trim().is_empty() {
                             let _ = out.send(Heard::Utterance { text: said, wake: !active });
                         }
@@ -404,12 +487,16 @@ impl Ears {
                             continue;
                         }
                         // l'un après l'autre : deux modèles en même temps sur la carte graphique se gênent (lents et faux)
+                        let ready = Self::take_early(early.take(), seg.voice_len(), rec.len() as f32 / RATE as f32).await;
                         let small = Self::transcribe(&self.wake, head, WAKE_PROMPT).await;
                         if wake_request(&small).is_none() {
                             tracing::info!("mot « Alfred » : non confirmé");
                             continue;
                         }
-                        let said = self.full(rec).await;
+                        let said = match ready {
+                            Some(t) => t,
+                            None => self.full(rec).await,
+                        };
                         // le noyau cherche « Alfred » dans la phrase : on le remet si la transcription l'a avalé
                         let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
                         let _ = out.send(Heard::Utterance { text, wake: true });
@@ -436,7 +523,7 @@ impl Ears {
                         }
                     }
                 }
-                Seg::Started | Seg::None => {}
+                Seg::None => {}
             }
             if barging && seg.current().len() >= confirm {
                 barging = false;

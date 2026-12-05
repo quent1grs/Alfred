@@ -209,7 +209,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
             let fed = match &state {
                 Seg::Started => sc.feed(seg.current()).await,
                 Seg::None if !seg.current().is_empty() => sc.feed(&block).await,
-                Seg::Done(_) => sc.feed(&block).await,
+                Seg::Done(_) | Seg::Pause(_) => sc.feed(&block).await,
                 Seg::None => Ok(()),
             };
             if let Err(e) = fed {
