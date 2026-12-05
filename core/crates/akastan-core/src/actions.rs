@@ -296,6 +296,9 @@ impl ActionService {
     pub fn registry(&self) -> &Registry {
         &self.registry
     }
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
 
     /// Demande une action. `tainted` : du contenu externe est entré dans la conversation.
     pub async fn request(&self, name: &str, params: Value, origin: &str, tainted: bool) -> Result<Outcome> {

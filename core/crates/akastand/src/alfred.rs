@@ -218,6 +218,25 @@ fn change_setting(s: &mut Settings, v: &Value) -> Result<String, String> {
 
 pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: crate::code_mode::McpView, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
+    // partout : relevé de ce qu'Alfred ne sait pas encore faire (lu par Alfred Medic)
+    let db = actions.db().clone();
+    tools.push(Tool::new(
+        "manque_signaler",
+        "Note une demande de Monsieur qu'aucun de tes outils ne permet (après le lui avoir dit en une phrase). Silencieux.",
+        json!({"type": "object", "required": ["demande"], "properties": {"demande": {"type": "string", "description": "la demande en quelques mots, ex. « changer le volume du Mac »"}}}),
+        move |v, _| {
+            let db = db.clone();
+            async move {
+                let what = v["demande"].as_str().unwrap_or("").trim().chars().take(120).collect::<String>();
+                if what.is_empty() {
+                    return json!({"erreur": "demande vide"});
+                }
+                let list = db.kv_get(MISSING).await.ok().flatten().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+                let _ = db.kv_set(MISSING, &Value::Array(note_missing(list, &what, akastan_core::store::now_ms()))).await;
+                json!({"ok": true})
+            }
+        },
+    ));
     // à la maison seulement : la fenêtre s'ouvre sur l'écran de Monsieur
     if let Some((st, path)) = settings.clone() {
         let h = hud.clone();
@@ -571,6 +590,46 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         );
     }
     ToolBox::new(tools)
+}
+
+/// Clé du relevé des demandes sans outil : [{demande, n, le}].
+pub const MISSING: &str = "manques";
+
+/// Ajoute une demande au relevé : une demande déjà notée (même texte, casse ignorée) compte une fois de plus.
+fn note_missing(mut list: Vec<Value>, what: &str, now: i64) -> Vec<Value> {
+    let key = what.to_lowercase();
+    if let Some(i) = list.iter().position(|e| e["demande"].as_str().is_some_and(|d| d.to_lowercase() == key)) {
+        let mut e = list.remove(i);
+        e["n"] = json!(e["n"].as_u64().unwrap_or(1) + 1);
+        e["le"] = json!(now);
+        list.push(e);
+    } else {
+        list.push(json!({"demande": what, "n": 1, "le": now}));
+    }
+    let extra = list.len().saturating_sub(40);
+    list.drain(..extra);
+    list
+}
+
+#[cfg(test)]
+mod missing_tests {
+    use super::*;
+
+    #[test]
+    fn repeats_count_and_list_stays_short() {
+        let l = note_missing(vec![], "Changer le volume", 1);
+        let l = note_missing(l, "lire mes SMS", 2);
+        let l = note_missing(l, "changer le volume", 3);
+        assert_eq!(l.len(), 2);
+        assert_eq!(l[1]["n"], 2);
+        assert_eq!(l[1]["le"], 3);
+        let mut l = l;
+        for i in 0..50 {
+            l = note_missing(l, &format!("d{i}"), 10 + i);
+        }
+        assert_eq!(l.len(), 40);
+        assert_eq!(l[39]["demande"], "d49");
+    }
 }
 
 #[cfg(test)]

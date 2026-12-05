@@ -22,7 +22,7 @@ Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](
 | 0.2 | ✅ (code) Régler l'heure du débrief ou du briefing retire la veille qui faisait doublon ; reste à le dire une fois à Alfred | un seul débrief à 19 h 30 |
 | 0.3 | ✅ (code) Une alerte de trésorerie par jour et par compte au plus ; reste à vérifier si celle du 04/12 était vraie | plus d'alerte répétée pour le même découvert |
 | 0.4 | ✅ (code) Mac éveillé sur secteur (`caffeinate -s`, réglage Général > Rythme de la journée ; ⚠️ un peu plus d'énergie) | le débrief arrive même Mac fermé sur secteur |
-| 0.5 | 🟡 Outils `horaire.programmer` (débrief, briefing) et `reglage_changer` (heures calmes, délai d'absence) ; reste à relever les autres demandes sans outil dans les conversations réelles | chaque réglage courant se change à la voix |
+| 0.5 | 🟡 Outils `horaire.programmer` (débrief, briefing) et `reglage_changer` (heures calmes, délai d'absence) ; chaque demande sans outil est notée par Alfred (`manque_signaler`) et listée dans Alfred Medic > Fiabilité ; reste à ajouter les outils qui y reviennent | chaque réglage courant se change à la voix |
 | 0.6 | ✅ Noyau lancé comme service depuis `/Applications`, journal dans `~/Library/Logs/akastand.log` | journal lisible après un redémarrage |
 | 0.7 | ✅ Les 8 plantages : fermeture de ggml/Metal en quittant, corrigée par `31cf134` ; aucun depuis | aucun plantage non compris |
 | 0.8 | Essais réels restants : agenda du Mac (EventKit), Scribe en appel, mémoire à la voix | chacun essayé une fois |

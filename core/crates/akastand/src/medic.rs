@@ -159,6 +159,17 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
         let before = lat_avg(e.db.kv_get(&format!("latence:{}", (now - chrono::Duration::days(7)).format("%G-S%V"))).await.ok().flatten()).map(|b| format!(" · semaine dernière {:.1} s", b as f64 / 1000.0)).unwrap_or_default();
         checks.push(check("fiabilité", "Délai jusqu'au premier mot", true, if ms > 2500 { Health::Warn } else { Health::Ok }, Some(ms as u32), format!("{:.1} s en moyenne cette semaine{before}", ms as f64 / 1000.0)));
     }
+    // demandes qu'aucun outil ne permettait, 7 derniers jours (les plus fréquentes d'abord)
+    let week = akastan_core::store::now_ms() - 7 * 24 * 3600 * 1000;
+    let mut missing: Vec<(String, u64)> = e.db.kv_get(crate::alfred::MISSING).await.ok().flatten().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+        .filter(|m| m["le"].as_i64().unwrap_or(0) >= week)
+        .filter_map(|m| Some((m["demande"].as_str()?.to_string(), m["n"].as_u64().unwrap_or(1))))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort_by_key(|m| std::cmp::Reverse(m.1));
+        let list = missing.iter().take(5).map(|(d, n)| if *n > 1 { format!("{d} (×{n})") } else { d.clone() }).collect::<Vec<_>>().join(" ; ");
+        checks.push(check("fiabilité", "Demandes sans outil", false, Health::Ok, None, format!("{} cette semaine : {list}", missing.len())));
+    }
     // coûts du cerveau (équivalent API avec l'abonnement Claude)
     let tz = s.tz();
     let m = akastan_core::usage::month(&e.db, tz).await.unwrap_or_default();
