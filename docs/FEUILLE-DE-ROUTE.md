@@ -113,9 +113,9 @@ et pose des questions quand il ne sait pas.
 
 | # | Tâche | Terminé quand |
 |---|---|---|
-| 9.0 | Mesuré le 05/12 (`akastand selftest vitesse`) : le délai vient de la réflexion de Claude chez Eden, pas du cache ; choix du cerveau de la voix à faire (plan détaillé : [`POUR-UNE-IA.md`](POUR-UNE-IA.md) §8) | premier mot sous 0,8 s (phrase simple), 1,5 s (avec outil) |
+| 9.0 | ✅ Mesuré le 05/12 (`akastand selftest vitesse`) : le délai venait de la réflexion de Claude chez Eden, pas du cache ; voix passée sur l'abonnement Claude (`--effort low`), Eden gardé pour le téléphone ; transcription anticipée dès chaque pause, sans repli de Whisper ; accusés de réception joués sans réseau (plan détaillé : [`POUR-UNE-IA.md`](POUR-UNE-IA.md) §8) | premier mot sous 0,8 s (phrase simple), 1,5 s (avec outil) |
 | 9.1 | Façade parole à parole | latence et naturel meilleurs que la chaîne actuelle, mesurés |
-| 9.2 | Routeur derrière : raisonnement et outils, tri local, lecture d'écran, apprentissage | chaque tâche part vers le bon modèle |
+| 9.2 | 🟡 (05/12) outil `cerveau_fort` vers `brain.heavy_provider`, `akastand selftest routeur` 5/6 ; reste : tri local, lecture d'écran, apprentissage — Routeur derrière : raisonnement et outils, tri local, lecture d'écran, apprentissage | chaque tâche part vers le bon modèle |
 | 9.3 | À vérifier avant : appels d'outils, voix d'Alfred gardée, ⚠️ audio qui quitte le Mac si le modèle est hébergé | choix écrit avec ses coûts |
 | 9.4 | ✅ (`akastan-voice/src/kws.rs`, voix de Monsieur apprise) Détecteur dédié du mot « Alfred » | 1 ms au lieu de 100 ms par phrase |
 

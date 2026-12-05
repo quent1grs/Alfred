@@ -142,12 +142,13 @@ Réglages de Monsieur (`settings.toml`, section `[brain]`) :
 
 | Besoin | Fournisseur |
 |---|---|
-| Conversation à la maison (`voice_provider`) | `eden` : Eden AI, `amazon/anthropic.claude-sonnet-5-5@eu` (Claude sur Bedrock, en Europe) |
-| Téléphone (`phone_provider`) | `eden` |
+| Conversation à la maison (`voice_provider`) | `claude` : abonnement Claude Code, Sonnet 5.5, `--effort low` (sans réflexion ; depuis le 05/12, auparavant `eden`) |
+| Cerveau fort (`heavy_provider`, outil `cerveau_fort`) | `claude-fort` : abonnement Claude Code, Sonnet 5.5, `reasoning_effort = "high"` |
 | Nuit, Vigile, juge | `local` : Ollama `qwen3:8b` |
 | Aussi déclarés | `claude` (abonnement Claude Code, `claude-sonnet-5-5`), `smartagt` (`openai/gpt-6-luna`) |
 | Voix | ElevenLabs `eleven_flash_v2_5`, en flux par WebSocket, phrase par phrase |
-| Transcription | Whisper large-v3-turbo local ; après la phrase secrète en appel, ElevenLabs Scribe |
+| Transcription | Whisper large-v3-turbo local, sans repli (`temperature_inc = 0`), fenêtre ajustée, **anticipée dès chaque pause** ; après la phrase secrète en appel, ElevenLabs Scribe |
+| Eden AI (`eden`) | Téléphone et canal écrit (`phone_provider`) |
 | Serveurs MCP | apify (13 outils), via Code Mode |
 
 ## 6. Où en est chaque phase (`docs/FEUILLE-DE-ROUTE.md`)
@@ -186,11 +187,13 @@ dans `docs/ESSAIS.md`. Alfred Medic (Réglages > Alfred Medic) montre la fiabili
 - Période d'apprentissage : 14 journées actives, en pause à la voix ou d'un geste. Les gestes sont résumés chaque
   nuit puis effacés ; les numéros de 8 chiffres ou plus et les jetons d'URL sont masqués.
 - Vérification du HUD par les cadres, en texte, sans image (trop cher en jetons).
+- Voix à la maison sur l'abonnement Claude, sans réflexion ; cerveau fort par l'outil `cerveau_fort` ; Eden pour
+  le téléphone ; transcription toujours locale (05/12, ⚠️ les phrases vont chez Anthropic aux États-Unis au lieu de
+  Bedrock en Europe).
 - L'animation d'entrée des vagues est rangée dans le skill `.claude/skills/hud-entree-vagues`.
 - **En attente de Monsieur** :
   - S14 : la phrase secrète tapée dans Messages reste dans l'historique ; faut-il une phrase écrite différente de
     la phrase orale ?
-  - Choix du cerveau de la voix, voir §8.
 
 ## 8. Phase 9 — Modèles
 
@@ -220,6 +223,25 @@ outils, la voix d'Alfred ni la vie privée.
 
 ### 8.2 Ce qui existe déjà
 
+**Fait le 05/12 :**
+- **Transcription locale rapide et anticipée** (`akastan-voice/src/stt.rs`, `home.rs`).
+  - Sans le repli de Whisper (`temperature_inc = 0`), une transcription passe de 1,1 s à 0,3–0,6 s.
+  - Le découpeur signale le début de chaque pause (`Seg::Pause`). La transcription part en fond et sert si
+    Monsieur ne reprend pas.
+  - Attente après la fin de phrase : de 257–612 ms à 0–126 ms (exemple `stream_bench`).
+  - Hors conversation, l'anticipation ne part que si le détecteur dédié a entendu « Alfred ».
+- **Accusés de réception** (`akastand/src/remote_home.rs`).
+  - Trois phrases synthétisées une fois avec la voix d'Alfred, gardées dans `voix-cache/`.
+  - Jouées sans réseau quand un outil travaille depuis 400 ms et qu'Alfred n'a rien dit.
+  - Jamais pour un simple affichage.
+- **Routeur.**
+  - La conversation tourne sur un cerveau vif (Claude, `--effort low`).
+  - L'outil `cerveau_fort` (`engine.rs`, `heavy_tool`) confie une tâche de réflexion au fournisseur
+    `brain.heavy_provider` : mêmes outils, contamination propagée.
+  - `akastand selftest routeur` : 5 sur 6.
+
+**Déjà là avant :**
+
 - **9.4 Détecteur dédié du mot « Alfred » : ✅ fait.**
   - Code : `akastan-voice/src/kws.rs`.
   - Voix de Monsieur apprise : `alfred-voix.json`, via `akastan apprendre-alfred`.
@@ -234,12 +256,12 @@ outils, la voix d'Alfred ni la vie privée.
 
 | # | Tâche | Gain attendu | Coût ⚠️ |
 |---|---|---|---|
-| 9.0 | **Choisir le cerveau de la voix**. Recommandé : l'abonnement Claude pour la maison ; Eden pour le téléphone et le reste. | Phrase qui fait réfléchir : environ 1 s au lieu de 2 à 3,5 s | Compte sur le forfait Claude ; les phrases vont chez Anthropic (États-Unis) au lieu de Bedrock en Europe |
-| 9.1a | **Première phrase par un modèle rapide.** Haiku (ou un modèle sans réflexion) dit tout de suite une phrase utile ou une simple prise en compte, pendant que le cerveau principal travaille. | Silence perçu sous 0,8 s | Un petit appel en plus par tour ; risque de première phrase contredite par la suite |
-| 9.1b | **Formules préenregistrées** (« Bien, Monsieur », « Un instant ») jouées sans réseau quand un outil prend du temps. | Plus de silence pendant les outils | Aucun ; ne réduit pas le vrai délai |
+| 9.0 | ✅ (05/12) **Choisir le cerveau de la voix**. Recommandé : l'abonnement Claude pour la maison ; Eden pour le téléphone et le reste. | Phrase qui fait réfléchir : environ 1 s au lieu de 2 à 3,5 s | Compte sur le forfait Claude ; les phrases vont chez Anthropic (États-Unis) au lieu de Bedrock en Europe |
+| 9.1a | Remplacée par le routeur (9.2) : le cerveau de la conversation est déjà vif. **Première phrase par un modèle rapide.** Haiku (ou un modèle sans réflexion) dit tout de suite une phrase utile ou une simple prise en compte, pendant que le cerveau principal travaille. | Silence perçu sous 0,8 s | Un petit appel en plus par tour ; risque de première phrase contredite par la suite |
+| 9.1b | ✅ (05/12) **Formules préenregistrées** (« Bien, Monsieur », « Un instant ») jouées sans réseau quand un outil prend du temps. | Plus de silence pendant les outils | Aucun ; ne réduit pas le vrai délai |
 | 9.1c | **Démarrage anticipé.** Préparer la réponse dès 400 ms de pause, et l'abandonner si Monsieur reprend la parole. | 300 à 500 ms | Appels gâchés ; à brancher sur Smart Turn |
-| 9.1d | **Transcription en flux à la maison** (Scribe, déjà en place pour les appels). | 200 à 500 ms | La voix part chez ElevenLabs pendant qu'il parle (sans conservation) ; à proposer comme option |
-| 9.2 | **Routeur.** Chaque tâche part vers le bon modèle : conversation (rapide), raisonnement et outils (fort), tri local (Ollama), lecture d'écran, apprentissage. Partir de `fastpath.rs` et de `[brain]`. | Coût et délai adaptés à chaque tâche | Complexité ; à mesurer dans Alfred Medic |
+| 9.1d | ✅ (05/12) **Transcription anticipée, en local** (et non Scribe) : lancée à chaque pause, prête quand Smart Turn conclut. | 250 à 600 ms | Le grand modèle tourne un peu plus souvent pendant la parole (carte graphique) |
+| 9.2 | ✅ (05/12, première version) **Routeur.** Chaque tâche part vers le bon modèle : conversation (rapide), raisonnement et outils (fort), tri local (Ollama), lecture d'écran, apprentissage. Partir de `fastpath.rs` et de `[brain]`. | Coût et délai adaptés à chaque tâche | Complexité ; à mesurer dans Alfred Medic |
 | 9.3 | **Étude « parole à parole »** (un modèle qui écoute et parle directement, comme OpenAI Realtime ou Gemini Live, ou un modèle local). À vérifier : qualité des appels d'outils, voix d'Alfred gardée (ElevenLabs « Paul K »), prix à la minute, audio qui quitte le Mac. Ce modèle serait une façade qui délègue au cerveau dès qu'il faut agir. | 0,3 à 0,5 s | ⚠️ Tout l'audio part chez le fournisseur ; il faudrait refaire la personnalité et la validation des actions ; prix plus élevé. Choix à écrire avec ses coûts avant de coder. |
 | 9.4 | Détecteur du mot « Alfred » | — | ✅ fait |
 
@@ -247,7 +269,27 @@ outils, la voix d'Alfred ni la vie privée.
 Medic > Fiabilité > « Délai jusqu'au premier mot » (moyenne de la semaine) et les lignes `minutage :` du journal.
 Objectif : sous 0,8 s pour les phrases simples, sous 1,5 s avec un outil.
 
-## 9. Pièges connus
+## 9. Interfaces à garder propres pour un produit
+
+Akastan est l'outil de Monsieur. Trois de ses choix seraient des murs pour un inconnu :
+- l'accès complet au disque pour lire Messages ;
+- les mots de passe d'application au lieu d'OAuth ;
+- Ollama, Linphone et la ligne SIP OVH configurés à la main.
+
+On ne les change pas maintenant. Mais **tout nouveau code de ces couches passe par une interface (trait Rust)**,
+pour pouvoir brancher plus tard OAuth ou un relais géré sans refaire le noyau.
+
+| Couche | Déjà derrière un trait | Pas encore |
+|---|---|---|
+| Cerveau | `Session` (akastan-brain), `Backend` (llm) | — |
+| Connecteurs | `Connector` (lecture, actions) | L'authentification de chaque connecteur (mot de passe d'application, clés) est dans le connecteur. Cible : un trait `Credentials` (mot de passe d'application aujourd'hui, OAuth ou relais demain). |
+| Secrets | `secrets::Backend` (trousseau, coffre fichier) | — |
+| Validation | `ApprovalNotifier`, `Judge` | — |
+| Alertes et appels | `Escalation` (pipeline) | `call.rs` / `phone.rs` parlent directement à Linphone/OVH (rsipstack). Cible : un trait `Telephony` (appeler, raccrocher, flux audio). |
+| Canal écrit | — | `text.rs` lit `chat.db` et envoie par AppleScript. Cible : un trait `TextChannel` (recevoir, envoyer, service), iMessage d'abord, relais géré ensuite. |
+| Voix | `AudioOut` | La synthèse est le type `ElevenLabs` ; un trait `Tts` permettrait une autre voix. |
+
+## 10. Pièges connus
 
 - `cargo fmt` est interdit : il reformaterait des fichiers entiers.
 - Python 3.15 n'est pas pris en charge par graphify : utiliser `uv tool install --python 3.13 graphifyy`.
