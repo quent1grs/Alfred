@@ -907,7 +907,16 @@ impl Engine {
         let home = Arc::new(Mutex::new(None));
         let escalation = Arc::new(Escalate { hud: hud.clone(), home: home.clone(), phone: phone.clone() });
         let judge_router = router.clone();
-        let pipeline = Arc::new(Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end)));
+        // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
+        let on_demand = crate::ollama::OnDemand::new(&local.base_url);
+        let wake = on_demand.clone();
+        let pipeline = Arc::new(
+            Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end))
+                .with_wake(Arc::new(move || {
+                    let w = wake.clone();
+                    Box::pin(async move { w.ensure().await })
+                })),
+        );
 
         let engine = Arc::new(Self {
             settings,
@@ -933,7 +942,7 @@ impl Engine {
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
             mcp_read_only: RwLock::new(Default::default()),
             phone,
-            ollama: crate::ollama::OnDemand::new(&local.base_url),
+            ollama: on_demand,
             notes,
             blocks,
             journal,
@@ -1059,11 +1068,9 @@ impl Engine {
         });
     }
 
-    /// Passe des événements au pipeline, en réveillant Ollama si le Vigile doit trier.
+    /// Passe des événements au pipeline ; Ollama n'est réveillé que si le Vigile a du nouveau à trier (voir
+    /// `Pipeline::with_wake`) : un relevé qui ne ramène que des événements déjà vus ne le lance plus.
     async fn ingest(&self, events: Vec<Event>) {
-        if events.iter().any(|e| e.forced.is_none()) {
-            self.ollama.ensure().await;
-        }
         if let Err(e) = self.pipeline.ingest(events).await {
             tracing::warn!(erreur = %e, "pipeline");
         }

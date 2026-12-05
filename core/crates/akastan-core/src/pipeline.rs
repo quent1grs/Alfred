@@ -53,11 +53,20 @@ pub struct Pipeline {
     presence: Presence,
     tz: Tz,
     quiet: (u8, u8),
+    /// Réveille le modèle local juste avant que le Vigile ait vraiment à trier (après le tri des doublons).
+    wake: Option<Wake>,
 }
+
+pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
     pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, tz: Tz, quiet: (u8, u8)) -> Self {
-        Self { db, memory, vigile, escalation, presence, tz, quiet }
+        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None }
+    }
+
+    pub fn with_wake(mut self, wake: Wake) -> Self {
+        self.wake = Some(wake);
+        self
     }
 
     /// Traite un lot d'événements ; renvoie les alertes diffusées.
@@ -68,7 +77,14 @@ impl Pipeline {
         }
         // les niveaux imposés par une règle ne coûtent aucun appel au modèle
         let (forced, judged): (Vec<_>, Vec<_>) = new.into_iter().partition(|e| e.forced.is_some());
-        let decisions = if judged.is_empty() { Default::default() } else { self.vigile.decide(&judged, &self.memory.context(20).await?).await };
+        let decisions = if judged.is_empty() {
+            Default::default()
+        } else {
+            if let Some(w) = &self.wake {
+                w().await;
+            }
+            self.vigile.decide(&judged, &self.memory.context(20).await?).await
+        };
         let mut out = Vec::new();
         for e in forced.iter().chain(judged.iter()) {
             let (level, reason) = match &e.forced {
@@ -180,6 +196,26 @@ mod tests {
             quiet,
         );
         (p, rec)
+    }
+
+    #[tokio::test]
+    async fn local_model_woken_only_for_new_events() {
+        let (p, _) = pipeline(true, (0, 0));
+        let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w = woken.clone();
+        let p = p.with_wake(Arc::new(move || {
+            w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { true })
+        }));
+        let ev = || Event::new("calendar", "agenda", "rdv-1", "Dentiste");
+        p.ingest(vec![ev()]).await.unwrap();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // le même événement au relevé suivant : déjà vu, le modèle n'est pas réveillé
+        p.ingest(vec![ev()]).await.unwrap();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // une règle décide seule : pas de modèle non plus
+        p.ingest(vec![Event::new("bank", "treasury", "t", "Découvert").force(Level::Notify, "rule:treasury")]).await.unwrap();
+        assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
