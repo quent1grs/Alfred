@@ -28,6 +28,8 @@ pub struct OpenAiSession {
     history: Vec<Message>,
     tools: ToolBox,
     usage: std::sync::Mutex<crate::Usage>,
+    /// `reasoning_effort` envoyé tel quel ; vide : rien.
+    reasoning: String,
 }
 
 impl OpenAiSession {
@@ -45,7 +47,13 @@ impl OpenAiSession {
             history: vec![Message::system(system)],
             tools,
             usage: Default::default(),
+            reasoning: String::new(),
         })
+    }
+
+    pub fn reasoning(mut self, effort: &str) -> Self {
+        self.reasoning = effort.trim().to_string();
+        self
     }
 
     fn body(&self) -> Value {
@@ -72,6 +80,14 @@ impl OpenAiSession {
         let mut b = json!({"model": self.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, "temperature": 0.7, "max_tokens": MAX_TOKENS});
         if !tools.is_empty() {
             b["tools"] = json!(tools);
+        }
+        // « { … } » : champs ajoutés tels quels au corps (réglages propres à une passerelle) ; sinon reasoning_effort
+        if let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(&self.reasoning) {
+            for (k, v) in extra {
+                b[k] = v;
+            }
+        } else if !self.reasoning.is_empty() {
+            b["reasoning_effort"] = json!(self.reasoning);
         }
         b
     }
@@ -109,6 +125,12 @@ impl OpenAiSession {
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
                 if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                    // cache des consignes (Anthropic/Bedrock via passerelle) : noms selon la passerelle
+                    let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                    let read = n("/cache_read_input_tokens").max(n("/prompt_tokens_details/cached_tokens"));
+                    let write = n("/cache_creation_input_tokens").max(n("/prompt_tokens_details/cache_write_tokens")).max(n("/prompt_tokens_details/cache_creation_tokens"));
+                    tracing::info!(entree = n("/prompt_tokens"), cache_lu = read, cache_ecrit = write, reflexion = n("/completion_tokens_details/reasoning_tokens"), "usage du cerveau");
+                    tracing::debug!(usage = %u, "usage brut");
                     self.usage.lock().unwrap().add(crate::Usage {
                         input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
                         output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),

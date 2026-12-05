@@ -1671,7 +1671,7 @@ impl SettingsWindow {
                     this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                     let _ = this.edit(|st| {
                         let id = if st.providers.iter().any(|p| p.id == "openrouter") { format!("openrouter-{}", st.providers.len()) } else { "openrouter".into() };
-                        st.providers.push(Provider { id, label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true });
+                        st.providers.push(Provider { id, label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true, reasoning_effort: String::new() });
                     });
                     cx.notify();
                 })))
@@ -1687,6 +1687,7 @@ impl SettingsWindow {
                             model: "modele".into(),
                             local: false,
                             enabled: true,
+                            reasoning_effort: String::new(),
                         });
                     });
                     cx.notify();

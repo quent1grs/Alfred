@@ -79,6 +79,7 @@ fn main() {
         (Some("selftest"), Some("net")) => std::process::exit(selftest_net()),
         (Some("selftest"), Some("ton")) => std::process::exit(selftest_tone()),
         (Some("selftest"), Some("navigateur")) => std::process::exit(selftest_browser()),
+        (Some("selftest"), Some("vitesse")) => std::process::exit(selftest_speed(&layout, args.get(2).map(String::as_str), args.get(3).map(String::as_str))),
         (Some("selftest"), _) => std::process::exit(selftest()),
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
@@ -370,6 +371,80 @@ fn selftest() -> i32 {
             eprintln!("erreur : {e}");
             return 1;
         }
+        0
+    })
+}
+
+/// `akastand selftest vitesse` : trois répliques au vrai cerveau de la voix (réglages et trousseau de Monsieur),
+/// délai jusqu'au premier mot de chacune ; le journal montre le cache des consignes (`usage du cerveau`).
+/// `akastand selftest vitesse low [modèle]` : essaie un autre `reasoning_effort` (« - » : inchangé) ou modèle. Coûte trois tours du cerveau.
+fn selftest_speed(layout: &akastan_core::profiles::Layout, effort: Option<&str>, model: Option<&str>) -> i32 {
+    use akastan_brain::tools::{Tool, ToolBox};
+    use serde_json::json;
+    let s = match Settings::load(&layout.settings_path(MAIN)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("réglages : {e}");
+            return 1;
+        }
+    };
+    let vault = match akastan_core::secrets::Vault::for_profile(layout, MAIN) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("trousseau : {e}");
+            return 1;
+        }
+    };
+    let Some(mut provider) = s.providers.iter().find(|p| p.id == s.brain.voice_provider).cloned() else {
+        eprintln!("cerveau de la voix introuvable : {}", s.brain.voice_provider);
+        return 1;
+    };
+    if let Some(e) = effort.filter(|e| !e.is_empty() && *e != "-") {
+        provider.reasoning_effort = e.into();
+    }
+    if let Some(m) = model {
+        // un identifiant de fournisseur (« claude ») ou un modèle du fournisseur de la voix
+        match s.providers.iter().find(|p| p.id == m) {
+            Some(p) => provider = p.clone(),
+            None => provider.model = m.into(),
+        }
+    }
+    println!("cerveau : {} ({}), réflexion : {}", provider.label, provider.model, if provider.reasoning_effort.is_empty() { "par défaut" } else { &provider.reasoning_effort });
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
+    rt.block_on(async {
+        let ok = |v: serde_json::Value| async move { v };
+        let tools = ToolBox::new(vec![
+            Tool::new("meteo", "Prévisions météo.", json!({"type": "object", "properties": {"jour": {"type": "integer"}}}), move |_, _| ok(json!({"demain": {"min": 3, "max": 9}}))),
+            Tool::new("rappel_ajouter", "Ajouter un rappel.", json!({"type": "object", "properties": {"texte": {"type": "string"}, "quand": {"type": "string"}}}), move |_, _| ok(json!({"ok": true}))),
+        ]);
+        let system = akastan_brain::persona::home(&s.general.home_city);
+        let mut session = match akastan_brain::open(&provider, &vault, system, tools).await {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("ouverture : {e}");
+                return 1;
+            }
+        };
+        for t in ["Bonjour Alfred.", "Quelle heure est-il à New York, à peu près ?", "Merci, ce sera tout."] {
+            let (tx, mut rx) = unbounded_channel::<String>();
+            let start = std::time::Instant::now();
+            let first = tokio::spawn(async move {
+                let mut first = None;
+                let mut text = String::new();
+                while let Some(x) = rx.recv().await {
+                    if first.is_none() && !x.trim().is_empty() {
+                        first = Some(start.elapsed());
+                    }
+                    text.push_str(&x);
+                }
+                (first, text)
+            });
+            let r = session.say(t, tx, tokio_util::sync::CancellationToken::new()).await;
+            let (f, text) = first.await.unwrap_or_default();
+            let f = f.map(|d| format!("{} ms", d.as_millis())).unwrap_or_else(|| "aucun mot".into());
+            println!("« {t} » : premier mot {f}, total {} ms — {}{}", start.elapsed().as_millis(), text.trim(), r.err().map(|e| format!(" (erreur : {e})")).unwrap_or_default());
+        }
+        session.close().await;
         0
     })
 }

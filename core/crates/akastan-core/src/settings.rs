@@ -433,6 +433,10 @@ pub struct Provider {
     pub local: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Réflexion avant de répondre (`reasoning_effort` des API compatibles OpenAI : « none », « low »…). Vide :
+    /// non envoyé, le fournisseur décide. Moins de réflexion, premier mot plus tôt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
 }
 
 /// Comment Akastan s'authentifie auprès d'un serveur MCP distant.
@@ -465,6 +469,7 @@ impl Provider {
                 model: "claude-sonnet-5-5".into(),
                 local: false,
                 enabled: true,
+                reasoning_effort: String::new(),
             },
             Provider {
                 id: "local".into(),
@@ -474,6 +479,7 @@ impl Provider {
                 model: "qwen3:8b".into(),
                 local: true,
                 enabled: true,
+                reasoning_effort: String::new(),
             },
         ]
     }
@@ -951,6 +957,7 @@ mod tests {
             model: "m".into(),
             local: false,
             enabled: true,
+            reasoning_effort: String::new(),
         });
         assert!(s.validate().is_err());
         let mut s = Settings::default();

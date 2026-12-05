@@ -73,7 +73,7 @@ pub async fn open(provider: &Provider, vault: &Vault, system: String, tools: Too
             if provider.needs_key() && key.is_none() {
                 return Err(Error::Provider(format!("{} : clé d'API manquante (Réglages > Cerveau)", provider.label)));
             }
-            Box::new(openai::OpenAiSession::new(&provider.base_url, &provider.model, key, system, tools)?)
+            Box::new(openai::OpenAiSession::new(&provider.base_url, &provider.model, key, system, tools)?.reasoning(&provider.reasoning_effort))
         }
         ProviderKind::Ollama => {
             let base = format!("{}/v1", provider.base_url.trim_end_matches('/'));

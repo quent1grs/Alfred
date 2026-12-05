@@ -168,6 +168,7 @@ pub fn apply_env(env: &BTreeMap<String, Zeroizing<String>>, s: &mut Settings, va
                 model: model.into(),
                 local: false,
                 enabled: true,
+                reasoning_effort: String::new(),
             });
         }
         r.settings.push(format!("fournisseur {id}"));

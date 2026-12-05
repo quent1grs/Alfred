@@ -282,7 +282,7 @@ impl Wizard {
                 c = c.child(chip("b-openrouter-preset", "OpenRouter — une clé, des centaines de modèles", or_on).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                     w.put(cx, |s| {
                         if !s.providers.iter().any(|p| p.id == "openrouter") {
-                            s.providers.push(akastan_core::settings::Provider { id: "openrouter".into(), label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true });
+                            s.providers.push(akastan_core::settings::Provider { id: "openrouter".into(), label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true, reasoning_effort: String::new() });
                         }
                         s.brain.voice_provider = "openrouter".into();
                     });
