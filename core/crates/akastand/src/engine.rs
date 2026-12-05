@@ -67,7 +67,7 @@ impl Escalation for Escalate {
         };
         let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(if a.level == Level::Call { "urgent" } else { "à voir" }).rows(vec![Row::text(a.reason.clone())])));
         if let Some(h) = self.home.lock().await.as_ref() {
-            let text = if a.level == Level::Call { "Pardonnez-moi d'interrompre, Monsieur : une affaire urgente requiert votre attention." } else { "Un point mérite votre attention." };
+            let text = if a.level == Level::Call { crate::remote_home::URGENT } else { crate::remote_home::ATTENTION };
             let context = format!("Alerte ({:?}) : {}. Pourquoi : {}. Contenu : {}. Monsieur vient d'en être averti ; réponds à ses questions, propose d'agir.", a.level, a.title, a.reason, a.body.chars().take(1500).collect::<String>());
             let _ = h.send(HomeCommand::Announce { text: text.into(), context });
         }

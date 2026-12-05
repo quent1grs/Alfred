@@ -36,6 +36,33 @@ const ACK_AFTER_MS: i64 = 400;
 /// Rang de l'accusé de réception suivant (les phrases tournent).
 static NEXT_ACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Annonce d'une alerte (voir `engine::Escalate`). Plusieurs alertes arrivées ensemble sont regroupées en une
+/// seule annonce (« Trois points méritent votre attention »), au lieu de la même phrase répétée.
+pub const ATTENTION: &str = "Un point mérite votre attention.";
+pub const URGENT: &str = "Pardonnez-moi d'interrompre, Monsieur : une affaire urgente requiert votre attention.";
+/// Attente d'autres alertes avant d'annoncer.
+const GATHER: Duration = Duration::from_millis(1500);
+/// Une nouvelle alerte peu après une annonce : « Encore un point » plutôt que la phrase d'entrée.
+const RECENT: Duration = Duration::from_secs(120);
+
+fn is_alert(text: &str) -> bool {
+    text == ATTENTION || text == URGENT
+}
+
+/// Phrase d'annonce pour `n` alertes, dont `urgent` urgentes ; `again` : une annonce vient d'être faite.
+fn attention_phrase(n: usize, urgent: usize, again: bool) -> String {
+    const WORDS: [&str; 9] = ["Un", "Deux", "Trois", "Quatre", "Cinq", "Six", "Sept", "Huit", "Neuf"];
+    let count = |n: usize| WORDS.get(n.wrapping_sub(1)).map_or(n.to_string(), |w| w.to_string());
+    match (n, urgent, again) {
+        (1, 1, _) => URGENT.into(),
+        (1, 0, true) => "Encore un point, Monsieur.".into(),
+        (1, _, false) => ATTENTION.into(),
+        (n, 0, true) => format!("Encore {} points.", count(n).to_lowercase()),
+        (n, 0, false) => format!("{} points méritent votre attention.", count(n)),
+        (n, _, _) => format!("Pardonnez-moi d'interrompre, Monsieur : {} points requièrent votre attention, dont un urgent.", count(n).to_lowercase()),
+    }
+}
+
 /// Capte la voix synthétisée au lieu de la jouer (mise en cache des accusés de réception).
 #[derive(Default)]
 struct Capture {
@@ -261,6 +288,7 @@ impl RemoteHome {
         let mut hide_at: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut queue: Vec<HomeCommand> = Vec::new();
+        let mut last_alert: Option<Instant> = None;
         // accusés de réception prêts d'avance (trois courtes synthèses, une seule fois pour une voix donnée), en fond
         let engine = self.engine.clone();
         tokio::spawn(async move {
@@ -370,12 +398,40 @@ impl RemoteHome {
                 }
                 HomeCommand::Interrupt => self.voice.flush(),
                 HomeCommand::Announce { text, context } => {
+                    let mut text = text;
+                    let mut contexts = vec![context];
+                    if is_alert(&text) {
+                        // alertes arrivées ensemble : une seule annonce
+                        let mut urgent = usize::from(text == URGENT);
+                        let mut take = |t: &str, c: String, contexts: &mut Vec<String>| {
+                            urgent += usize::from(t == URGENT);
+                            contexts.push(c);
+                        };
+                        let mut rest = Vec::new();
+                        for q in queue.drain(..) {
+                            match q {
+                                HomeCommand::Announce { text: t, context: c } if is_alert(&t) => take(&t, c, &mut contexts),
+                                other => rest.push(other),
+                            }
+                        }
+                        queue = rest;
+                        let until = tokio::time::Instant::now() + GATHER;
+                        while let Ok(Some(m)) = tokio::time::timeout_at(until, rx.recv()).await {
+                            match m {
+                                HomeCommand::Announce { text: t, context: c } if is_alert(&t) => take(&t, c, &mut contexts),
+                                other => queue.push(other),
+                            }
+                        }
+                        let again = last_alert.is_some_and(|t: Instant| t.elapsed() < RECENT) && conv.is_some();
+                        text = attention_phrase(contexts.len(), urgent, again);
+                        last_alert = Some(Instant::now());
+                    }
                     if conv.is_none() {
                         conv = self.start(&mut hide_at).await;
                     }
                     if let Some(c) = conv.as_mut() {
                         c.tools.taint(); // le contexte d'une alerte vient de l'extérieur
-                        c.session.note(&context).await;
+                        c.session.note(&contexts.join("\n")).await;
                         self.say_text(&text).await;
                         c.last_activity = Instant::now();
                         self.hud(HudCommand::Presence(Presence::Listening));
@@ -706,6 +762,15 @@ impl RemoteHome {
 #[cfg(test)]
 mod echo_tests {
     use super::*;
+
+    #[test]
+    fn several_alerts_make_one_announcement() {
+        assert_eq!(attention_phrase(1, 0, false), ATTENTION);
+        assert_eq!(attention_phrase(3, 0, false), "Trois points méritent votre attention.");
+        assert_eq!(attention_phrase(2, 1, false), "Pardonnez-moi d'interrompre, Monsieur : deux points requièrent votre attention, dont un urgent.");
+        assert_eq!(attention_phrase(1, 0, true), "Encore un point, Monsieur.");
+        assert_eq!(attention_phrase(12, 0, false), "12 points méritent votre attention.");
+    }
 
     #[test]
     fn own_voice_is_recognised_but_monsieur_is_not() {
