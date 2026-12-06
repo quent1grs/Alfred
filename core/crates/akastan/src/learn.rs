@@ -98,6 +98,20 @@ mod imp {
         fn CGEventGetLocation(ev: Ref) -> CGPoint;
         fn AXUIElementPerformAction(el: Ref, action: Ref) -> i32;
         fn AXUIElementSetAttributeValue(el: Ref, attr: Ref, value: Ref) -> i32;
+        fn AXUIElementGetPid(el: Ref, pid: *mut i32) -> i32;
+        fn AXUIElementSetMessagingTimeout(el: Ref, secs: f32) -> i32;
+    }
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> Ref;
+        fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut CGRect) -> bool;
+        static kCGWindowOwnerPID: Ref;
+        static kCGWindowBounds: Ref;
+    }
+    unsafe extern "C" {
+        static _dispatch_main_q: c_void;
+        fn dispatch_sync_f(queue: *const c_void, ctx: *mut c_void, work: extern "C" fn(*mut c_void));
+        fn pthread_main_np() -> i32;
     }
     #[link(name = "CoreFoundation", kind = "framework")]
     unsafe extern "C" {
@@ -110,6 +124,8 @@ mod imp {
         fn CFArrayGetCount(a: Ref) -> isize;
         fn CFArrayGetValueAtIndex(a: Ref, i: isize) -> Ref;
         fn CFArrayGetTypeID() -> usize;
+        fn CFDictionaryGetValue(d: Ref, key: Ref) -> Ref;
+        fn CFNumberGetValue(n: Ref, ty: isize, out: *mut c_void) -> bool;
         static kCFBooleanTrue: Ref;
     }
     const UTF8: u32 = 0x0800_0100;
@@ -119,6 +135,102 @@ mod imp {
     struct CGPoint {
         x: f64,
         y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct CGRect {
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+    }
+
+    /// Exécute `f` sur le fil principal et attend le résultat. Une requête d'accessibilité qui vise Akastan
+    /// lui-même (sa fenêtre, son icône de la barre des menus) est servie par AppKit dans notre processus, sur le
+    /// fil appelant : hors du fil principal, AppKit corrompt sa mémoire (plantage du 06/12, `malloc` : « pointer
+    /// being freed was not allocated »).
+    fn on_main<F: FnOnce() -> R, R>(f: F) -> R {
+        struct Job<F, R> {
+            f: Option<F>,
+            r: Option<R>,
+        }
+        extern "C" fn run<F: FnOnce() -> R, R>(ctx: *mut c_void) {
+            // SAFETY : `ctx` pointe sur le `Job` de l'appelant, bloqué jusqu'à la fin de cet appel.
+            let job = unsafe { &mut *(ctx as *mut Job<F, R>) };
+            if let Some(f) = job.f.take() {
+                job.r = Some(f());
+            }
+        }
+        // SAFETY : fonction sans argument.
+        if unsafe { pthread_main_np() } != 0 {
+            return f();
+        }
+        let mut job = Job { f: Some(f), r: None };
+        // SAFETY : file principale de libdispatch ; `dispatch_sync_f` ne rend la main qu'après `run`, donc `job`
+        // vit assez longtemps. Jamais appelé depuis le fil principal (vérifié plus haut), donc pas d'interblocage.
+        unsafe {
+            dispatch_sync_f(&raw const _dispatch_main_q, (&raw mut job).cast(), run::<F, R>);
+        }
+        job.r.expect("tâche du fil principal exécutée")
+    }
+
+    /// Processus de l'élément d'accessibilité.
+    fn pid_of(el: Ref) -> i32 {
+        let mut pid = 0;
+        // SAFETY : élément valide, sortie locale.
+        unsafe { AXUIElementGetPid(el, &mut pid) };
+        pid
+    }
+
+    /// Élément d'accessibilité passé au fil principal : l'appelant reste bloqué pendant l'usage et le garde
+    /// vivant.
+    #[derive(Clone, Copy)]
+    struct SendRef(Ref);
+    // SAFETY : un élément d'accessibilité est un objet Core Foundation immuable, utilisable d'un autre fil.
+    unsafe impl Send for SendRef {}
+    impl SendRef {
+        fn get(self) -> Ref {
+            self.0
+        }
+    }
+
+    fn me() -> i32 {
+        std::process::id() as i32
+    }
+
+    /// La fenêtre la plus en avant sous ce point est-elle à Akastan ? (Propriétaire et cadre des fenêtres : lisibles
+    /// sans l'autorisation d'enregistrement d'écran.)
+    fn own_window_at(x: f64, y: f64) -> bool {
+        // fenêtres à l'écran, de l'avant vers l'arrière, sans le bureau
+        // SAFETY : liste possédée (Copy), valeurs lues avec leur type vérifié par Core Foundation.
+        unsafe {
+            let list = Owned(CGWindowListCopyWindowInfo(1 | 16, 0));
+            if list.0.is_null() {
+                return false;
+            }
+            for i in 0..CFArrayGetCount(list.0) {
+                let d = CFArrayGetValueAtIndex(list.0, i);
+                let mut rect = CGRect::default();
+                let b = CFDictionaryGetValue(d, kCGWindowBounds);
+                if b.is_null() || !CGRectMakeWithDictionaryRepresentation(b, &mut rect) {
+                    continue;
+                }
+                if x < rect.x || y < rect.y || x >= rect.x + rect.w || y >= rect.y + rect.h {
+                    continue;
+                }
+                let n = CFDictionaryGetValue(d, kCGWindowOwnerPID);
+                let mut pid = 0i32;
+                // kCFNumberSInt32Type
+                return !n.is_null() && CFNumberGetValue(n, 3, (&raw mut pid).cast()) && pid == me();
+            }
+        }
+        false
+    }
+
+    /// Akastan est-il l'app au premier plan ?
+    fn own_front(sys: Ref) -> bool {
+        attr(sys, "AXFocusedApplication").is_some_and(|a| pid_of(a.0) == me())
     }
 
     /// Objet Core Foundation possédé : libéré à la fin.
@@ -222,6 +334,9 @@ mod imp {
 
     fn window_elements(sys: Ref) -> Result<(String, Vec<Element>), String> {
         let app = attr(sys, "AXFocusedApplication").ok_or("aucune app au premier plan (Accessibilité autorisée ?)")?;
+        if pid_of(app.0) == me() {
+            return Err("Akastan est au premier plan : passez d'abord à l'app voulue".into());
+        }
         let name = text(app.0, "AXTitle");
         let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow")).ok_or("aucune fenêtre ouverte")?;
         let mut out = Vec::new();
@@ -295,6 +410,9 @@ mod imp {
     pub fn record(stop: std::sync::Arc<std::sync::atomic::AtomicBool>, send: impl Fn(Vec<Value>)) {
         // SAFETY : élément système, libéré à la fin.
         let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
+        // une app qui ne répond pas ne bloque pas la boucle (ni le fil principal) plus d'une demi-seconde
+        // SAFETY : élément valide.
+        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.5) };
         let mut batch = Vec::new();
         let mut last_flush = Instant::now();
         let mut was_down = false;
@@ -307,7 +425,9 @@ mod imp {
             tick = tick.wrapping_add(1);
             // souris 20 fois par seconde ; app, fenêtre et champ 4 fois par seconde
             if tick.is_multiple_of(5) {
-                let (app, win) = front(sys.0);
+                let own = own_front(sys.0);
+                let s = SendRef(sys.0);
+                let (app, win) = if own { on_main(move || front(s.get())) } else { front(sys.0) };
                 if (app.clone(), win.clone()) != place && !app.is_empty() {
                     place = (app.clone(), win.clone());
                     batch.push(
@@ -315,7 +435,7 @@ mod imp {
                     );
                 }
                 // texte d'un champ : relevé quand Monsieur le quitte (pas touche par touche)
-                let f = focused_field(sys.0);
+                let f = if own { on_main(move || focused_field(s.get())) } else { focused_field(sys.0) };
                 if let Some((role, name, value)) = &field
                     && f.as_ref().is_none_or(|(r, n, _)| r != role || n != name)
                     && !value.is_empty()
@@ -331,18 +451,21 @@ mod imp {
                     let ev = Owned(CGEventCreate(std::ptr::null()));
                     CGEventGetLocation(ev.0)
                 };
-                let mut hit: Ref = std::ptr::null();
-                // SAFETY : sortie possédée par l'appelant (Owned).
-                if unsafe {
-                    AXUIElementCopyElementAtPosition(sys.0, at.x as f32, at.y as f32, &mut hit)
-                } == 0
-                    && !hit.is_null()
+                let s = SendRef(sys.0);
+                let probe = move || {
+                    let mut hit: Ref = std::ptr::null();
+                    // SAFETY : sortie possédée par l'appelant (Owned).
+                    let ok = unsafe {
+                        AXUIElementCopyElementAtPosition(s.get(), at.x as f32, at.y as f32, &mut hit)
+                    } == 0
+                        && !hit.is_null();
+                    ok.then(|| describe(Owned(hit).0))
+                };
+                let described = if own_window_at(at.x, at.y) { on_main(probe) } else { probe() };
+                if let Some((role, name)) = described
+                    && !role.is_empty()
                 {
-                    let hit = Owned(hit);
-                    let (role, name) = describe(hit.0);
-                    if !role.is_empty() {
-                        batch.push(json!({"t": now_ms(), "geste": "clic", "app": place.0, "role": role.trim_start_matches("AX"), "nom": name}));
-                    }
+                    batch.push(json!({"t": now_ms(), "geste": "clic", "app": place.0, "role": role.trim_start_matches("AX"), "nom": name}));
                 }
             }
             was_down = down;
