@@ -128,6 +128,22 @@ une »). Non validé à l'écran par Monsieur.
 Préparation par type (mail, rendez-vous, appel, paiement sans exécution seule) ; autonomie progressive après 3 ou 4
 validations sans retouche (voir `docs/VISION.md`).
 
+**État (08/12/2026)** : codée.
+- Préparation par type à partir d'un mail (`Vigile::draft_action`) : réponse, rendez-vous à l'agenda, rappel
+  d'échéance ; un paiement n'est jamais préparé pour être exécuté. L'appel via l'iPhone n'est pas préparé : aucune
+  source d'appels manqués n'est lue.
+- « Modifier » sur la carte d'une action prête : Alfred demande quoi changer et retouche la carte
+  (`action.modifier`) ; à la voix aussi (« plutôt à 15 h »). La première version est gardée (`action_edits`) : la
+  retouche nourrit les leçons de la nuit et remet l'autonomie à zéro.
+- Autonomie progressive (`akastan-core/src/autonomy.rs`) : 4 validations de suite sans retouche, par type d'action et
+  personne, puis proposée une fois comme action à valider ; retirée à la voix (`autonomie.retirer`) ou dans
+  Réglages → Mémoire (« Ce qu'Alfred fait seul »). Jamais : paiement, suppression, inconnu, invités extérieurs.
+- Facture ↔ prélèvement : la facture lue (montant, échéance, créancier) est rapprochée des prélèvements prévus du
+  dernier relevé (1 € ou 2 % près, ±10 jours) ; trouvée, PASSIF au plus ; absente, BRIEFING (URGENT à 2 jours).
+- Permissions : demande native de macOS d'abord ; le panneau des Réglages ne s'ouvre qu'après un refus (macOS ne
+  redemande plus) ou pour l'accès complet au disque (aucune demande native n'existe).
+Non validé à l'écran par Monsieur.
+
 ## Phase 6 : open space et identification du locuteur (après la phase 5), ~5 j
 
 But : Alfred fiable dans un bureau partagé, sans jamais répondre à un collègue ni être coupé par lui. Tout reste

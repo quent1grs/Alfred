@@ -131,6 +131,22 @@ pub fn met_today(slots: &[Slot], now: DateTime<Utc>, day_start: DateTime<Utc>) -
     slots.iter().filter(|s| s.start >= day_start && s.start <= now).flat_map(|s| s.attendees.iter().cloned()).collect()
 }
 
+/// Facture lue dans un mail (montant, échéance, créancier, prélèvement annoncé ou non).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Invoice {
+    pub amount: f64,
+    pub due: Option<chrono::NaiveDate>,
+    pub creditor: String,
+    pub direct_debit: bool,
+}
+
+/// Le prélèvement prévu sur le compte qui règle cette facture : même montant (à 1 € ou 2 % près) et date à
+/// 10 jours au plus de l'échéance (n'importe quelle date à venir si l'échéance est inconnue).
+pub fn debit_for<'a>(inv: &Invoice, upcoming: &'a [crate::finance::Upcoming]) -> Option<&'a crate::finance::Upcoming> {
+    let tol = (inv.amount.abs() * 0.02).max(1.0);
+    upcoming.iter().filter(|u| u.amount < 0.0 && (u.amount.abs() - inv.amount.abs()).abs() <= tol).find(|u| inv.due.is_none_or(|d| (u.date - d).num_days().abs() <= 10))
+}
+
 /// Adresse d'un en-tête « Nom <adresse> ».
 pub fn address(from: &str) -> String {
     let f = from.trim();
@@ -189,6 +205,17 @@ mod tests {
     fn slot(id: &str, loc: &str, h: i64, m: i64, dur_min: i64, now: DateTime<Utc>) -> Slot {
         let start = now + Duration::hours(h) + Duration::minutes(m);
         Slot { id: id.into(), title: id.into(), location: loc.into(), start, end: start + Duration::minutes(dur_min), attendees: vec![format!("{id}@x.fr")] }
+    }
+
+    #[test]
+    fn invoices_meet_their_direct_debit() {
+        use crate::finance::Upcoming;
+        let d = |s: &str| chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap();
+        let up = vec![Upcoming { date: d("2026-12-15"), amount: -54.9, label: "EDF (récurrent)".into() }, Upcoming { date: d("2026-12-20"), amount: 1200.0, label: "Salaire".into() }];
+        let inv = Invoice { amount: 54.0, due: Some(d("2026-12-12")), creditor: "EDF".into(), direct_debit: true };
+        assert_eq!(debit_for(&inv, &up).unwrap().label, "EDF (récurrent)");
+        assert!(debit_for(&Invoice { amount: 80.0, ..inv.clone() }, &up).is_none(), "autre montant");
+        assert!(debit_for(&Invoice { due: Some(d("2027-01-30")), ..inv }, &up).is_none(), "trop loin de l'échéance");
     }
 
     #[test]

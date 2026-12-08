@@ -218,6 +218,11 @@ pub trait ApprovalNotifier: Send + Sync {
     fn done(&self, id: &str);
 }
 
+/// Aperçu d'une action pour sa carte (corps d'un mail, texte d'un rappel, notes d'un rendez-vous).
+pub fn detail_of(params: &Value) -> String {
+    ["body", "texte", "notes"].iter().find_map(|k| params[*k].as_str()).unwrap_or_default().chars().take(1500).collect()
+}
+
 fn fold_words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .replace('œ', "oe")
@@ -404,6 +409,98 @@ impl ActionService {
         Ok(n == 1)
     }
 
+    /// Retouche d'une action en attente (« plutôt à 15 h », bouton « Modifier » puis la voix) : les valeurs de
+    /// `patch` remplacent les anciennes, la carte est remplacée. La première version est gardée : validée ensuite,
+    /// l'action compte comme retouchée (autonomie remise à zéro, leçon de la nuit).
+    pub async fn modify(&self, id: &str, patch: &Value) -> Result<Outcome> {
+        let i = id.to_string();
+        let row: Option<(String, String, String)> = self
+            .db
+            .call(move |c| Ok(c.query_row("SELECT name, params, origin FROM pending_actions WHERE id=?1 AND status='pending'", params![i], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))
+            .await?;
+        let Some((name, before, origin)) = row else {
+            return Ok(Outcome { status: Status::Noop, id: id.into(), summary: "Action introuvable, déjà traitée ou expirée.".into(), data: None, error: None });
+        };
+        let spec = self.registry.get(&name)?.clone();
+        let mut params: Value = serde_json::from_str(&before)?;
+        let (Some(obj), Some(changes)) = (params.as_object_mut(), patch.as_object()) else {
+            return Err(Error::InvalidParams("modifications : un objet {champ: valeur} attendu".into()));
+        };
+        for (k, v) in changes {
+            if k != "citation" {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        let summary = spec.describe(&params);
+        let (i, p, sm, b) = (id.to_string(), params.to_string(), summary.clone(), before);
+        self.db
+            .call(move |c| {
+                c.execute("INSERT OR IGNORE INTO action_edits (id, before, created_at) VALUES (?1,?2,?3)", params![i, b, now_ms()])?;
+                c.execute("UPDATE pending_actions SET params=?2, summary=?3 WHERE id=?1", params![i, p, sm])?;
+                Ok(())
+            })
+            .await?;
+        tracing::info!(action = %name, id = %id, "action retouchée");
+        if let Some(n) = &self.notifier {
+            if origin == "prepare" {
+                n.ask_prepared(id, &summary, &detail_of(&params));
+            } else {
+                n.ask(id, &summary);
+            }
+        }
+        Ok(Outcome { status: Status::Pending, id: id.into(), summary, data: None, error: None })
+    }
+
+    /// Une action préparée tranchée : la série de validations sans retouche avance ou repart de zéro ; après 4,
+    /// l'autonomie est proposée une fois (elle-même comme action à valider).
+    async fn learn_decision(&self, id: &str, approved: bool) {
+        let i = id.to_string();
+        let row = self
+            .db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT name, params, origin, (SELECT COUNT(*) FROM action_edits WHERE id=?1) FROM pending_actions WHERE id=?1",
+                    params![i],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?)),
+                )
+                .optional()?)
+            })
+            .await
+            .ok()
+            .flatten();
+        let Some((name, p, origin, edits)) = row else { return };
+        let params: Value = serde_json::from_str(&p).unwrap_or(Value::Null);
+        if origin != "prepare" || crate::autonomy::never(&name, &params) {
+            return;
+        }
+        let person = crate::autonomy::person_of(&name, &params);
+        let offer = crate::autonomy::record(&self.db, &name, &person, approved && edits == 0).await.unwrap_or(false);
+        if offer && self.registry.get("autonomie.accorder").is_ok() {
+            let _ = crate::autonomy::offered(&self.db, &name, &person).await;
+            let _ = self.request_prepared("autonomie.accorder", json!({"action": name, "personne": person}), "", 24 * 3600 * 1000).await;
+        }
+    }
+
+    /// Action qu'Alfred a le droit de faire seul (autonomie accordée par Monsieur) : exécutée tout de suite,
+    /// notée comme telle.
+    pub async fn run_granted(&self, name: &str, params: Value) -> Result<Outcome> {
+        let spec = self.registry.get(name)?.clone();
+        let summary = spec.describe(&params);
+        let id = new_id();
+        let (i, n, p, sm) = (id.clone(), name.to_string(), params.to_string(), summary);
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO pending_actions (id, name, params, summary, status, origin, created_at, decided_at, decided_via) VALUES (?1,?2,?3,?4,'approved','autonomie',?5,?5,'autonomie')",
+                    params![i, n, p, sm, now_ms()],
+                )?;
+                Ok(())
+            })
+            .await?;
+        tracing::info!(action = name, id = %id, "action faite seule (autonomie accordée)");
+        self.execute(&id).await
+    }
+
     pub async fn approve(&self, id: &str, via: &str) -> Result<Outcome> {
         let (i, v) = (id.to_string(), via.to_string());
         let n = self
@@ -419,7 +516,9 @@ impl ActionService {
         if n != 1 {
             return Ok(Outcome { status: Status::Noop, id: id.into(), summary: "Action introuvable, déjà traitée ou expirée.".into(), data: None, error: None });
         }
-        self.execute(id).await
+        let out = self.execute(id).await;
+        self.learn_decision(id, true).await;
+        out
     }
 
     pub async fn reject(&self, id: &str, via: &str) -> Result<Outcome> {
@@ -435,6 +534,7 @@ impl ActionService {
             .await?;
         if n == 1 {
             tracing::info!(id = %id, via = %via, "action refusée");
+            self.learn_decision(id, false).await;
         }
         if let Some(nt) = &self.notifier {
             nt.done(id);
@@ -544,6 +644,26 @@ mod tests {
         let id = s.request_prepared("tasks.add", json!({}), "", 60_000).await.unwrap();
         assert_eq!(s.approve(&id, "hud").await.unwrap().status, Status::Executed);
         assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn modified_prepared_actions_reset_the_streak() {
+        let s = service(Arc::new(AtomicUsize::new(0)));
+        let id = s.request_prepared("tasks.add", json!({"titre": "a"}), "", 60_000).await.unwrap();
+        assert_eq!(s.modify(&id, &json!({"titre": "b"})).await.unwrap().status, Status::Pending);
+        let before: String = s.db.call({ let i = id.clone(); move |c| Ok(c.query_row("SELECT before FROM action_edits WHERE id=?1", params![i], |r| r.get(0))?) }).await.unwrap();
+        assert!(before.contains("\"a\""));
+        assert_eq!(s.approve(&id, "hud").await.unwrap().status, Status::Executed);
+        // tasks.add n'a pas de destinataire : série notée sous la personne vide, remise à zéro par la retouche
+        let streak: i64 = s.db.call(|c| Ok(c.query_row("SELECT streak FROM autonomy WHERE action='tasks.add'", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(streak, 0);
+        for _ in 0..crate::autonomy::STREAK {
+            let id = s.request_prepared("tasks.add", json!({"titre": "a"}), "", 60_000).await.unwrap();
+            s.approve(&id, "hud").await.unwrap();
+        }
+        let streak: i64 = s.db.call(|c| Ok(c.query_row("SELECT streak FROM autonomy WHERE action='tasks.add'", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(streak, crate::autonomy::STREAK);
+        assert_eq!(s.modify("inconnu", &json!({})).await.unwrap().status, Status::Noop);
     }
 
     struct Seen(std::sync::Mutex<Vec<String>>);

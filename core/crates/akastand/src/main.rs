@@ -10,6 +10,7 @@
 
 mod alarms;
 mod attention;
+mod autonomy_tools;
 mod correlation;
 mod memory_tools;
 mod appareils;

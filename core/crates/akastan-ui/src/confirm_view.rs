@@ -127,7 +127,14 @@ impl Render for ConfirmView {
                     .child(button("no", if lasting { "Ignorer" } else { "Annuler" }, false).on_mouse_down(MouseButton::Left, move |_, _, _| {
                         let _ = no_tx.send(HudEvent::Decide { action_id: no_id.clone(), approve: false });
                     }))
-                    .child(div().text_size(px(12.0)).text_color(theme::faint()).child(if lasting { "ou dites « oui » ou « plus tard »" } else { "ou dites « oui »" })),
+                    // action prête : la retoucher à la voix (Alfred demande quoi changer, la carte est remplacée)
+                    .when(lasting, |d| {
+                        let (tx, id) = (self.events.clone(), id.clone());
+                        d.child(button("edit", "Modifier", false).on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            let _ = tx.send(HudEvent::Action { surface: "confirmation".into(), component: "modifier".into(), name: "akastan.action.modifier".into(), context: serde_json::json!({"id": id}) });
+                        }))
+                    })
+                    .child(div().text_size(px(12.0)).text_color(theme::faint()).child(if lasting { "ou à la voix" } else { "ou dites « oui »" })),
             );
         div().size_full().p(px(MARGIN)).font_family(theme::DISPLAY).text_color(theme::text()).child(hud_view::arrive(&key, card))
     }

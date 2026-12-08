@@ -85,6 +85,8 @@ pub enum Request {
     ForgetPerson { address: String },
     /// Oublier une règle de silence.
     ForgetRule { text: String },
+    /// Retirer une autonomie accordée à Alfred (il redemandera l'accord).
+    RevokeAutonomy { action: String, person: String },
     /// Nouveau code d'appairage (pour ajouter un appareil).
     PairCode,
     Devices,
@@ -170,6 +172,9 @@ pub enum Response {
         /// Règles de silence apprises.
         #[serde(default)]
         rules: Vec<String>,
+        /// Ce qu'Alfred fait seul (accordé par Monsieur).
+        #[serde(default)]
+        autonomy: Vec<akastan_core::autonomy::Grant>,
     },
     PairCode { code: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },

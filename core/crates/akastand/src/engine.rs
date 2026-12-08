@@ -104,6 +104,22 @@ impl Escalate {
         let _ = akastan_core::indifference::shown(&self.db, a).await;
         // action déjà prête : une seule carte « Confirmer » (pas d'alerte en plus), une phrase à voix haute
         if let Some(p) = &a.prepared {
+            // autonomie accordée par Monsieur pour ce type d'action et cette personne : fait, sans carte à valider
+            if akastan_core::autonomy::allowed(&self.db, &p.action, &p.params).await {
+                match self.actions.run_granted(&p.action, p.params.clone()).await {
+                    Ok(o) if o.status == akastan_core::actions::Status::Executed => {
+                        let done = format!("{} : c'est fait", crate::remote_home::lower_first(&p.summary));
+                        let _ = self.hud.send(HudCommand::Show(Card::new(format!("fait-{}", a.topic), kind, a.title.clone()).meta("fait seul").rows(vec![Row::text(p.summary.clone())])));
+                        self.recent.push(a, &summary, Some(done.clone())).await;
+                        if let Some(h) = self.home.lock().await.as_ref() {
+                            let _ = h.send(HomeCommand::Alert { urgent, summary: format!("{summary} ; {done}") });
+                        }
+                        return;
+                    }
+                    // échec : on retombe sur la carte à valider
+                    _ => tracing::warn!(action = %p.action, "action autonome en échec : soumise à Monsieur"),
+                }
+            }
             let now = Utc::now();
             let until = a.details["echeance"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.with_timezone(&Utc));
             let ttl = until.map(|u| (u - now).clamp(chrono::Duration::minutes(2), PREPARED_TTL)).unwrap_or(PREPARED_TTL);
@@ -200,7 +216,7 @@ pub struct Engine {
     /// Actions préparées par Alfred de lui-même, en attente.
     prepared: Prepared,
     /// Carte de confirmation réellement à l'écran, et depuis quand (garde-fou du « oui » vocal).
-    confirm_seen: std::sync::Mutex<Option<(String, std::time::Instant)>>,
+    confirm_seen: crate::autonomy_tools::Visible,
     pub settings_path: std::path::PathBuf,
     /// Dernier relevé de chaque connecteur (Alfred Medic).
     pub status: Mutex<std::collections::HashMap<String, Status_>>,
@@ -1016,9 +1032,16 @@ impl Engine {
         for a in crate::learn::actions(db.clone()) {
             registry.register(a)?;
         }
+        // phase 5 : retouche à la voix, autonomie progressive (le service d'actions est branché juste après)
+        let service_cell: Arc<std::sync::OnceLock<ActionService>> = Default::default();
+        let visible: crate::autonomy_tools::Visible = Default::default();
+        for a in crate::autonomy_tools::actions(db.clone(), service_cell.clone(), visible.clone()) {
+            registry.register(a)?;
+        }
         let autonomous = settings.read().await.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect();
         registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone(), autonomous))?;
         let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
+        let _ = service_cell.set(actions.clone());
 
         // Vigile local + pipeline
         let s = settings.read().await.clone();
@@ -1054,7 +1077,7 @@ impl Engine {
         let engine = Arc::new(Self {
             calendar: calendar.clone(),
             prepared,
-            confirm_seen: Default::default(),
+            confirm_seen: visible.clone(),
             settings,
             vault,
             db,
@@ -2332,6 +2355,16 @@ impl Engine {
                         None
                     }
                 }
+            }
+            "akastan.action.modifier" => {
+                // « Modifier » sur une action prête : Alfred demande ce qu'il faut changer, puis retouche la carte
+                let id = context["id"].as_str().unwrap_or_default().chars().take(64).collect::<String>();
+                if let Some((_, summary)) = self.actions.pending().await.unwrap_or_default().into_iter().find(|(i, _)| *i == id)
+                    && let Some(h) = self.home.lock().await.as_ref()
+                {
+                    let _ = h.send(HomeCommand::Ask(format!("Monsieur a touché « Modifier » sur l'action en attente « {summary} » (id {id}). Demande-lui en une phrase courte ce qu'il veut changer, puis appelle action__modifier avec cet id et seulement les champs changés. Ne la valide jamais toi-même.")));
+                }
+                None
             }
             "akastan.alerte.pas_pertinent" => {
                 // « Pas pertinent » sur une carte d'alerte : règle personnelle retenue, carte retirée, sans un mot

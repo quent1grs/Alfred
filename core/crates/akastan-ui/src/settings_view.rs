@@ -282,6 +282,7 @@ pub struct SettingsWindow {
     blocks_cache: Vec<akastan_core::blocks::Block>,
     people_cache: Vec<akastan_core::people::Person>,
     rules_cache: Vec<String>,
+    autonomy_cache: Vec<akastan_core::autonomy::Grant>,
     devices: Option<Vec<DeviceInfo>>,
     pair_code: Option<String>,
     medic: Option<MedicReport>,
@@ -390,6 +391,7 @@ impl SettingsWindow {
             blocks_cache: Vec::new(),
             people_cache: Vec::new(),
             rules_cache: Vec::new(),
+            autonomy_cache: Vec::new(),
             devices: None,
             pair_code: None,
             medic: None,
@@ -450,7 +452,8 @@ impl SettingsWindow {
                         self.open_dialog(Dialog::Mcp(i));
                     }
             }
-            Ok(Response::Memory { notes, episodes, blocks, people, rules }) => {
+            Ok(Response::Memory { notes, episodes, blocks, people, rules, autonomy }) => {
+                self.autonomy_cache = autonomy;
                 self.notes_cache = Some((notes, episodes));
                 self.blocks_cache = blocks;
                 self.people_cache = people;
@@ -2495,6 +2498,32 @@ impl SettingsWindow {
                     .into_any_element()
             })
             .collect();
+        let auto_rows: Vec<AnyElement> = self
+            .autonomy_cache
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(i, g)| {
+                let label = akastan_core::autonomy::label(&g.action, &g.person);
+                let (action, person) = (g.action.clone(), g.person.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(div().flex_1().min_w_0().text_size(px(13.0)).child(akastan_core::autonomy::capitalized(&label)))
+                    .child(small_button(SharedString::from(format!("revoke-{i}")), "Retirer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.autonomy_cache.retain(|x| !(x.action == action && x.person == person));
+                        this.send(Request::RevokeAutonomy { action: action.clone(), person: person.clone() });
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            })
+            .collect();
+        if !auto_rows.is_empty() {
+            out.push(group(Some("Ce qu'Alfred fait seul"), auto_rows, Some("Accordé par vous, après quatre validations de suite sans retouche. Jamais un paiement, une suppression, un premier message à un inconnu ni un rendez-vous avec des invités extérieurs. Retirer : il redemandera votre accord.")));
+        }
         if !rule_rows.is_empty() {
             out.push(group(Some("Quand ne pas vous déranger"), rule_rows, Some("Règles apprises de vos « Pas pertinent » et de « ne me dérange plus pour ça ».")));
         }

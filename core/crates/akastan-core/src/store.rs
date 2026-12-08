@@ -47,6 +47,20 @@ CREATE TABLE IF NOT EXISTS people (
     last_ms    INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS autonomy (
+    action     TEXT NOT NULL,
+    person     TEXT NOT NULL DEFAULT '',
+    streak     INTEGER NOT NULL DEFAULT 0,
+    offered    INTEGER NOT NULL DEFAULT 0,
+    granted    INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (action, person)
+);
+CREATE TABLE IF NOT EXISTS action_edits (
+    id         TEXT PRIMARY KEY,
+    before     TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS forgotten (
     needle     TEXT PRIMARY KEY,
     created_at INTEGER NOT NULL

@@ -118,9 +118,43 @@ impl Pipeline {
                 tracing::warn!(erreur = %err, "réservation non gardée");
             }
         }
+        // factures : rapprochées des prélèvements prévus sur le compte (dernier relevé bancaire gardé)
+        let mut bills: std::collections::HashMap<String, (crate::correlate::Invoice, Option<String>)> = std::collections::HashMap::new();
+        let invoices: Vec<&Event> = new.iter().filter(|e| e.source == "gmail" && !e.bulk && e.hints.get("facture").and_then(|v| v.as_str()) == Some("oui")).collect();
+        if !invoices.is_empty() {
+            let upcoming: Vec<crate::finance::Upcoming> = self
+                .db
+                .kv_get("bank:projections")
+                .await
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_value::<Vec<crate::finance::Projection>>(v).ok())
+                .map(|ps| ps.into_iter().flat_map(|p| p.upcoming).collect())
+                .unwrap_or_default();
+            for e in invoices {
+                if let Some(w) = &self.wake {
+                    w().await;
+                }
+                if let Some(inv) = self.vigile.extract_invoice(e).await {
+                    let debit = crate::correlate::debit_for(&inv, &upcoming).map(|u| u.date.format("%d/%m").to_string());
+                    bills.insert(e.fingerprint(), (inv, debit));
+                }
+            }
+        }
         let met = self.met.lock().unwrap().clone();
         let keys = self.keys.lock().unwrap().clone();
         let new = new.into_iter().map(|mut e| {
+            if let Some((inv, debit)) = bills.get(&e.fingerprint()) {
+                match debit {
+                    Some(d) => {
+                        e.hints.insert("prelevement_prevu".into(), serde_json::json!(format!("le {d}")));
+                    }
+                    None => {
+                        let due = inv.due.map(|d| d.format("%d/%m").to_string()).unwrap_or_else(|| "inconnue".into());
+                        e.hints.insert("a_payer".into(), serde_json::json!(format!("{:.2} € à {}, échéance {due}", inv.amount, inv.creditor)));
+                    }
+                }
+            }
             // mail d'une personne vue aujourd'hui en réunion
             if e.source == "gmail"
                 && let Some(from) = e.hints.get("from").and_then(|v| v.as_str())
@@ -180,7 +214,7 @@ impl Pipeline {
                 && d.action_now
                 && !d.suspicious
             {
-                a.prepared = self.prepare_reply(e).await;
+                a.prepared = self.prepare_action(e).await;
             }
             if e.forced.is_some() {
                 a.origin = "rule".into();
@@ -202,20 +236,37 @@ impl Pipeline {
         *self.met.lock().unwrap() = met;
     }
 
-    /// Réponse à un mail, prête à valider (envoi seulement après l'accord de Monsieur).
-    async fn prepare_reply(&self, e: &Event) -> Option<PreparedAction> {
+    /// Ce qu'appelle un mail, prêt à valider (rien ne part sans l'accord de Monsieur) : réponse, rendez-vous ou
+    /// rappel. Un paiement n'est jamais préparé pour être exécuté.
+    async fn prepare_action(&self, e: &Event) -> Option<PreparedAction> {
         if e.source != "gmail" || e.bulk {
             return None;
         }
         let to = e.hints.get("from")?.as_str()?.to_string();
-        let body = self.vigile.draft_reply(e).await?;
-        let subject = if e.title.to_lowercase().starts_with("re:") { e.title.clone() } else { format!("Re: {}", e.title) };
         let who = to.split('<').next().unwrap_or(&to).trim().trim_matches('"').to_string();
-        Some(PreparedAction {
-            action: "gmail.send".into(),
-            params: serde_json::json!({"to": to, "subject": subject, "body": body, "reply_to_message_id": e.external_id}),
-            summary: format!("Répondre à {}", if who.is_empty() { &to } else { &who }),
-            detail: body,
+        let who = if who.is_empty() { to.clone() } else { who };
+        Some(match self.vigile.draft_action(e).await? {
+            crate::vigile::Draft::Reply(body) => {
+                let subject = if e.title.to_lowercase().starts_with("re:") { e.title.clone() } else { format!("Re: {}", e.title) };
+                PreparedAction {
+                    action: "gmail.send".into(),
+                    params: serde_json::json!({"to": to, "subject": subject, "body": body, "reply_to_message_id": e.external_id}),
+                    summary: format!("Répondre à {who}"),
+                    detail: body,
+                }
+            }
+            crate::vigile::Draft::Event { title, start, end } => {
+                let mut p = serde_json::json!({"titre": title, "debut": start, "notes": format!("D'après le mail de {who} : « {} »", e.title.chars().take(120).collect::<String>())});
+                if let Some(f) = end {
+                    p["fin"] = f.into();
+                }
+                let when = chrono::DateTime::parse_from_rfc3339(&start).map(|d| d.format("%d/%m à %H:%M").to_string()).unwrap_or_default();
+                PreparedAction { action: "calendar.ajouter".into(), params: p, summary: format!("Ajouter « {title} » le {when}"), detail: String::new() }
+            }
+            crate::vigile::Draft::Reminder { text, at } => {
+                let when = chrono::DateTime::parse_from_rfc3339(&at).map(|d| d.format("%d/%m à %H:%M").to_string()).unwrap_or_default();
+                PreparedAction { action: "rappel.ajouter".into(), params: serde_json::json!({"texte": text, "quand": at}), summary: format!("Me rappeler « {text} » le {when}"), detail: String::new() }
+            }
         })
     }
 

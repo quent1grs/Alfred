@@ -231,10 +231,14 @@ impl Core {
                 e.vault.delete_prefix(&prefix).map_err(|x| err(&x))?;
                 Response::Done
             }
-            Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))?, blocks: e.blocks.list().await.map_err(|x| err(&x))?, people: akastan_core::people::list(&e.db, 40).await.map_err(|x| err(&x))?, rules: e.memory.rules().await.map_err(|x| err(&x))? },
+            Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))?, blocks: e.blocks.list().await.map_err(|x| err(&x))?, people: akastan_core::people::list(&e.db, 40).await.map_err(|x| err(&x))?, rules: e.memory.rules().await.map_err(|x| err(&x))?, autonomy: akastan_core::autonomy::list(&e.db).await.map_err(|x| err(&x))? },
             Request::ForgetPerson { address } => {
                 akastan_core::people::forget(&e.db, &address).await.map_err(|x| err(&x))?;
                 e.pipeline.set_key_contacts(akastan_core::people::keys(&e.db).await.unwrap_or_default());
+                Response::Done
+            }
+            Request::RevokeAutonomy { action, person } => {
+                akastan_core::autonomy::revoke(&e.db, &action, &person).await.map_err(|x| err(&x))?;
                 Response::Done
             }
             Request::ForgetRule { text } => {

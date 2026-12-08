@@ -159,10 +159,32 @@ async fn recent_actions(db: &Db, actions: &ActionService) -> Vec<(String, Value,
         .collect()
 }
 
+/// Actions préparées retouchées puis validées ces dernières 24 h (bouton « Modifier », « plutôt à 15 h ») : la
+/// première version, puis celle qui est partie, comme une correction.
+async fn edited_actions(db: &Db) -> Vec<(String, Value, i64)> {
+    let since = akastan_core::store::now_ms() - 24 * 3600 * 1000;
+    let rows = db
+        .call(move |c| {
+            let mut st = c.prepare("SELECT p.name, e.before, p.params FROM action_edits e JOIN pending_actions p ON p.id = e.id WHERE p.status = 'executed' AND p.decided_at > ?1")?;
+            let r = st.query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?.filter_map(|x| x.ok()).collect::<Vec<_>>();
+            Ok(r)
+        })
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|(n, b, a)| Some([(n.clone(), serde_json::from_str(&b).ok()?, 0), (n, serde_json::from_str(&a).ok()?, 1)]))
+        .flatten()
+        .collect()
+}
+
 /// Nuit : les valeurs corrigées du jour deviennent des préférences générales, s'il y en a.
 async fn values_nightly(db: &Db, actions: &ActionService, llm: &dyn akastan_core::llm::Backend) -> Vec<String> {
     use akastan_core::llm::{Message, Request};
-    let found = value_corrections(&recent_actions(db, actions).await);
+    let mut found = value_corrections(&recent_actions(db, actions).await);
+    // retouches des actions préparées : chaque paire (avant, après) est une correction
+    for pair in edited_actions(db).await.chunks(2) {
+        found.extend(value_corrections(pair));
+    }
     if found.is_empty() {
         return Vec::new();
     }
