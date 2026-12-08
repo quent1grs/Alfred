@@ -221,8 +221,12 @@ mod imp {
                 }
                 let n = CFDictionaryGetValue(d, kCGWindowOwnerPID);
                 let mut pid = 0i32;
-                // kCFNumberSInt32Type
-                return !n.is_null() && CFNumberGetValue(n, 3, (&raw mut pid).cast()) && pid == me();
+                // kCFNumberSInt32Type ; toutes les fenêtres au point, pas seulement la première : dans la barre des
+                // menus, celle de macOS passe devant notre icône, et une requête d'accessibilité sur l'icône hors du
+                // fil principal corrompt le cache d'AppKit pendant l'ouverture du menu (plantage du 08/12)
+                if !n.is_null() && CFNumberGetValue(n, 3, (&raw mut pid).cast()) && pid == me() {
+                    return true;
+                }
             }
         }
         false
