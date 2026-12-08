@@ -104,3 +104,80 @@ part à l'extérieur.
 
 Préparation par type (mail, rendez-vous, appel, paiement sans exécution seule) ; autonomie progressive après 3 ou 4
 validations sans retouche (voir `docs/VISION.md`).
+
+## Phase 6 : open space et identification du locuteur (après la phase 5), ~5 j
+
+But : Alfred fiable dans un bureau partagé, sans jamais répondre à un collègue ni être coupé par lui. Tout reste
+local, sur le processeur, sans cloud.
+
+### Existant à réutiliser
+
+| Brique | Où | État |
+|---|---|---|
+| Voice Processing IO d'Apple (annulation d'écho, réduction de bruit, baisse minimale du son des autres apps) | `akastan-voice/src/audio/vpio.rs` | actif pendant la conversation seulement (≈ 20 % d'un cœur) |
+| Mot « Alfred » appris sur la voix de Monsieur (empreintes openWakeWord + DTW, `tract`) | `akastan-voice/src/kws.rs` (`Voiceprint`) | en place ; reconnaît le **mot**, pas la **personne** |
+| Étape « Votre voix » de l'accueil | `akastan-ui/src/voice_calib.rs`, `welcome.rs` | enregistre des « Alfred » |
+| Interruption (barge-in) | `akastan-voice/src/home.rs` (`turn`) | sur simple début de parole (VAD) : à remplacer |
+| Raccourci ⌥ Espace (appui et relâchement déjà reçus) | `akastan-ui/src/tray.rs` (`global-hotkey`) | ouvre la conversation, sans maintien |
+
+### 6.1 Isolation vocale (Voice Processing IO)
+
+- Garder l'unité d'Apple pour toute la conversation (écoute et parole) : annulation d'écho et réduction de bruit.
+- **Limite de macOS** : la focalisation directionnelle des micros (« Isolation de la voix ») est un réglage de
+  l'utilisateur dans le Centre de contrôle ; une app ne peut pas l'activer elle-même, seulement ouvrir le panneau
+  système des modes du micro. Défaut : Alfred propose une fois ce panneau quand le mode open space s'active.
+- **Coût** : laisser l'unité tourner en permanence (écoute du mot « Alfred » comprise) coûterait ≈ 20 % d'un cœur au
+  repos. Défaut : elle reste limitée à la conversation ; hors conversation, le filtre est l'empreinte vocale (6.2).
+
+### 6.2 Empreinte vocale locale (vérification du locuteur)
+
+- **Modèle** : un modèle d'empreinte de locuteur ONNX léger (WeSpeaker ResNet34 ou ECAPA-TDNN, Apache-2.0,
+  ≈ 7 à 25 Mo), exécuté par `tract` (Rust pur, déjà utilisé) ; `ort` (ONNX Runtime, bibliothèque C++) seulement si
+  `tract` ne sait pas l'exécuter. `sherpa-onnx` écarté (C++ ; règle : Rust seulement).
+- **Coût** : une empreinte sur ~1,5 s de son ≈ 20 à 50 ms de processeur, calculée seulement quand le mot « Alfred »
+  est détecté ou qu'une interruption est candidate ; rien en continu.
+- **Enrôlement** : étape « Votre voix » étendue (accueil et Réglages → Voix) : 4 phrases courtes, ~15 s, en plus des
+  « Alfred ». Empreinte moyenne (vecteur normalisé) stockée dans la base chiffrée ; le son n'est jamais gardé.
+- **Vérification** : similarité cosinus entre l'empreinte de la prise de parole et celle de Monsieur.
+- **Au mot « Alfred »** : sous le seuil, la demande est ignorée en silence (pas de HUD, pas de son) ; seul un
+  compteur est journalisé.
+- **Seuil** : 0,70 proposé, à recalibrer à l'enrôlement selon le modèle (marge sous les scores de Monsieur entre ses
+  propres phrases), réglable dans Réglages → Voix (« Sensibilité à votre voix »).
+
+### 6.3 Interruption verrouillée sur Monsieur
+
+- Plus jamais d'interruption sur un simple début de parole ou un pic sonore.
+- Pendant qu'Alfred parle ou écoute, une interruption exige : 400 à 600 ms de parole (défaut 500 ms) dont
+  l'empreinte dépasse le seuil, et un niveau proche du micro (énergie au-dessus du bruit de fond mesuré, défaut
+  +12 dB).
+- Sans enrôlement : interruption seulement au casque ou par ⌥ Espace.
+
+### 6.4 Mode open space et parler en appuyant
+
+- **Parler en appuyant** : maintenir ⌥ Espace (défaut) pour parler à voix basse sans dire « Alfred » ; relâcher
+  envoie. Aucune permission (le raccourci global reçoit déjà l'appui et le relâchement). Une touche de modification
+  seule (⌥ droite, Fn) demanderait la permission « Accessibilité » de macOS : proposée en option dans les Réglages,
+  jamais par défaut.
+- **Casque** : détecté par CoreAudio (changement de périphérique d'entrée ou de sortie, type de liaison Bluetooth,
+  USB ou prise casque), par un écouteur système, sans boucle. Au casque, le seuil baisse de 0,05.
+- **Bruit ambiant continu** : niveau de fond mesuré par l'écoute du mot « Alfred » déjà en cours (aucun coût en
+  plus). Au-dessus de 55 dB(A) estimés pendant 5 minutes, une carte discrète propose une fois par jour de passer en
+  mode parler en appuyant.
+- **Mode open space** (Réglages → Voix, et proposé par la carte) : mot « Alfred » soumis à l'empreinte, réponses
+  vocales plus courtes, parler en appuyant mis en avant.
+
+### 6.5 Questions et choix par défaut
+
+1. Modèle d'empreinte : WeSpeaker ResNet34 via `tract` ; repli `ort`. Téléchargé au premier besoin comme les autres
+   modèles (`models.rs`).
+2. Sans enrôlement : le mot « Alfred » fonctionne comme aujourd'hui ; le mode open space demande l'enrôlement.
+3. Plusieurs utilisateurs sur un même Mac : non (une empreinte, celle de Monsieur).
+4. Au téléphone : pas de vérification (le canal est déjà celui de Monsieur).
+
+### 6.6 Ordre de réalisation
+
+1. Modèle d'empreinte et enrôlement (accueil + Réglages).
+2. Filtre au mot « Alfred ».
+3. Interruption verrouillée.
+4. Parler en appuyant (⌥ Espace maintenu).
+5. Casque, bruit ambiant, mode open space.
