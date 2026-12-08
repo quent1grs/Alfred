@@ -280,6 +280,8 @@ pub struct SettingsWindow {
     reminders_cache: Option<Vec<akastan_link::proto::ReminderInfo>>,
     watches_cache: Option<Vec<akastan_link::proto::WatchInfo>>,
     blocks_cache: Vec<akastan_core::blocks::Block>,
+    people_cache: Vec<akastan_core::people::Person>,
+    rules_cache: Vec<String>,
     devices: Option<Vec<DeviceInfo>>,
     pair_code: Option<String>,
     medic: Option<MedicReport>,
@@ -386,6 +388,8 @@ impl SettingsWindow {
             reminders_cache: None,
             watches_cache: None,
             blocks_cache: Vec::new(),
+            people_cache: Vec::new(),
+            rules_cache: Vec::new(),
             devices: None,
             pair_code: None,
             medic: None,
@@ -446,9 +450,11 @@ impl SettingsWindow {
                         self.open_dialog(Dialog::Mcp(i));
                     }
             }
-            Ok(Response::Memory { notes, episodes, blocks }) => {
+            Ok(Response::Memory { notes, episodes, blocks, people, rules }) => {
                 self.notes_cache = Some((notes, episodes));
                 self.blocks_cache = blocks;
+                self.people_cache = people;
+                self.rules_cache = rules;
             }
             Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
             Ok(Response::BankLinks { items }) => self.bank_links = Some(items),
@@ -2440,6 +2446,58 @@ impl SettingsWindow {
         let mut out = vec![];
         if !block_rows.is_empty() {
             out.push(group(Some("Sa mémoire de travail"), block_rows, Some("Ce qu'Alfred garde toujours en tête, organisé par lui-même au fil des conversations et rangé chaque nuit par le modèle local à partir de ses notes.")));
+        }
+        // personnes : déduites des échanges, jamais saisies
+        let people_rows: Vec<AnyElement> = self
+            .people_cache
+            .clone()
+            .into_iter()
+            .map(|p| {
+                let addr = p.address.clone();
+                let label = if p.name.is_empty() { p.address.clone() } else { format!("{} · {}", p.name, p.address) };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(div().flex_1().min_w_0().text_size(px(13.0)).child(label))
+                    .when(p.key, |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child("contact clé")))
+                    .child(small_button(SharedString::from(format!("forget-person-{}", p.address)), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.people_cache.retain(|x| x.address != addr);
+                        this.send(Request::ForgetPerson { address: addr.clone() });
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            })
+            .collect();
+        if !people_rows.is_empty() {
+            out.push(group(Some("Les personnes"), people_rows, Some("Déduites chaque nuit de vos échanges (en-têtes des mails des 30 derniers jours, invités de l'agenda ; jamais le texte). Les contacts clés pèsent un peu plus quand ils vous écrivent. Une personne oubliée n'est jamais réapprise.")));
+        }
+        let rule_rows: Vec<AnyElement> = self
+            .rules_cache
+            .clone()
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let text = r.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .px(px(14.0))
+                    .py(px(9.0))
+                    .child(div().flex_1().min_w_0().text_size(px(13.0)).child(r))
+                    .child(small_button(SharedString::from(format!("forget-rule-{i}")), "Oublier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.rules_cache.retain(|x| *x != text);
+                        this.send(Request::ForgetRule { text: text.clone() });
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            })
+            .collect();
+        if !rule_rows.is_empty() {
+            out.push(group(Some("Quand ne pas vous déranger"), rule_rows, Some("Règles apprises de vos « Pas pertinent » et de « ne me dérange plus pour ça ».")));
         }
         out.push(group(Some("Ses notes datées"), rows, Some("Gardé chiffré sur le noyau et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question.")));
         if count > 0 {

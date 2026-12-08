@@ -81,6 +81,16 @@ part à l'extérieur.
   externe ne peut pas en revanche **écrire** en mémoire structurée sans l'accord de Monsieur (garde existante des
   blocs).
 
+### 3.5 État au 08/12
+
+Fait : table `people` et priorité implicite (`akastan-core/src/people.rs`, recalcul nocturne, contacts clés +1 pour
+le Vigile) ; décroissance par indifférence (`indifference.rs`) ; mémoire courte résumée 30 s après la fin de la
+conversation, 7 jours rendus à Alfred ; oubli à voix haute (`akastand/src/memory_tools.rs`) et personnes et règles
+effaçables dans Réglages → Mémoire.
+Reporté en phase 5 : l'écart sur les actions préparées (il faut d'abord pouvoir modifier une action avant de la
+valider, bouton « Modifier » et retouche à la voix). Non fait : iMessage comme source de contacts (il faudrait
+l'accès complet au disque).
+
 ### 3.4 Ordre de réalisation
 
 1. Table `people` et priorité implicite (peut précéder la phase 2).

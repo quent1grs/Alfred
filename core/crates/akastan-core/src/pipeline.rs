@@ -82,13 +82,15 @@ pub struct Pipeline {
     held: std::sync::Mutex<Vec<Alert>>,
     /// Invités des réunions du jour (corrélation) : un mail de l'un d'eux pèse plus.
     met: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Contacts clés, déduits du comportement de Monsieur (voir [`crate::people`]).
+    keys: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
     pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, tz: Tz, quiet: (u8, u8)) -> Self {
-        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default() }
+        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default(), keys: Default::default() }
     }
 
     pub fn with_wake(mut self, wake: Wake) -> Self {
@@ -117,6 +119,7 @@ impl Pipeline {
             }
         }
         let met = self.met.lock().unwrap().clone();
+        let keys = self.keys.lock().unwrap().clone();
         let new = new.into_iter().map(|mut e| {
             // mail d'une personne vue aujourd'hui en réunion
             if e.source == "gmail"
@@ -124,6 +127,12 @@ impl Pipeline {
                 && met.contains(&crate::correlate::address(from))
             {
                 e.hints.insert("vu_aujourdhui".into(), serde_json::json!(true));
+            }
+            if e.source == "gmail"
+                && let Some(from) = e.hints.get("from").and_then(|v| v.as_str())
+                && keys.contains(&crate::correlate::address(from))
+            {
+                e.hints.insert("contact_cle".into(), serde_json::json!(true));
             }
             if e.forced.is_none() {
                 e.forced = prefilter(&e, now);
@@ -160,6 +169,10 @@ impl Pipeline {
             a.details = details;
             a.score = e.forced.is_none().then(|| decisions.get(&e.fingerprint()).map(|d| d.score)).flatten();
             a.prepared = e.prepared.clone();
+            // type d'alerte que Monsieur laisse passer depuis trois fois : un cran plus bas
+            if crate::indifference::tired(&self.db, &crate::indifference::kind_of(&a)).await {
+                crate::indifference::soften(&mut a);
+            }
             // mail qui demande une action, assez important pour déranger : la réponse est déjà rédigée
             if let Some(d) = decisions.get(&e.fingerprint())
                 && e.forced.is_none()
@@ -177,6 +190,11 @@ impl Pipeline {
             }
         }
         Ok(out)
+    }
+
+    /// Contacts clés (recalculés chaque nuit).
+    pub fn set_key_contacts(&self, keys: std::collections::HashSet<String>) {
+        *self.keys.lock().unwrap() = keys;
     }
 
     /// Invités des réunions du jour (tenu à jour par la corrélation).

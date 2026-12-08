@@ -29,6 +29,28 @@ CREATE TABLE IF NOT EXISTS alert_state (
     count            INTEGER NOT NULL DEFAULT 0,
     title            TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS alert_kinds (
+    topic TEXT PRIMARY KEY,
+    kind  TEXT NOT NULL,
+    at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS indifference (
+    kind       TEXT PRIMARY KEY,
+    streak     INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS people (
+    address    TEXT PRIMARY KEY,
+    name       TEXT NOT NULL DEFAULT '',
+    score      REAL NOT NULL,
+    is_key     INTEGER NOT NULL DEFAULT 0,
+    last_ms    INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS forgotten (
+    needle     TEXT PRIMARY KEY,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS reservations (
     mail_id TEXT PRIMARY KEY,
     start_at INTEGER NOT NULL,

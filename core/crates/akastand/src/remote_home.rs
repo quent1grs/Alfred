@@ -588,6 +588,8 @@ impl RemoteHome {
     async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
         if let Some(mut c) = conv.take() {
             c.session.close().await;
+            // mémoire courte : résumé local en arrière-plan, en silence
+            self.engine.session_ended();
         }
         self.conversation(false);
         self.hud(HudCommand::Presence(Presence::Idle));

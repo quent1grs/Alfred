@@ -11,6 +11,7 @@
 mod alarms;
 mod attention;
 mod correlation;
+mod memory_tools;
 mod appareils;
 mod alfred;
 mod browser;

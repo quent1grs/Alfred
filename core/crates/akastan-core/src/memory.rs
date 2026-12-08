@@ -182,6 +182,12 @@ impl Memory {
     }
 
     /// Retient une règle personnelle (« Pas pertinent ») ; une règle identique n'est gardée qu'une fois.
+    /// Oublie une règle de silence (vue Mémoire des réglages).
+    pub async fn forget_rule(&self, text: &str) -> Result<bool> {
+        let t = text.to_string();
+        self.db.call(move |c| Ok(c.execute("DELETE FROM triage_rules WHERE text = ?1", params![t])? > 0)).await
+    }
+
     pub async fn add_rule(&self, text: &str) -> Result<()> {
         let text: String = text.replace(['\n', '\r'], " ").trim().chars().take(160).collect();
         if text.is_empty() {

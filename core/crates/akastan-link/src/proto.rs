@@ -81,6 +81,10 @@ pub enum Request {
     ClearBlock { name: Option<String> },
     ForgetEpisode { id: String },
     ClearHistory,
+    /// Oublier une personne (fiche effacée, jamais réapprise).
+    ForgetPerson { address: String },
+    /// Oublier une règle de silence.
+    ForgetRule { text: String },
     /// Nouveau code d'appairage (pour ajouter un appareil).
     PairCode,
     Devices,
@@ -160,6 +164,12 @@ pub enum Response {
         episodes: Vec<Episode>,
         #[serde(default)]
         blocks: Vec<akastan_core::blocks::Block>,
+        /// Personnes déduites des échanges (les plus importantes d'abord).
+        #[serde(default)]
+        people: Vec<akastan_core::people::Person>,
+        /// Règles de silence apprises.
+        #[serde(default)]
+        rules: Vec<String>,
     },
     PairCode { code: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },

@@ -100,6 +100,8 @@ impl Escalate {
         };
         // une demi-phrase concrète, jamais « un point mérite votre attention »
         let summary = a.spoken();
+        // type de l'alerte retenu : les gestes sur sa carte apprennent ce qui lasse Monsieur
+        let _ = akastan_core::indifference::shown(&self.db, a).await;
         // action déjà prête : une seule carte « Confirmer » (pas d'alerte en plus), une phrase à voix haute
         if let Some(p) = &a.prepared {
             let now = Utc::now();
@@ -162,6 +164,8 @@ pub struct Engine {
     pub home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
     pub connectors: Vec<Arc<dyn Connector>>,
     pub gmail: Option<Arc<Gmail>>,
+    /// Agenda (s'il est relié) : personnes rencontrées, corrélation.
+    calendar: Option<Arc<Calendar>>,
     pub bank: Option<Arc<Bank>>,
     pub weather: Option<Arc<Weather>>,
     /// Recherche et lecture web (moteurs mis à jour à l'enregistrement des réglages).
@@ -999,6 +1003,9 @@ impl Engine {
             registry.register(a)?;
         }
         registry.register(akastan_core::blocks::search_action(db.clone()))?;
+        for a in crate::memory_tools::actions(db.clone(), notes.clone(), journal.clone(), blocks.clone(), Memory::new(db.clone(), Cooldowns::default())) {
+            registry.register(a)?;
+        }
         for a in crate::learn::actions(db.clone()) {
             registry.register(a)?;
         }
@@ -1038,6 +1045,7 @@ impl Engine {
         }
 
         let engine = Arc::new(Self {
+            calendar: calendar.clone(),
             prepared,
             confirm_seen: Default::default(),
             settings,
@@ -1170,6 +1178,17 @@ impl Engine {
         // briefing du matin
         let me = self.clone();
         tokio::spawn(async move { me.briefing_loop().await });
+        // contacts clés du dernier calcul ; premier calcul 2 min après le premier démarrage (ensuite chaque nuit)
+        let me = self.clone();
+        tokio::spawn(async move {
+            let keys = akastan_core::people::keys(&me.db).await.unwrap_or_default();
+            if keys.is_empty() {
+                tokio::time::sleep(Duration::from_secs(120)).await;
+                me.refresh_people().await;
+            } else {
+                me.pipeline.set_key_contacts(keys);
+            }
+        });
         // conscience de l'attention : en appel ou en visio, les alertes non critiques attendent la fin
         let me = self.clone();
         tokio::spawn(async move { me.attention_loop().await });
@@ -1683,7 +1702,7 @@ impl Engine {
     /// l'ouverture de chaque conversation ([`Engine::moment_note`]), ce qui permet une session prête d'avance.
     pub async fn knowledge_stable(&self) -> String {
         let tz = self.settings.read().await.tz();
-        let history = self.journal.prompt(3, tz).await;
+        let history = self.journal.prompt(7, tz).await;
         persona::knowledge(&self.blocks_with_style().await, &self.notes.prompt().await, &history, &self.journal.questions().await, "(donnée au début de chaque conversation)")
     }
 
@@ -1819,7 +1838,7 @@ impl Engine {
         let (moment, external) = self.moment().await;
         let tz = self.settings.read().await.tz();
         let moment = format!("Nous sommes le {}.\n{moment}", persona::now_fr(Utc::now(), tz));
-        let history = self.journal.prompt(3, tz).await;
+        let history = self.journal.prompt(7, tz).await;
         (persona::knowledge(&self.blocks_with_style().await, &self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
     }
 
@@ -1839,6 +1858,8 @@ impl Engine {
             let today = now.date_naive().to_string();
             let done = self.db.kv_get("journal_night").await.ok().flatten().and_then(|v| v.as_str().map(String::from));
             if chrono::Timelike::hour(&now) >= 3 && done.as_deref() != Some(today.as_str()) {
+                // personnes et contacts clés : relevé des en-têtes et de l'agenda, sans modèle
+                self.refresh_people().await;
                 let busy = self.db.call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM transcripts) + (SELECT count(*) FROM notes)", [], |r| r.get::<_, i64>(0))?)).await.unwrap_or(0);
                 {
                     // modèle de la nuit : local par défaut (Ollama lancé seulement s'il y a à faire) ; un fournisseur en
@@ -1876,6 +1897,87 @@ impl Engine {
             // 24 h au plus, que la consolidation ait pu se faire ou non
             let _ = self.journal.purge().await;
         }
+    }
+
+    /// Fin d'une conversation : mémoire courte tout de suite (résumé local 30 s après, transcription effacée), sans
+    /// rien dire ni afficher. Coût : un appel au modèle local par conversation.
+    pub fn session_ended(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let (url, model, timeout) = {
+                let s = me.settings.read().await;
+                let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
+                (local.base_url, s.brain.vigile_model.clone(), s.brain.timeout_secs.max(60))
+            };
+            if me.ollama.ensure().await
+                && let Ok(llm) = Ollama::new(&url, &model, false, Duration::from_secs(timeout))
+            {
+                let n = me.journal.summarize_ended(&llm, 20_000).await;
+                if n > 0 {
+                    tracing::info!(resumes = n, "mémoire courte");
+                }
+            }
+        });
+    }
+
+    /// Recalcule les personnes de Monsieur (en-têtes des mails et invités des 30 derniers jours ; jamais le texte)
+    /// et transmet les contacts clés au Vigile.
+    pub async fn refresh_people(&self) {
+        use akastan_core::people::{self, Observed};
+        let mut seen: std::collections::HashMap<String, Observed> = Default::default();
+        let me = self.settings.read().await.mail.gmail_address.to_lowercase();
+        if let Some(g) = &self.gmail {
+            let received = g.search("newer_than:30d -in:sent", 300).await.unwrap_or_default();
+            let sent = g.search("in:sent newer_than:30d", 200).await.unwrap_or_default();
+            // dernier mail reçu de chaque personne dans chaque fil, pour mesurer la vitesse de réponse
+            let mut last_in: std::collections::HashMap<(String, String), i64> = Default::default();
+            for m in received.iter().filter(|m| !m.bulk) {
+                let a = m.from_address.to_lowercase();
+                let at = m.date.map(|d| d.timestamp_millis()).unwrap_or(0);
+                let o = seen.entry(a.clone()).or_default();
+                o.received += 1;
+                o.last_ms = o.last_ms.max(at);
+                if o.name.is_empty() {
+                    o.name = m.from.split('<').next().unwrap_or_default().trim().trim_matches('"').to_string();
+                }
+                let k = (m.thread_id.clone(), a);
+                let e = last_in.entry(k).or_insert(at);
+                *e = (*e).max(at);
+            }
+            for m in &sent {
+                let at = m.date.map(|d| d.timestamp_millis()).unwrap_or(0);
+                for to in &m.to {
+                    let a = to.to_lowercase();
+                    let o = seen.entry(a.clone()).or_default();
+                    o.sent += 1;
+                    o.last_ms = o.last_ms.max(at);
+                    if let Some(t) = last_in.get(&(m.thread_id.clone(), a))
+                        && at > *t
+                    {
+                        o.replies_min.push((at - t) / 60_000);
+                    }
+                }
+            }
+        }
+        if let Some(c) = &self.calendar {
+            let now = Utc::now();
+            for e in c.list(now - chrono::Duration::days(30), now).await.unwrap_or_default() {
+                for a in &e.attendees {
+                    let o = seen.entry(a.to_lowercase()).or_default();
+                    o.meetings += 1;
+                    o.last_ms = o.last_ms.max(e.start.timestamp_millis());
+                }
+            }
+        }
+        if seen.is_empty() {
+            return;
+        }
+        match people::rebuild(&self.db, seen, &me).await {
+            Ok(n) => tracing::info!(cles = n, "personnes recalculées"),
+            Err(e) => tracing::warn!(erreur = %e, "personnes"),
+        }
+        self.pipeline.set_key_contacts(people::keys(&self.db).await.unwrap_or_default());
     }
 
     /// Blocs de mémoire de travail, plus le style d'écriture de Monsieur (appris de ses mails envoyés).
@@ -2159,6 +2261,13 @@ impl Engine {
                     crate::screen::dismissed(&surface);
                     if let Some(topic) = surface.strip_prefix("alerte-") {
                         self.recent_alerts.dismissed(topic).await;
+                    }
+                }
+                // indifférence (fermée) ou intérêt (regardée, épinglée) pour ce type d'alerte
+                if let Some(topic) = surface.strip_prefix("alerte-") {
+                    let interested = matches!(gesture.as_str(), "hover" | "pin" | "open");
+                    if interested || gesture == "dismiss" || gesture == "expired" {
+                        let _ = akastan_core::indifference::felt(&self.db, topic, interested).await;
                     }
                 }
                 let (s, g) = (surface.chars().take(80).collect::<String>(), gesture.chars().take(16).collect::<String>());

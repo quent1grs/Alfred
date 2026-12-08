@@ -130,7 +130,7 @@ impl Journal {
     /// Bloc pour le cerveau : résumés des derniers jours, du plus ancien au plus récent.
     pub async fn prompt(&self, days: i64, tz: chrono_tz::Tz) -> String {
         let eps = self.episodes(now_ms() - days * 24 * 3600 * 1000).await.unwrap_or_default();
-        let lines: Vec<String> = eps.iter().rev().take(12).rev().map(|e| format!("- {} ({}) : {}", from_ms(e.started_at).with_timezone(&tz).format("%d/%m %H:%M"), e.channel, e.summary)).collect();
+        let lines: Vec<String> = eps.iter().rev().take(20).rev().map(|e| format!("- {} ({}) : {}", from_ms(e.started_at).with_timezone(&tz).format("%d/%m %H:%M"), e.channel, e.summary)).collect();
         lines.join("\n")
     }
 
@@ -162,25 +162,51 @@ impl Journal {
 
     /// Consolidation de la nuit : résume les conversations, range la mémoire de faits, puis purge.
     /// `llm` doit être le modèle **local** (rien ne quitte le Mac).
+    /// Mémoire courte dès la fin d'une conversation : résume, par le modèle de l'appelant (local), les
+    /// conversations silencieuses depuis `idle_ms` ; leurs transcriptions sont effacées aussitôt (au lieu
+    /// d'attendre la nuit). Renvoie le nombre de résumés.
+    pub async fn summarize_ended(&self, llm: &dyn Backend, idle_ms: i64) -> usize {
+        let cutoff = now_ms() - idle_ms;
+        let ended: std::collections::HashSet<String> = self
+            .db
+            .call(move |c| {
+                let mut st = c.prepare("SELECT conv FROM transcripts GROUP BY conv HAVING max(at) < ?1")?;
+                let rows = st.query_map([cutoff], |r| r.get::<_, String>(0))?.collect::<std::result::Result<_, _>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap_or_default();
+        let mut n = 0;
+        for p in self.pending().await.unwrap_or_default().into_iter().filter(|p| ended.contains(&p.0)) {
+            n += self.summarize_one(p, llm).await as usize;
+        }
+        n
+    }
+
+    async fn summarize_one(&self, (conv, channel, started_at, lines): Pending, llm: &dyn Backend) -> bool {
+        let transcript: String = lines.iter().map(|(role, text)| format!("{}: {text}", if role == "monsieur" { "Monsieur" } else { "Alfred" })).collect::<Vec<_>>().join("\n");
+        let req = Request {
+            messages: vec![Message::system(SUMMARY_SYSTEM), Message::user(format!("Conversation du {} :\n{transcript}", from_ms(started_at).format("%d/%m/%Y")))],
+            temperature: Some(0.2),
+            ..Default::default()
+        };
+        match llm.chat(req).await {
+            Ok(r) if !r.content.trim().is_empty() => {
+                let summary: String = r.content.trim().chars().take(600).collect();
+                self.save_episode(conv, channel, started_at, summary).await.is_ok()
+            }
+            Ok(_) => false,
+            Err(e) => {
+                tracing::warn!(erreur = %e, "résumé de conversation");
+                false
+            }
+        }
+    }
+
     pub async fn consolidate(&self, notes: &Notes, llm: &dyn Backend) -> Report {
         let mut report = Report::default();
-        for (conv, channel, started_at, lines) in self.pending().await.unwrap_or_default() {
-            let transcript: String = lines.iter().map(|(role, text)| format!("{}: {text}", if role == "monsieur" { "Monsieur" } else { "Alfred" })).collect::<Vec<_>>().join("\n");
-            let req = Request {
-                messages: vec![Message::system(SUMMARY_SYSTEM), Message::user(format!("Conversation du {} :\n{transcript}", from_ms(started_at).format("%d/%m/%Y")))],
-                temperature: Some(0.2),
-                ..Default::default()
-            };
-            match llm.chat(req).await {
-                Ok(r) if !r.content.trim().is_empty() => {
-                    let summary: String = r.content.trim().chars().take(600).collect();
-                    if self.save_episode(conv, channel, started_at, summary).await.is_ok() {
-                        report.summarized += 1;
-                    }
-                }
-                Ok(_) => {}
-                Err(e) => tracing::warn!(erreur = %e, "résumé de conversation"),
-            }
+        for p in self.pending().await.unwrap_or_default() {
+            report.summarized += self.summarize_one(p, llm).await as usize;
         }
         report.expired = notes.drop_expired().await.unwrap_or(0);
         let list = notes.list().await.unwrap_or_default();
