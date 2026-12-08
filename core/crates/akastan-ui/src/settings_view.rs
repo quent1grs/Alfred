@@ -298,6 +298,13 @@ pub struct SettingsWindow {
     mcp_tools: HashMap<String, Vec<akastan_link::proto::McpToolInfo>>,
     /// Listes d'outils déjà demandées (un échec n'est pas redemandé en boucle ; l'accès modifié efface la marque).
     mcp_tools_asked: std::collections::HashSet<String>,
+    /// Écoute du retour OAuth en cours, par serveur MCP (drapeau d'arrêt de la précédente).
+    mcp_listeners: HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Lectures envoyées au noyau, pas encore revenues : une seule à la fois par sorte (sinon chaque image
+    /// rendue en attendant la réponse en réempilerait une).
+    in_flight: std::collections::HashSet<&'static str>,
+    /// Lectures en échec : pas relancées d'elles-mêmes avant de revenir sur la page (ou « Rafraîchir »).
+    failed: std::collections::HashSet<&'static str>,
     /// Banques reliées par Enable Banking (demandées une fois à l'ouverture de la page).
     bank_links: Option<Vec<akastan_link::proto::BankLinkInfo>>,
     bank_name: String,
@@ -341,6 +348,7 @@ impl SettingsWindow {
         let pump = cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
             while let Some(req) = rx.recv().await {
                 let try_need = if let Request::Try { need } = &req { Some(need.clone()) } else { None };
+                let key = read_key(&req);
                 // noyau pas encore joint (démarrage, reconnexion) : on réessaie un moment au lieu d'abandonner
                 let mut r = remote.call(req.clone()).await;
                 for _ in 0..30 {
@@ -351,6 +359,12 @@ impl SettingsWindow {
                     r = remote.call(req.clone()).await;
                 }
                 if this.update(cx, |w, cx| {
+                    if let Some(k) = key {
+                        w.in_flight.remove(k);
+                        if r.is_err() {
+                            w.failed.insert(k);
+                        }
+                    }
                     w.apply(r, try_need);
                     cx.notify();
                 }).is_err() {
@@ -402,6 +416,9 @@ impl SettingsWindow {
             mcp_keys: HashMap::new(),
             mcp_tools: HashMap::new(),
             mcp_tools_asked: Default::default(),
+            mcp_listeners: HashMap::new(),
+            in_flight: Default::default(),
+            failed: Default::default(),
             bank_links: None,
             bank_name: String::new(),
             bank_return: String::new(),
@@ -429,6 +446,15 @@ impl SettingsWindow {
 
     fn send(&self, req: Request) {
         let _ = self.outbox.send(req);
+    }
+
+    /// Lecture demandée au noyau depuis le rendu : envoyée seulement si aucune de la même sorte n'est en route
+    /// ni n'a échoué depuis la dernière visite de la page.
+    fn fetch(&mut self, req: Request) {
+        let Some(k) = read_key(&req) else { return self.send(req) };
+        if !self.failed.contains(k) && self.in_flight.insert(k) {
+            self.send(req);
+        }
     }
 
     /// Réponse du noyau.
@@ -661,10 +687,15 @@ impl SettingsWindow {
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         let outbox = self.outbox.clone();
         let n = name.clone();
+        // une seule écoute par serveur : relancer « Se connecter… » arrête la précédente (son port est abandonné)
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        if let Some(old) = self.mcp_listeners.insert(name.clone(), stop.clone()) {
+            old.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         std::thread::spawn(move || {
             let _ = listener.set_nonblocking(true);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-            while std::time::Instant::now() < deadline {
+            while std::time::Instant::now() < deadline && !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
                         use std::io::{Read, Write};
@@ -921,7 +952,23 @@ impl SettingsWindow {
             return Err((secrets, deletes));
         }
         let services = |s: &Settings| (s.mail.clone(), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
-        let service_secret = |n: &str| [names::GMAIL_APP_PASSWORD, names::CALENDAR_ICS_URL, names::GOCARDLESS_SECRET_ID, names::GOCARDLESS_SECRET_KEY, names::GITHUB_TOKEN].contains(&n);
+        // clés lues par le noyau à son démarrage seulement
+        let service_secret = |n: &str| {
+            [
+                names::GMAIL_APP_PASSWORD,
+                names::CALENDAR_ICS_URL,
+                names::GOCARDLESS_SECRET_ID,
+                names::GOCARDLESS_SECRET_KEY,
+                names::GITHUB_TOKEN,
+                names::ENABLEBANKING_KEY,
+                names::ELEVENLABS_API_KEY,
+                names::OVH_SIP_PASSWORD,
+                names::PETKIT_EMAIL,
+                names::PETKIT_PASSWORD,
+                names::NAVITIA_API_KEY,
+            ]
+            .contains(&n)
+        };
         let restart = services(&next) != services(&self.settings) || secrets.keys().chain(deletes.iter()).any(|n| service_secret(n));
         if next != self.settings {
             self.send(Request::PutSettings { settings: Box::new(next.clone()) });
@@ -988,7 +1035,7 @@ impl SettingsWindow {
     fn bank_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.bank_links.is_none() {
             self.bank_links = Some(Vec::new());
-            self.send(Request::BankLinks);
+            self.fetch(Request::BankLinks);
         }
         let mut rows: Vec<AnyElement> = self
             .bank_links
@@ -1670,35 +1717,6 @@ impl SettingsWindow {
 
     fn brain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
-        // choix du fournisseur d'Alfred : lignes à cocher, comme un menu de choix macOS
-        let choices: Vec<AnyElement> = s
-            .providers
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| {
-                let on = p.id == s.brain.voice_provider;
-                let id = p.id.clone();
-                div()
-                    .id(SharedString::from(format!("pick-{}", p.id)))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .h(px(40.0))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgba(0xffffff08)))
-                    .child(radio(on))
-                    .child(div().flex_1().text_size(px(13.0)).child(p.label.clone()))
-                    .child(div().text_size(px(12.0)).text_color(c_faint()).child(p.model.clone()))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        let id = id.clone();
-                        let _ = this.edit(|s| s.brain.voice_provider = id);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        let _ = choices; // le choix « qui sert à quoi » est dans Modèles par besoin
         let to_models = div()
             .id("to-models")
             .flex()
@@ -1831,7 +1849,7 @@ impl SettingsWindow {
 
     fn mcp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
-            self.send(Request::Medic);
+            self.fetch(Request::Medic);
         }
         let servers = self.draft.mcp.clone();
         let mut out: Vec<AnyElement> = Vec::new();
@@ -1995,7 +2013,7 @@ impl SettingsWindow {
 
     fn connectors(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
-            self.send(Request::Medic); // états des services
+            self.fetch(Request::Medic);
         }
         let mut cards = Vec::new();
         for (id, title, glyph, tint, purpose, medic, _) in SERVICES {
@@ -2051,6 +2069,7 @@ impl SettingsWindow {
             .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(p.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.page = p;
+                this.failed.clear();
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
                 if matches!(p, Page::Home | Page::Connectors | Page::Medic) {
                     this.medic = None; // états à jour
@@ -2062,7 +2081,7 @@ impl SettingsWindow {
 
     fn home(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
-            self.send(Request::Medic);
+            self.fetch(Request::Medic);
         }
         let checks: Vec<Check> = self.local.lock().map(|l| l.clone()).unwrap_or_default().into_iter().chain(self.medic.iter().flat_map(|m| m.checks.clone())).collect();
         let (ok, warn, down) = checks.iter().fold((0, 0, 0), |(o, w, d), c| match c.health {
@@ -2260,7 +2279,7 @@ impl SettingsWindow {
             ], Some("Noyau sur un Mac seulement. macOS demande l'autorisation au premier rappel ; c'est iCloud qui synchronise. Les alarmes quotidiennes restent chez Alfred.")),
         ];
         let Some(items) = self.reminders_cache.clone() else {
-            self.send(Request::Reminders);
+            self.fetch(Request::Reminders);
             out.push(loading("Lecture des rappels sur le noyau…"));
             return out;
         };
@@ -2316,7 +2335,7 @@ impl SettingsWindow {
         out.push(group(Some("À venir"), rows, None));
         // veilles : consignes qu'Alfred exécute seul
         let Some(watches) = self.watches_cache.clone() else {
-            self.send(Request::Watches);
+            self.fetch(Request::Watches);
             return out;
         };
         let mut rows: Vec<AnyElement> = watches
@@ -2368,7 +2387,7 @@ impl SettingsWindow {
 
     fn memory(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some((notes, episodes)) = self.notes_cache.clone() else {
-            self.send(Request::Memory);
+            self.fetch(Request::Memory);
             return vec![loading("Lecture de la mémoire sur le noyau…")];
         };
         // mémoire de travail : les blocs qu'Alfred tient lui-même
@@ -2447,7 +2466,7 @@ impl SettingsWindow {
         let count = notes.len();
         let mut out = vec![];
         if !block_rows.is_empty() {
-            out.push(group(Some("Sa mémoire de travail"), block_rows, Some("Ce qu'Alfred garde toujours en tête, organisé par lui-même au fil des conversations et rangé chaque nuit par le modèle local à partir de ses notes.")));
+            out.push(group(Some("Sa mémoire de travail"), block_rows, Some("Ce qu'Alfred garde toujours en tête : il l'organise lui-même au fil des conversations, et le modèle local le range chaque nuit à partir de ses notes.")));
         }
         // personnes : déduites des échanges, jamais saisies
         let people_rows: Vec<AnyElement> = self
@@ -2576,9 +2595,9 @@ impl SettingsWindow {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun résumé encore : ils sont écrits la nuit qui suit chaque conversation.").into_any_element());
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun résumé encore : chacun est écrit sur le noyau 30 secondes après la fin d'une conversation.").into_any_element());
         }
-        out.push(group(Some("Vos conversations"), rows, Some("Transcriptions gardées chiffrées sur le noyau 24 h au plus, résumées la nuit par le modèle local puis effacées. Résumés gardés 30 jours ; Alfred relit ceux des trois derniers jours. La phrase secrète n'est jamais enregistrée.")));
+        out.push(group(Some("Vos conversations"), rows, Some("30 secondes après chaque conversation, le modèle local du noyau la résume et efface sa transcription (24 h au plus sinon). Résumés gardés 30 jours ; Alfred relit d'office les plus récents des 7 derniers jours (3 800 caractères au plus) et retrouve les autres en cherchant dans sa mémoire. La phrase secrète n'est jamais enregistrée.")));
         out.push(
             div()
                 .flex()
@@ -2668,7 +2687,7 @@ impl SettingsWindow {
 
     fn devices_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(devices) = self.devices.clone() else {
-            self.send(Request::Devices);
+            self.fetch(Request::Devices);
             return vec![loading("Liste des appareils…")];
         };
         let rows: Vec<AnyElement> = devices
@@ -2720,7 +2739,7 @@ impl SettingsWindow {
 
     fn medic_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
-            self.send(Request::Medic);
+            self.fetch(Request::Medic);
         }
         let mut checks: Vec<Check> = self.local.lock().map(|l| l.clone()).unwrap_or_default();
         if let Some(r) = &self.medic {
@@ -2733,6 +2752,7 @@ impl SettingsWindow {
             .gap(px(8.0))
             .child(small_button("medic-refresh", "Rafraîchir", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.medic = None;
+                this.failed.clear();
                 cx.notify();
             })))
             .children([("cerveau", "Essayer le cerveau"), ("voix", "Essayer la voix"), ("linphone", "Essayer Linphone"), ("ollama", "Essayer Ollama")].into_iter().map(|(need, label)| {
@@ -3024,10 +3044,6 @@ fn toggle(id: impl Into<ElementId>, on: bool) -> gpui_kit::Stateful<gpui_kit::Di
     ds::components::toggle(id, if on { 1.0 } else { 0.0 }, &P)
 }
 
-fn radio(on: bool) -> impl IntoElement {
-    ds::components::radio_dot(on, &P).size(px(18.0))
-}
-
 /// Petit bouton des lignes de réglage : même matière que les boutons du design system, en plus compact (32 px).
 fn small_button(id: impl Into<ElementId>, label: &str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
     let base = div()
@@ -3242,6 +3258,19 @@ pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalCheck
         ..Default::default()
     };
     gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsWindow::new(remote, events, local, window, cx))).ok()
+}
+
+/// Sorte d'une lecture tenue en cache par la fenêtre (une seule en route à la fois).
+fn read_key(req: &Request) -> Option<&'static str> {
+    Some(match req {
+        Request::Medic => "medic",
+        Request::Memory => "memory",
+        Request::Reminders => "reminders",
+        Request::Watches => "watches",
+        Request::Devices => "devices",
+        Request::BankLinks => "banks",
+        _ => return None,
+    })
 }
 
 /// « 2027-05-28 » → « 28/05/2027 ».

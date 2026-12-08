@@ -192,17 +192,15 @@ impl Core {
             Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
             Request::PutSettings { settings } => {
                 settings.validate().map_err(|x| err(&x))?;
-                // un serveur MCP renommé (même adresse, même place) garde sa clé et ses jetons
+                // un serveur MCP renommé (même adresse) garde sa clé et ses jetons
                 let old = e.settings.read().await.mcp.clone();
-                for (o, n) in old.iter().zip(settings.mcp.iter()) {
-                    if o.name != n.name && o.transport == n.transport {
-                        let from = format!("mcp:{}:", o.name);
-                        for k in e.vault.names().into_iter().filter(|k| k.starts_with(&from)) {
-                            if let Some(v) = e.vault.get(&k) {
-                                let to = format!("mcp:{}:{}", n.name, &k[from.len()..]);
-                                if e.vault.set(&to, v.expose()).is_ok() {
-                                    let _ = e.vault.delete(&k);
-                                }
+                for (from_name, to_name) in mcp_renames(&old, &settings.mcp) {
+                    let from = format!("mcp:{from_name}:");
+                    for k in e.vault.names().into_iter().filter(|k| k.starts_with(&from)) {
+                        if let Some(v) = e.vault.get(&k) {
+                            let to = format!("mcp:{to_name}:{}", &k[from.len()..]);
+                            if e.vault.set(&to, v.expose()).is_ok() {
+                                let _ = e.vault.delete(&k);
                             }
                         }
                     }
@@ -475,4 +473,36 @@ async fn enable_banking(e: &crate::engine::Engine) -> Result<akastan_connectors:
     let app = e.settings.read().await.bank.enablebanking_app_id.clone();
     let key = e.vault.get(akastan_core::secrets::names::ENABLEBANKING_KEY).filter(|_| !app.is_empty()).ok_or("Enable Banking n'est pas configuré (identifiant et clé de l'application)")?;
     Ok(akastan_connectors::enablebanking::EnableBanking::new(akastan_connectors::http_client(), &app, key))
+}
+
+/// Serveurs MCP renommés entre deux versions des réglages : un nom disparu et un nom apparu qui ont la même
+/// adresse (ou commande), et elle seule de part et d'autre. Ni la place dans la liste ni un serveur retiré en
+/// même temps ne décalent la correspondance ; un cas ambigu ne migre rien.
+fn mcp_renames(old: &[akastan_core::settings::McpServer], new: &[akastan_core::settings::McpServer]) -> Vec<(String, String)> {
+    let gone: Vec<_> = old.iter().filter(|o| !new.iter().any(|n| n.name == o.name)).collect();
+    let added: Vec<_> = new.iter().filter(|n| !old.iter().any(|o| o.name == n.name)).collect();
+    gone.iter()
+        .filter_map(|o| {
+            let same: Vec<_> = added.iter().filter(|n| n.transport == o.transport).collect();
+            let unique = same.len() == 1 && gone.iter().filter(|g| g.transport == o.transport).count() == 1;
+            unique.then(|| (o.name.clone(), same[0].name.clone()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn mcp_renames_follow_the_address_not_the_position() {
+        use akastan_core::settings::{McpServer, McpTransport};
+        let srv = |name: &str, url: &str| McpServer { name: name.into(), transport: McpTransport::Http { url: url.into(), headers: vec![] }, sensitive: true, autonomous_tools: vec![], enabled: true, auth: Default::default() };
+        let old = vec![srv("a", "https://a.ex"), srv("b", "https://b.ex"), srv("c", "https://c.ex")];
+        // « a » retiré et « c » renommé « notion » : l'appariement par position se décalait
+        let new = vec![srv("b", "https://b.ex"), srv("notion", "https://c.ex")];
+        assert_eq!(super::mcp_renames(&old, &new), vec![("c".to_string(), "notion".to_string())]);
+        // deux serveurs à la même adresse : ambigu, rien ne migre
+        let old = vec![srv("x", "https://same.ex"), srv("y", "https://same.ex")];
+        let new = vec![srv("z", "https://same.ex")];
+        assert!(super::mcp_renames(&old, &new).is_empty());
+    }
 }
