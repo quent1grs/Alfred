@@ -14,7 +14,7 @@ pub mod layout;
 pub mod idle;
 mod native;
 mod onboarding;
-pub mod settings_view;
+pub mod settings;
 mod surface_view;
 pub mod tiles;
 mod theme;
@@ -42,7 +42,7 @@ use tokio::sync::{oneshot, watch};
 
 use confirm_view::ConfirmView;
 use hud_view::HudView;
-pub use settings_view::LocalChecks;
+pub use settings::LocalChecks;
 
 /// État de la liaison avec le noyau, tenu par le client.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -89,7 +89,7 @@ struct Ui {
     /// Confirmations en attente derrière celle affichée : une seule visible, pour qu'un « oui » ne vise qu'elle.
     confirm_queue: std::collections::VecDeque<akastan_core::hud::Confirm>,
     /// Surfaces cliquables d'Alfred : une fenêtre flottante chacune (le HUD laisse passer les clics).
-    settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
+    settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings::SettingsWindow>)>,
     wizard: Option<gpui_kit::AnyWindowHandle>,
     events: UnboundedSender<HudEvent>,
     /// Le HUD avait des cartes au dernier passage (souris suivie).
@@ -323,7 +323,7 @@ impl Ui {
                 cx.activate(true);
                 return;
             }
-        self.settings = settings_view::open(self.remote.clone(), self.events.clone(), self.local.clone(), cx);
+        self.settings = settings::open(self.remote.clone(), self.events.clone(), self.local.clone(), cx);
         cx.activate(true);
     }
 

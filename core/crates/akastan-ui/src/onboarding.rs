@@ -17,7 +17,7 @@ use gpui_kit::{
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{oneshot, watch};
 
-use crate::settings_view::LocalChecks;
+use crate::settings::LocalChecks;
 use crate::{LinkState, PairRequest};
 
 const STEPS: [&str; 6] = ["Appairage", "Vous", "Cerveau", "Voix", "Écoute", "Vérification"];
