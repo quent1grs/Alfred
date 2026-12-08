@@ -36,32 +36,49 @@ const ACK_AFTER_MS: i64 = 400;
 /// Rang de l'accusé de réception suivant (les phrases tournent).
 static NEXT_ACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// Annonce d'une alerte (voir `engine::Escalate`). Plusieurs alertes arrivées ensemble sont regroupées en une
-/// seule annonce (« Trois points méritent votre attention »), au lieu de la même phrase répétée.
-pub const ATTENTION: &str = "Un point mérite votre attention.";
-pub const URGENT: &str = "Pardonnez-moi d'interrompre, Monsieur : une affaire urgente requiert votre attention.";
+/// Annonce d'alertes (voir `engine::Escalate`) : toujours concrète, une demi-phrase par alerte (« Conflit d'agenda
+/// demain à 14 h avec votre dentiste »), jamais « un point mérite votre attention ». Plusieurs alertes arrivées
+/// ensemble font une seule annonce.
 /// Attente d'autres alertes avant d'annoncer.
 const GATHER: Duration = Duration::from_millis(1500);
 /// Une nouvelle alerte peu après une annonce : « Encore un point » plutôt que la phrase d'entrée.
 const RECENT: Duration = Duration::from_secs(120);
+/// Au-delà, les autres alertes sont comptées sans être détaillées (elles sont sur le HUD).
+const SAID_MAX: usize = 3;
 
-fn is_alert(text: &str) -> bool {
-    text == ATTENTION || text == URGENT
+/// Phrase d'annonce : `alerts` (urgente ?, demi-phrase) ; `again` : une annonce vient d'être faite.
+fn alert_phrase(alerts: &[(bool, String)], again: bool) -> String {
+    const WORDS: [&str; 9] = ["Un", "Deux", "Trois", "Quatre", "Cinq", "Six", "Sept", "Huit", "Neuf"];
+    let count = |n: usize| WORDS.get(n.wrapping_sub(1)).map_or(n.to_string(), |w| w.to_lowercase());
+    let urgent = alerts.iter().any(|(u, _)| *u);
+    let lead = match (urgent, again) {
+        (true, _) => "Pardonnez-moi d'interrompre, Monsieur",
+        (false, true) => "Encore une chose, Monsieur",
+        (false, false) => "Monsieur",
+    };
+    let items: Vec<String> = alerts.iter().take(SAID_MAX).map(|(_, s)| lower_first(s.trim().trim_end_matches(['.', ' ']))).collect();
+    let mut body = match items.as_slice() {
+        [] => return String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} ; et {last}", init.join(" ; ")),
+    };
+    if alerts.len() > SAID_MAX {
+        let more = alerts.len() - SAID_MAX;
+        body.push_str(&format!(", plus {} autre{} à l'écran", count(more), if more > 1 { "s" } else { "" }));
+    }
+    format!("{lead} : {body}.")
 }
 
-/// Phrase d'annonce pour `n` alertes, dont `urgent` urgentes ; `again` : une annonce vient d'être faite.
-fn attention_phrase(n: usize, urgent: usize, again: bool) -> String {
-    const WORDS: [&str; 9] = ["Un", "Deux", "Trois", "Quatre", "Cinq", "Six", "Sept", "Huit", "Neuf"];
-    let count = |n: usize| WORDS.get(n.wrapping_sub(1)).map_or(n.to_string(), |w| w.to_string());
-    match (n, urgent, again) {
-        (1, 1, _) => URGENT.into(),
-        (1, 0, true) => "Encore un point, Monsieur.".into(),
-        (1, _, false) => ATTENTION.into(),
-        (n, 0, true) => format!("Encore {} points.", count(n).to_lowercase()),
-        (n, 0, false) => format!("{} points méritent votre attention.", count(n)),
-        (n, _, _) => format!("Pardonnez-moi d'interrompre, Monsieur : {} points requièrent votre attention, dont un urgent.", count(n).to_lowercase()),
+/// Première lettre en minuscule, sauf sigle ou nom propre probable (deux majuscules de suite, « Claire »…).
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match (c.next(), c.clone().next()) {
+        (Some(f), Some(n)) if f.is_uppercase() && n.is_lowercase() && COMMON_START.iter().any(|w| s.starts_with(w)) => f.to_lowercase().chain(c).collect(),
+        _ => s.to_string(),
     }
 }
+/// Débuts de phrase ordinaires, sûrs à mettre en minuscule après « Monsieur : ».
+const COMMON_START: [&str; 14] = ["Conflit", "Votre", "Vos", "Le ", "La ", "Les ", "Un ", "Une ", "Découvert", "Rendez-vous", "Réponse", "Facture", "Trésorerie", "Accès"];
 
 /// Capte la voix synthétisée au lieu de la jouer (mise en cache des accusés de réception).
 #[derive(Default)]
@@ -253,6 +270,8 @@ struct Conversation {
     session: Box<dyn Session>,
     tools: ToolBox,
     last_activity: Instant,
+    /// Dernière alerte d'Alfred déjà rappelée à cette conversation (rang dans `Engine::recent_alerts`).
+    alerts_seen: u64,
 }
 
 pub struct RemoteHome {
@@ -375,6 +394,8 @@ impl RemoteHome {
                             self.hud(HudCommand::Presence(Presence::Listening));
                             continue;
                         }
+                    // alertes récentes d'Alfred : rappelées avant chaque demande (même dans une nouvelle conversation)
+                    self.remind_alerts(c).await;
                     match self.turn(c, &said, &mut rx, &mut queue).await {
                         TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
                         // une seule réponse, à la phrase entière (ou à la nouvelle demande)
@@ -397,41 +418,44 @@ impl RemoteHome {
                     hide_at = None;
                 }
                 HomeCommand::Interrupt => self.voice.flush(),
-                HomeCommand::Announce { text, context } => {
-                    let mut text = text;
-                    let mut contexts = vec![context];
-                    if is_alert(&text) {
-                        // alertes arrivées ensemble : une seule annonce
-                        let mut urgent = usize::from(text == URGENT);
-                        let mut take = |t: &str, c: String, contexts: &mut Vec<String>| {
-                            urgent += usize::from(t == URGENT);
-                            contexts.push(c);
-                        };
-                        let mut rest = Vec::new();
-                        for q in queue.drain(..) {
-                            match q {
-                                HomeCommand::Announce { text: t, context: c } if is_alert(&t) => take(&t, c, &mut contexts),
-                                other => rest.push(other),
-                            }
+                HomeCommand::Alert { urgent, summary } => {
+                    // alertes arrivées ensemble : une seule annonce, concrète
+                    let mut alerts = vec![(urgent, summary)];
+                    let mut rest = Vec::new();
+                    for q in queue.drain(..) {
+                        match q {
+                            HomeCommand::Alert { urgent, summary } => alerts.push((urgent, summary)),
+                            other => rest.push(other),
                         }
-                        queue = rest;
-                        let until = tokio::time::Instant::now() + GATHER;
-                        while let Ok(Some(m)) = tokio::time::timeout_at(until, rx.recv()).await {
-                            match m {
-                                HomeCommand::Announce { text: t, context: c } if is_alert(&t) => take(&t, c, &mut contexts),
-                                other => queue.push(other),
-                            }
-                        }
-                        let again = last_alert.is_some_and(|t: Instant| t.elapsed() < RECENT) && conv.is_some();
-                        text = attention_phrase(contexts.len(), urgent, again);
-                        last_alert = Some(Instant::now());
                     }
+                    queue = rest;
+                    let until = tokio::time::Instant::now() + GATHER;
+                    while let Ok(Some(m)) = tokio::time::timeout_at(until, rx.recv()).await {
+                        match m {
+                            HomeCommand::Alert { urgent, summary } => alerts.push((urgent, summary)),
+                            other => queue.push(other),
+                        }
+                    }
+                    let again = last_alert.is_some_and(|t: Instant| t.elapsed() < RECENT) && conv.is_some();
+                    last_alert = Some(Instant::now());
                     if conv.is_none() {
                         conv = self.start(&mut hide_at).await;
                     }
                     if let Some(c) = conv.as_mut() {
-                        c.tools.taint(); // le contexte d'une alerte vient de l'extérieur
-                        c.session.note(&contexts.join("\n")).await;
+                        // le contenu complet des alertes, avant de les dire (« Lequel ? » trouve sa réponse)
+                        self.remind_alerts(c).await;
+                        self.say_text(&alert_phrase(&alerts, again)).await;
+                        c.last_activity = Instant::now();
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                    }
+                }
+                HomeCommand::Announce { text, context } => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        c.tools.taint(); // un compte rendu cite l'extérieur
+                        c.session.note(&context).await;
                         self.say_text(&text).await;
                         c.last_activity = Instant::now();
                         self.hud(HudCommand::Presence(Presence::Listening));
@@ -536,7 +560,7 @@ impl RemoteHome {
                 if soon && let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
                     self.hud(HudCommand::Show(c));
                 }
-                Some(Conversation { session, tools, last_activity: Instant::now() })
+                Some(Conversation { session, tools, last_activity: Instant::now(), alerts_seen: 0 })
             }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
@@ -545,6 +569,20 @@ impl RemoteHome {
                 None
             }
         }
+    }
+
+    /// Note dans la conversation les alertes récentes d'Alfred qu'elle n'a pas encore vues (émises il y a moins de
+    /// 10 min, ou dont la carte est encore à l'écran). Leur contenu vient de l'extérieur : conversation contaminée.
+    async fn remind_alerts(&self, c: &mut Conversation) {
+        let recent = &self.engine.recent_alerts;
+        let now = chrono::Utc::now();
+        let events = recent.relevant(c.alerts_seen, now).await;
+        c.alerts_seen = recent.last_seq();
+        if events.is_empty() {
+            return;
+        }
+        c.tools.taint();
+        c.session.note(&akastan_core::proactive::context_block(&events, now)).await;
     }
 
     async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
@@ -764,12 +802,12 @@ mod echo_tests {
     use super::*;
 
     #[test]
-    fn several_alerts_make_one_announcement() {
-        assert_eq!(attention_phrase(1, 0, false), ATTENTION);
-        assert_eq!(attention_phrase(3, 0, false), "Trois points méritent votre attention.");
-        assert_eq!(attention_phrase(2, 1, false), "Pardonnez-moi d'interrompre, Monsieur : deux points requièrent votre attention, dont un urgent.");
-        assert_eq!(attention_phrase(1, 0, true), "Encore un point, Monsieur.");
-        assert_eq!(attention_phrase(12, 0, false), "12 points méritent votre attention.");
+    fn alerts_are_announced_concretely() {
+        let one = |u: bool, s: &str| (u, s.to_string());
+        assert_eq!(alert_phrase(&[one(true, "Conflit d'agenda demain à 14 h avec votre dentiste.")], false), "Pardonnez-moi d'interrompre, Monsieur : conflit d'agenda demain à 14 h avec votre dentiste.");
+        assert_eq!(alert_phrase(&[one(false, "Claire attend votre réponse"), one(false, "Facture EDF due ce soir")], false), "Monsieur : Claire attend votre réponse ; et facture EDF due ce soir.");
+        assert_eq!(alert_phrase(&[one(false, "A"), one(false, "B"), one(false, "C"), one(false, "D"), one(false, "E")], true), "Encore une chose, Monsieur : A ; B ; et C, plus deux autres à l'écran.");
+        assert!(!alert_phrase(&[one(false, "x")], false).contains("mérite votre attention"));
     }
 
     #[test]

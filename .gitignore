@@ -10,3 +10,6 @@ core/target/
 
 # système
 .DS_Store
+
+# graphify (graphe du code, reconstruit en local)
+graphify-out/

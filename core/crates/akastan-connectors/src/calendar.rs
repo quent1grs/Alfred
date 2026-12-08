@@ -30,6 +30,23 @@ pub struct CalEvent {
     /// Autres participants (adresse de Monsieur exclue).
     pub attendees: Vec<String>,
     pub calendar: String,
+    /// Occurrence d'un événement récurrent (cours, point hebdomadaire…).
+    pub recurring: bool,
+}
+
+/// « aujourd'hui à 14 h », « demain à 9 h 30 », « mardi à 14 h », « le 18/12 à 14 h ».
+pub fn when_fr(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
+    let (l, n) = (at.with_timezone(&tz), now.with_timezone(&tz));
+    let days = (l.date_naive() - n.date_naive()).num_days();
+    const JOURS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+    let day = match days {
+        0 => "aujourd'hui".to_string(),
+        1 => "demain".to_string(),
+        2..=6 => JOURS[chrono::Datelike::weekday(&l).num_days_from_monday() as usize].to_string(),
+        _ => format!("le {}", l.format("%d/%m")),
+    };
+    let hm = if chrono::Timelike::minute(&l) == 0 { l.format("%-H h").to_string() } else { l.format("%-H h %M").to_string() };
+    format!("{day} à {hm}")
 }
 
 /// Paires d'événements occupés qui se chevauchent (journées entières exclues).
@@ -101,12 +118,19 @@ impl Connector for Calendar {
             if !e.attendees.is_empty() {
                 ev = ev.hint("attendees", e.attendees.len());
             }
+            if e.recurring {
+                ev = ev.hint("recurring", true); // le pré-filtre du Vigile le garde PASSIF
+            }
             events.push(ev);
         }
         for (a, b) in conflicts(&items) {
-            let soon = a.start - now < Duration::hours(48);
-            let mut ev = Event::new("calendar", "conflict", format!("{}|{}", a.id, b.id), format!("Conflit : « {} » et « {} »", a.title, b.title))
-                .force(if soon { Level::Notify } else { Level::Dashboard }, "rule:conflit d'agenda");
+            // conflit qui vient d'apparaître : urgent s'il tombe dans les 12 h, au résumé du matin s'il tombe dans les
+            // 48 h, gardé sans bruit au-delà
+            let until = a.start - now;
+            let level = if until < Duration::hours(12) { Level::Urgent } else if until < Duration::hours(48) { Level::Briefing } else { Level::Passive };
+            let title = format!("Conflit d'agenda {} : « {} » et « {} »", when_fr(a.start, now, self.tz), a.title, b.title);
+            let mut ev = Event::new("calendar", "conflict", format!("{}|{}", a.id, b.id), title)
+                .force(level, "rule:conflit d'agenda");
             ev.deadline = Some(a.start);
             ev.public_title = Some("Conflit d'agenda".into());
             events.push(ev);
@@ -196,6 +220,15 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
 
+    #[test]
+    fn when_in_french() {
+        let tz = chrono_tz::Europe::Paris;
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap(); // mardi
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 9, 13, 0, 0).unwrap(), now, tz), "demain à 14 h");
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 8, 15, 30, 0).unwrap(), now, tz), "aujourd'hui à 16 h 30");
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 11, 8, 0, 0).unwrap(), now, tz), "vendredi à 9 h");
+    }
+
     fn ev(id: &str, h0: u32, h1: u32) -> CalEvent {
         CalEvent {
             id: id.into(),
@@ -208,6 +241,7 @@ mod tests {
             busy: true,
             attendees: vec![],
             calendar: String::new(),
+            recurring: false,
         }
     }
 

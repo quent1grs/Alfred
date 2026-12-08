@@ -131,7 +131,7 @@ impl Placement {
     /// Largeur effective.
     pub fn width_or_default(&self) -> f32 {
         self.width.unwrap_or(match self.zone {
-            Zone::Right | Zone::Left | Zone::TopLeft | Zone::TopRight | Zone::BottomLeft | Zone::BottomRight | Zone::At => 360.0,
+            Zone::Right | Zone::Left | Zone::TopLeft | Zone::TopRight | Zone::BottomLeft | Zone::BottomRight | Zone::At => 340.0,
             Zone::Center => 560.0,
             Zone::Top | Zone::Bottom => 720.0,
             Zone::Full => 900.0,

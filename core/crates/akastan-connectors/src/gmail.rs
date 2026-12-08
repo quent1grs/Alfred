@@ -358,7 +358,7 @@ impl Connector for Gmail {
                     e = e.hint("pieces_jointes", m.attachments.join(", "));
                 }
                 if m.bulk && !m.labels.contains("Important") {
-                    e = e.force(Level::Silence, "envoi de masse non important (Gmail)");
+                    e = e.force(Level::Ignore, "envoi de masse non important (Gmail)");
                 }
                 e
             })

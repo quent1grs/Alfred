@@ -9,6 +9,7 @@
 //! - `akastand mcp-bridge <adresse>` : pont MCP interne lancé par `claude` (jamais à la main).
 
 mod alarms;
+mod attention;
 mod appareils;
 mod alfred;
 mod browser;
@@ -135,7 +136,7 @@ fn main() {
         if let Some(only) = test_call {
             let hub = core.hub(MAIN).await.expect("profil principal");
             hub.engine.presence.set(false);
-            let mut a = akastan_core::domain::Alert::new("test-appel", akastan_core::domain::Level::Call, "test", "Appel de test", "Ceci est un appel de test demandé par Monsieur pour vérifier la ligne. Rien d'autre à signaler.");
+            let mut a = akastan_core::domain::Alert::new("test-appel", akastan_core::domain::Level::Urgent, "test", "Appel de test", "Ceci est un appel de test demandé par Monsieur pour vérifier la ligne. Rien d'autre à signaler.");
             a.reason = "appel de test".into();
             a.public_title = Some("un appel de test".into());
             hub.engine.phone.alert_on(a, only.as_deref()).await;

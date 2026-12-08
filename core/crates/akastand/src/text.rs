@@ -130,6 +130,8 @@ struct Convo {
     question: Option<String>,
     /// Service de la phrase secrète (vrai : SMS) : un message d'un autre service referme la conversation.
     sms: Option<bool>,
+    /// Dernière alerte d'Alfred déjà rappelée à cette conversation (voir `Engine::recent_alerts`).
+    alerts_seen: u64,
 }
 
 const NO_SMS_APPROVAL: &str = "Par SMS, je ne valide rien : répondez depuis iMessage ou sur le Mac, Monsieur.";
@@ -236,7 +238,15 @@ impl Convo {
             self.proposed = false;
             return Some(r);
         }
-        let (session, _) = self.session.as_mut()?;
+        let (session, tools) = self.session.as_mut()?;
+        // alertes récentes d'Alfred : « Lequel ? » par écrit trouve aussi sa réponse
+        let now = chrono::Utc::now();
+        let recent = engine.recent_alerts.relevant(self.alerts_seen, now).await;
+        self.alerts_seen = engine.recent_alerts.last_seq();
+        if !recent.is_empty() {
+            tools.taint();
+            session.note(&akastan_core::proactive::context_block(&recent, now)).await;
+        }
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let r = session.say(msg, tx, tokio_util::sync::CancellationToken::new()).await;
         let mut said = String::new();

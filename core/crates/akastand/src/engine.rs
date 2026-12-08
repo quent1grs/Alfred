@@ -51,13 +51,15 @@ impl ApprovalNotifier for HudApprovals {
 /// Escalade selon la présence.
 struct Escalate {
     hud: mpsc::UnboundedSender<HudCommand>,
+    /// Les dernières alertes émises, pour la conversation qui suit (« Lequel ? »).
+    recent: akastan_core::proactive::RecentAlerts,
     home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
     phone: Arc<crate::phone::Phone>,
 }
 
-#[async_trait]
-impl Escalation for Escalate {
-    async fn at_home(&self, a: &Alert) {
+impl Escalate {
+    /// Carte d'alerte + tampon des alertes récentes + annonce concrète ; `urgent` : phrase d'excuse en tête.
+    async fn show(&self, a: &Alert, urgent: bool, meta: &str) {
         let kind = match a.source.as_str() {
             "gmail" => CardKind::Mail,
             "calendar" => CardKind::Agenda,
@@ -65,14 +67,30 @@ impl Escalation for Escalate {
             "github" => CardKind::Github,
             _ => CardKind::Alert,
         };
-        let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(if a.level == Level::Call { "urgent" } else { "à voir" }).rows(vec![Row::text(a.reason.clone())])));
+        // une demi-phrase concrète, jamais « un point mérite votre attention »
+        let summary = a.spoken();
+        let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(meta).rows(vec![Row::text(summary.clone())])));
+        self.recent.push(a, &summary, None).await;
         if let Some(h) = self.home.lock().await.as_ref() {
-            let text = if a.level == Level::Call { crate::remote_home::URGENT } else { crate::remote_home::ATTENTION };
-            let context = format!("Alerte ({:?}) : {}. Pourquoi : {}. Contenu : {}. Monsieur vient d'en être averti ; réponds à ses questions, propose d'agir.", a.level, a.title, a.reason, a.body.chars().take(1500).collect::<String>());
-            let _ = h.send(HomeCommand::Announce { text: text.into(), context });
+            let _ = h.send(HomeCommand::Alert { urgent, summary });
+        }
+    }
+}
+
+#[async_trait]
+impl Escalation for Escalate {
+    async fn at_home(&self, a: &Alert) {
+        let urgent = a.level == Level::Urgent;
+        self.show(a, urgent, if urgent { "urgent" } else { "à voir" }).await;
+    }
+    /// Fin d'appel ou pause : les alertes gardées, sans excuse d'interruption (regroupées en une phrase par la voix).
+    async fn digest(&self, alerts: &[Alert]) {
+        for a in alerts {
+            self.show(a, false, "mis de côté").await;
         }
     }
     async fn call(&self, a: &Alert) {
+        self.recent.push(a, &a.spoken(), None).await;
         self.phone.alert(a.clone()).await;
     }
 }
@@ -118,6 +136,8 @@ pub struct Engine {
     /// Appareils connectés (une alarme sonne sur l'un d'eux ; sinon Alfred appelle).
     pub devices_online: std::sync::atomic::AtomicUsize,
     pub profile: String,
+    /// Les dernières alertes émises par le Vigile, rappelées à la conversation (`recent_proactive_events`).
+    pub recent_alerts: akastan_core::proactive::RecentAlerts,
     pub settings_path: std::path::PathBuf,
     /// Dernier relevé de chaque connecteur (Alfred Medic).
     pub status: Mutex<std::collections::HashMap<String, Status_>>,
@@ -699,6 +719,35 @@ fn watch_actions(watches: &crate::watches::Watches, settings: &Arc<RwLock<Settin
 
 type AlarmFn = fn(Arc<crate::alarms::Alarms>, Arc<RwLock<Settings>>, Value) -> std::pin::Pin<Box<dyn std::future::Future<Output = akastan_core::error::Result<Value>> + Send>>;
 
+/// « Ne me dérange plus pour ça » : la dernière alerte qui a interrompu Monsieur est acquittée et une règle
+/// personnelle, formulée par la conversation, est retenue pour le Vigile. Pas sûre en conversation contaminée (un
+/// texte venu de l'extérieur ne doit pas pouvoir faire taire les alertes) : elle demande alors confirmation.
+fn not_relevant_action(db: &Db) -> ActionSpec {
+    let memory = Memory::new(db.clone(), Cooldowns::default());
+    ActionSpec::new(
+        "alertes.pas_pertinent",
+        "Monsieur dit qu'une alerte n'était pas pertinente (« ne me dérange plus pour ça », « ce n'était pas la peine ») : retient une règle courte et générale pour ne plus le déranger pour ce genre de chose (ex. « Ne pas alerter à l'avance pour les rendez-vous internes sans préparation ») et acquitte la dernière alerte. Ne pas utiliser pour une alarme ou un rappel.",
+        json!({"type": "object", "required": ["regle"], "properties": {"regle": {"type": "string", "description": "règle courte, 15 mots au plus"}}}),
+        move |p: Value| {
+            let memory = memory.clone();
+            async move {
+                let rule: String = p["regle"].as_str().unwrap_or_default().trim().chars().take(160).collect();
+                if rule.is_empty() {
+                    return Ok(json!({"ok": false, "erreur": "règle vide"}));
+                }
+                memory.add_rule(&rule).await?;
+                let last = memory.last_interruption().await?;
+                if let Some((topic, ..)) = &last {
+                    memory.ack(topic).await?;
+                }
+                tracing::info!(regle = %rule, "Vigile : règle personnelle retenue (voix)");
+                Ok(json!({"ok": true, "regle": rule, "alerte": last.map(|l| l.2)}))
+            }
+        },
+    )
+    .autonomous()
+}
+
 fn alarm_actions(alarms: &Arc<crate::alarms::Alarms>, settings: &Arc<RwLock<Settings>>) -> Vec<ActionSpec> {
     use akastan_core::error::Error as E;
     let push = |name: &str, desc: &str, schema: Value, f: AlarmFn| {
@@ -864,6 +913,7 @@ impl Engine {
         for a in alarm_actions(&alarms, &settings) {
             registry.register(a)?;
         }
+        registry.register(not_relevant_action(&db))?;
         let watches = crate::watches::Watches::new(db.clone()).await?;
         let watch_changed = Arc::new(tokio::sync::Notify::new());
         for a in watch_actions(&watches, &settings, &watch_changed) {
@@ -905,7 +955,8 @@ impl Engine {
         let memory = Memory::new(db.clone(), Cooldowns { notify: chrono::Duration::minutes(s.antispam.notify_cooldown_min as i64), call: chrono::Duration::minutes(s.antispam.call_cooldown_min as i64) });
         let presence = Presence::new(home_now);
         let home = Arc::new(Mutex::new(None));
-        let escalation = Arc::new(Escalate { hud: hud.clone(), home: home.clone(), phone: phone.clone() });
+        let recent_alerts = akastan_core::proactive::RecentAlerts::default();
+        let escalation = Arc::new(Escalate { hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone() });
         let judge_router = router.clone();
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
         let on_demand = crate::ollama::OnDemand::new(&local.base_url);
@@ -950,6 +1001,7 @@ impl Engine {
             devices_online: std::sync::atomic::AtomicUsize::new(0),
             user_idle: std::sync::atomic::AtomicU32::new(u32::MAX),
             profile: profile.to_string(),
+            recent_alerts,
             settings_path,
             status: Mutex::new(Default::default()),
             latency: Mutex::new(Default::default()),
@@ -1048,6 +1100,9 @@ impl Engine {
         // briefing du matin
         let me = self.clone();
         tokio::spawn(async move { me.briefing_loop().await });
+        // conscience de l'attention : en appel ou en visio, les alertes non critiques attendent la fin
+        let me = self.clone();
+        tokio::spawn(async move { me.attention_loop().await });
         // briefing 30 min avant un rendez-vous avec des invités
         let me = self.clone();
         tokio::spawn(async move { me.meeting_brief_loop().await });
@@ -1207,7 +1262,7 @@ impl Engine {
                     let _ = self.hud.send(HudCommand::Show(Card::new(format!("rappel-{}", r.id), CardKind::Task, "Rappel").rows(vec![Row::text(text)])));
                 } else {
                     // absent ou « ne pas déranger » : gardé pour le débrief
-                    let _ = self.pipeline.emit(Alert::new(format!("rappel:{}", r.id), Level::Dashboard, "rappel", format!("Rappel : {text}"), ""), None).await;
+                    let _ = self.pipeline.emit(Alert::new(format!("rappel:{}", r.id), Level::Passive, "rappel", format!("Rappel : {text}"), ""), None).await;
                 }
             }
             if fired {
@@ -1327,7 +1382,7 @@ impl Engine {
                 let _ = h.send(HomeCommand::Announce { text: text.to_string(), context: format!("[Note d'Akastan] Compte rendu de ta veille « {} » : {text}", w.instruction) });
             }
         } else {
-            let level = if w.urgent { Level::Notify } else { Level::Dashboard };
+            let level = if w.urgent { Level::Briefing } else { Level::Passive };
             let mut a = Alert::new(format!("veille:{}", w.id), level, "veille", format!("Veille : {short}"), text);
             a.public_title = Some("une veille a du nouveau".into());
             let _ = self.pipeline.emit(a, None).await;
@@ -1344,7 +1399,7 @@ impl Engine {
         let text = r.payload["texte"].as_str().unwrap_or_default().to_string();
         let hour = r.due_at.with_timezone(&tz).format("%H h %M").to_string();
         let call = |me: Arc<Self>| {
-            let mut a = Alert::new(format!("alarme:{}", r.id), Level::Call, "alarme", format!("Alarme de {hour}"), text.clone());
+            let mut a = Alert::new(format!("alarme:{}", r.id), Level::Urgent, "alarme", format!("Alarme de {hour}"), text.clone());
             a.public_title = Some(format!("votre alarme de {hour}"));
             a.reason = "alarme".into();
             tokio::spawn(async move { me.phone.alert(a).await });
@@ -1387,6 +1442,30 @@ impl Engine {
         }
     }
 
+    /// Occupé (micro d'une autre app que les nôtres, caméra, ou frappe soutenue) : pris en compte après 3 s, fini après 20 s de
+    /// calme (une coupure du micro au milieu d'un appel ne déclenche pas le mini-briefing). Aucune boucle de relevé :
+    /// la tâche dort jusqu'au prochain changement signalé par macOS.
+    async fn attention_loop(&self) {
+        let mut rx = crate::attention::watch();
+        let mut busy = false;
+        loop {
+            if rx.changed().await.is_err() {
+                return;
+            }
+            let wanted = *rx.borrow_and_update();
+            if wanted == busy {
+                continue;
+            }
+            tokio::time::sleep(Duration::from_secs(if wanted { 3 } else { 20 })).await;
+            if *rx.borrow_and_update() != wanted {
+                continue; // changé entre-temps : on attend le prochain signal
+            }
+            busy = wanted;
+            tracing::info!(appel = busy, "attention : {}", if busy { "occupé (appel ou frappe soutenue), alertes non critiques en attente" } else { "de nouveau disponible" });
+            self.pipeline.set_busy(busy).await;
+        }
+    }
+
     async fn briefing_loop(&self) {
         loop {
             let (time, tz) = {
@@ -1410,8 +1489,10 @@ impl Engine {
             let ctx = self.snapshot().await;
             if let Some(h) = self.home.lock().await.as_ref() {
                 let _ = h.send(HomeCommand::Ask(format!(
-                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, agenda du jour, factures à payer (gmail.factures), anomalie bancaire s'il y en a une, mails restés sans réponse à relancer (gmail.boucles_ouvertes), puis une seule des propositions du jour (propositions) sous forme de question, le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
+                    "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, points mis de côté pour lui (a_signaler, regroupés en une phrase), agenda du jour, factures à payer (gmail.factures), anomalie bancaire s'il y en a une, mails restés sans réponse à relancer (gmail.boucles_ouvertes), puis une seule des propositions du jour (propositions) sous forme de question, le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
                 )));
+                // les points du résumé ne seront plus repris
+                let _ = self.pipeline.briefing_done().await;
             }
         }
     }
@@ -1467,6 +1548,8 @@ impl Engine {
             v["propositions"] = p["items"].clone();
         }
         v["alertes"] = json!(self.memory.context(10).await.unwrap_or_default());
+        // points mis de côté par le Vigile pour le résumé calme (niveau BRIEFING)
+        v["a_signaler"] = json!(self.pipeline.briefing_queue().await.unwrap_or_default());
         v
     }
 
@@ -1961,6 +2044,9 @@ impl Engine {
                 }
                 if gesture == "dismiss" {
                     crate::screen::dismissed(&surface);
+                    if let Some(topic) = surface.strip_prefix("alerte-") {
+                        self.recent_alerts.dismissed(topic).await;
+                    }
                 }
                 let (s, g) = (surface.chars().take(80).collect::<String>(), gesture.chars().take(16).collect::<String>());
                 let _ = self
@@ -2014,6 +2100,19 @@ impl Engine {
                         None
                     }
                 }
+            }
+            "akastan.alerte.pas_pertinent" => {
+                // « Pas pertinent » sur une carte d'alerte : règle personnelle retenue, carte retirée, sans un mot
+                let card = context["carte"].as_str().unwrap_or_default().to_string();
+                if let Some(topic) = card.strip_prefix("alerte-") {
+                    match self.pipeline.not_relevant(topic, None).await {
+                        Ok(rule) => tracing::info!(regle = %rule, "HUD : alerte pas pertinente"),
+                        Err(e) => tracing::warn!(erreur = %e, "HUD : règle « pas pertinent » non retenue"),
+                    }
+                    self.recent_alerts.dismissed(topic).await;
+                    let _ = self.hud.send(HudCommand::Remove(card.clone()));
+                }
+                None
             }
             _ => {
                 tracing::debug!(action = name, "bouton du HUD inconnu");

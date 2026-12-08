@@ -101,6 +101,7 @@ mod imp {
                     busy: ev.availability() != EKEventAvailability::Free,
                     attendees: ev.attendees().map(|a| a.iter().map(|p| p.URL().absoluteString().map(|s| s.to_string()).unwrap_or_default().trim_start_matches("mailto:").to_lowercase()).collect()).unwrap_or_default(),
                     calendar,
+                    recurring: ev.hasRecurrenceRules(),
                 });
             }
             out.sort_by_key(|e| e.start);

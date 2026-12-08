@@ -14,6 +14,7 @@ pub mod memory;
 pub mod migrate;
 pub mod notes;
 pub mod pipeline;
+pub mod proactive;
 pub mod profiles;
 pub mod scheduler;
 pub mod secrets;

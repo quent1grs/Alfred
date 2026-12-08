@@ -57,8 +57,11 @@ pub enum HomeCommand {
     Summon,
     /// Effacer le HUD et faire taire Alfred.
     Hush,
-    /// Alerte à dire (NOTIFY / CALL à la maison) ; la conversation reste ouverte pour la suite.
+    /// Annonce d'un compte rendu (veille, débrief) ; la conversation reste ouverte pour la suite.
     Announce { text: String, context: String },
+    /// Alerte du Vigile (URGENT à la maison) : `summary`, la demi-phrase concrète à dire. Son contenu complet est dans
+    /// le tampon des alertes récentes, rappelé à la conversation.
+    Alert { urgent: bool, summary: String },
     /// Consigne du moteur traitée comme un tour (briefing, rappel) : Alfred répond à voix haute.
     Ask(String),
     /// Phrase de Monsieur, transcrite sur son appareil ; `wake` : elle commençait par « Alfred ».

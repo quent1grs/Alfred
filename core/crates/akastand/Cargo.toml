@@ -37,3 +37,7 @@ directories = "6"
 chromiumoxide = { version = "0.9.1", default-features = false, features = ["fetcher", "rustls", "zip8", "bytes"] }
 futures = "0.3.34"
 regex = "1.13.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# micro et caméra en usage par une autre app (conscience de l'attention), sans permission
+block2 = "0.6"

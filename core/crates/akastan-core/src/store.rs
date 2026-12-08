@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS alert_state (
     count            INTEGER NOT NULL DEFAULT 0,
     title            TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS triage_rules (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    text       TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feed (
     id         TEXT PRIMARY KEY,
     topic      TEXT NOT NULL,

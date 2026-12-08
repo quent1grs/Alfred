@@ -168,7 +168,7 @@ impl Connector for Bank {
             let (balance, transactions) = match res {
                 Ok(v) => v,
                 Err(Error::Denied(m)) => {
-                    let mut e = Event::new("bank", "consent_expired", acc.clone(), "Accès bancaire expiré : reconnectez votre banque").force(Level::Notify, "rule:consentement DSP2");
+                    let mut e = Event::new("bank", "consent_expired", acc.clone(), "Accès bancaire expiré : reconnectez votre banque").force(Level::Briefing, "rule:consentement DSP2");
                     e.revision = today.to_string();
                     e.body = m;
                     e.topic = Some(format!("bank:consent:{acc}"));

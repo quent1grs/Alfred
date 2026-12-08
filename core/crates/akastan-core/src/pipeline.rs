@@ -1,9 +1,10 @@
-//! Chaîne de traitement : capteurs → nouveautés → (règles | Vigile) → anti-spam → heures calmes → escalade.
-//!
-//! L'escalade dépend de la présence de Monsieur :
-//! - à la maison : le HUD montre la carte et Alfred la dit sur le Mac (NOTIFY et CALL) ;
-//! - absent : un CALL déclenche l'appel téléphonique (Linphone puis OVH) ; un NOTIFY attend son retour
-//!   ou le débrief du soir. DASHBOARD reste dans le fil, pour le briefing.
+//! Chaîne de traitement : capteurs → nouveautés → (règles | pré-filtre | Vigile) → anti-spam → heures calmes →
+//! escalade. Le silence est la règle :
+//! - IGNORE : rien n'est gardé ;
+//! - PASSIF : gardé dans le fil, sans bruit (Alfred en parle si Monsieur le demande) ;
+//! - BRIEFING : gardé dans le fil et repris dans le résumé calme du matin ([`Pipeline::briefing_queue`]) ;
+//! - URGENT : à la maison, le HUD montre la carte et Alfred la dit sur le Mac ; absent, Alfred appelle
+//!   (Linphone puis OVH).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +18,7 @@ use crate::domain::{Alert, Event, Level};
 use crate::error::Result;
 use crate::memory::Memory;
 use crate::store::{Db, new_id, now_ms};
-use crate::vigile::Vigile;
+use crate::vigile::{Vigile, prefilter};
 
 /// Où Monsieur se trouve. Par défaut « absent » : dans le doute, mieux vaut un appel qu'une alerte
 /// dite à une pièce vide.
@@ -43,7 +44,28 @@ pub trait Escalation: Send + Sync {
     async fn at_home(&self, alert: &Alert);
     /// Monsieur est absent et c'est grave : appel téléphonique.
     async fn call(&self, alert: &Alert);
+    /// Fin d'appel ou de visio : les alertes mises en attente pendant l'appel, en un mini-briefing calme.
+    async fn digest(&self, alerts: &[Alert]) {
+        for a in alerts {
+            self.at_home(a).await;
+        }
+    }
 }
+
+/// Monsieur est en appel ou en visio (vu par le Mac) : les alertes non critiques attendent la fin.
+#[derive(Clone, Default)]
+pub struct Busy(Arc<AtomicBool>);
+
+impl Busy {
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Pendant un appel, seule une alerte de note ≥ 9 interrompt (une règle sans note compte pour 8).
+pub const CALL_THROUGH_SCORE: f64 = 9.0;
+/// Alertes gardées pendant un appel, au plus.
+const HELD_MAX: usize = 10;
 
 pub struct Pipeline {
     db: Db,
@@ -55,13 +77,16 @@ pub struct Pipeline {
     quiet: (u8, u8),
     /// Réveille le modèle local juste avant que le Vigile ait vraiment à trier (après le tri des doublons).
     wake: Option<Wake>,
+    busy: Busy,
+    /// Alertes mises en attente pendant un appel.
+    held: std::sync::Mutex<Vec<Alert>>,
 }
 
 pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
     pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, tz: Tz, quiet: (u8, u8)) -> Self {
-        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None }
+        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default() }
     }
 
     pub fn with_wake(mut self, wake: Wake) -> Self {
@@ -75,31 +100,48 @@ impl Pipeline {
         if new.is_empty() {
             return Ok(vec![]);
         }
-        // les niveaux imposés par une règle ne coûtent aucun appel au modèle
-        let (forced, judged): (Vec<_>, Vec<_>) = new.into_iter().partition(|e| e.forced.is_some());
+        // pré-filtre déterministe : le bruit évident (rendez-vous lointain ou récurrent sans préparation) ne va pas
+        // jusqu'au modèle ; les niveaux imposés par une règle ne lui coûtent rien non plus
+        let now = Utc::now();
+        let new = new.into_iter().map(|mut e| {
+            if e.forced.is_none() {
+                e.forced = prefilter(&e, now);
+            }
+            e
+        });
+        let (forced, judged): (Vec<_>, Vec<_>) = new.partition(|e| e.forced.is_some());
         let decisions = if judged.is_empty() {
             Default::default()
         } else {
             if let Some(w) = &self.wake {
                 w().await;
             }
-            self.vigile.decide(&judged, &self.memory.context(20).await?).await
+            let rules = self.memory.rules().await.unwrap_or_default();
+            self.vigile.decide(&judged, &self.memory.context(20).await?, &rules).await
         };
         let mut out = Vec::new();
         for e in forced.iter().chain(judged.iter()) {
             let (level, reason) = match &e.forced {
                 Some(f) => (f.level, f.reason.clone()),
-                None => decisions.get(&e.fingerprint()).map(|d| (d.level, d.reason.clone())).unwrap_or((Level::Dashboard, "repli".into())),
+                None => decisions.get(&e.fingerprint()).map(|d| (d.level, d.reason.clone())).unwrap_or((Level::Passive, "repli".into())),
             };
             // le titre reste l'objet réel : le modèle ne décide que du niveau
             let mut a = Alert::new(e.topic_key(), level, e.source.clone(), e.title.clone(), e.body.chars().take(2000).collect::<String>());
             a.sensitivity = e.sensitivity;
             a.reason = reason;
             a.public_title = e.public_title.clone();
+            // signaux de la source (expéditeur, montant, échéance…) pour la conversation qui suivra l'alerte
+            let mut details = serde_json::Value::Object(e.hints.clone());
+            if let Some(d) = e.deadline {
+                details["echeance"] = serde_json::json!(d.to_rfc3339());
+            }
+            details["survenu"] = serde_json::json!(e.occurred_at.to_rfc3339());
+            a.details = details;
+            a.score = e.forced.is_none().then(|| decisions.get(&e.fingerprint()).map(|d| d.score)).flatten();
             if e.forced.is_some() {
                 a.origin = "rule".into();
             }
-            if self.emit(a.clone(), None).await? > Level::Silence {
+            if self.emit(a.clone(), None).await? > Level::Ignore {
                 out.push(a);
             }
         }
@@ -110,18 +152,29 @@ impl Pipeline {
     pub async fn emit(&self, alert: Alert, now: Option<DateTime<Utc>>) -> Result<Level> {
         let level = self.memory.gate(&alert, now).await?;
         let level = self.quiet_hours(level, now.unwrap_or_else(Utc::now));
-        if level == Level::Silence {
+        if level == Level::Ignore {
             return Ok(level);
         }
         let mut a = alert;
         a.level = level;
         self.store_feed(&a).await?;
         match (level, self.presence.is_home()) {
-            (Level::Dashboard, _) => {}
-            (Level::Notify | Level::Call, true) => self.escalation.at_home(&a).await,
-            (Level::Call, false) => self.escalation.call(&a).await,
-            (Level::Notify, false) => {} // attend le retour ou le débrief : rien n'est perdu (fil)
-            (Level::Silence, _) => unreachable!(),
+            // gardés dans le fil : PASSIF si Monsieur demande, BRIEFING au résumé du matin ; aucune notification
+            (Level::Passive | Level::Briefing, _) => {}
+            // en appel ou en visio : une alerte non critique attend la fin (mini-briefing)
+            (Level::Urgent, true) if self.busy.get() && a.score.unwrap_or(8.0) < CALL_THROUGH_SCORE => {
+                let mut held = self.held.lock().unwrap();
+                held.retain(|h| h.topic != a.topic);
+                held.push(a);
+                let n = held.len();
+                if n > HELD_MAX {
+                    held.drain(..n - HELD_MAX);
+                }
+                tracing::info!(attente = held.len(), "alerte gardée pendant l'appel");
+            }
+            (Level::Urgent, true) => self.escalation.at_home(&a).await,
+            (Level::Urgent, false) => self.escalation.call(&a).await,
+            (Level::Ignore, _) => unreachable!(),
         }
         Ok(level)
     }
@@ -140,18 +193,70 @@ impl Pipeline {
             .await
     }
 
-    /// Pendant les heures calmes, un NOTIFY devient DASHBOARD et un CALL devient NOTIFY : personne n'est réveillé
-    /// la nuit pour une alerte (découvert, mail, veille), qui attend le retour ou le débrief. Les alarmes et les
-    /// appels demandés par Monsieur ne passent pas par ici et sonnent toujours.
+    /// Pendant les heures calmes, un URGENT devient BRIEFING : personne n'est réveillé la nuit pour une alerte
+    /// (découvert, mail, veille), qui attend le résumé du matin. Les alarmes et les appels demandés par Monsieur ne
+    /// passent pas par ici et sonnent toujours.
     pub fn quiet_hours(&self, level: Level, now: DateTime<Utc>) -> Level {
         let (start, end) = self.quiet;
         let h = now.with_timezone(&self.tz).hour() as u8;
         let quiet = if start > end { h >= start || h < end } else { h >= start && h < end };
         match level {
-            Level::Notify if quiet => Level::Dashboard,
-            Level::Call if quiet => Level::Notify,
+            Level::Urgent if quiet => Level::Briefing,
             l => l,
         }
+    }
+
+    /// Début ou fin d'un appel (déjà lissé par l'appelant). À la fin, les alertes gardées sont dites en un
+    /// mini-briefing si Monsieur est là ; sinon elles restent dans le fil.
+    pub async fn set_busy(&self, busy: bool) {
+        self.busy.0.store(busy, Ordering::Relaxed);
+        if busy {
+            return;
+        }
+        let held = std::mem::take(&mut *self.held.lock().unwrap());
+        if !held.is_empty() && self.presence.is_home() {
+            self.escalation.digest(&held).await;
+        }
+    }
+
+    /// Points mis de côté pour le résumé calme (BRIEFING), depuis le dernier résumé (36 h au plus), un par sujet.
+    pub async fn briefing_queue(&self) -> Result<Vec<serde_json::Value>> {
+        let since = self.db.kv_get("briefing_last").await?.and_then(|v| v.as_i64()).unwrap_or(0).max(now_ms() - 36 * 3_600_000);
+        self.db
+            .call(move |c| {
+                let mut st = c.prepare(
+                    "SELECT source, title, reason FROM feed WHERE level = ?1 AND created_at > ?2 AND dismissed = 0
+                     GROUP BY topic ORDER BY MAX(created_at) DESC LIMIT 12",
+                )?;
+                let rows = st
+                    .query_map(params![Level::Briefing as i64, since], |r| {
+                        Ok(serde_json::json!({"source": r.get::<_, String>(0)?, "titre": r.get::<_, String>(1)?, "a_dire": r.get::<_, String>(2)?}))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Le résumé a été fait : ces points ne seront plus repris.
+    pub async fn briefing_done(&self) -> Result<()> {
+        self.db.kv_set("briefing_last", &serde_json::json!(now_ms())).await
+    }
+
+    /// Monsieur juge une alerte « pas pertinente » : une règle personnelle est retenue (le Vigile la lira), le sujet
+    /// est acquitté. `rule` : la règle déjà formulée (par la conversation) ; sinon le Vigile l'écrit. Rend la règle.
+    pub async fn not_relevant(&self, topic: &str, rule: Option<String>) -> Result<String> {
+        let rule = match rule.filter(|r| !r.trim().is_empty()) {
+            Some(r) => r,
+            None => {
+                let (source, title, reason) = self.memory.feed_entry(topic).await?.unwrap_or_default();
+                self.vigile.learn_rule(&source, &title, &reason).await
+            }
+        };
+        self.memory.add_rule(&rule).await?;
+        self.memory.ack(topic).await?;
+        tracing::info!(sujet = %topic, regle = %rule, "Vigile : règle personnelle retenue");
+        Ok(rule)
     }
 }
 
@@ -214,37 +319,61 @@ mod tests {
         p.ingest(vec![ev()]).await.unwrap();
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
         // une règle décide seule : pas de modèle non plus
-        p.ingest(vec![Event::new("bank", "treasury", "t", "Découvert").force(Level::Notify, "rule:treasury")]).await.unwrap();
+        p.ingest(vec![Event::new("bank", "treasury", "t", "Découvert").force(Level::Briefing, "rule:treasury")]).await.unwrap();
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[tokio::test]
     async fn routes_by_presence() {
         let (p, rec) = pipeline(false, (0, 0)); // pas d'heures calmes : test indépendant de l'heure
-        let call = Event::new("bank", "treasury", "a", "Découvert").force(Level::Call, "rule:treasury");
-        let notify = Event::new("gmail", "mail", "b", "Contrat à signer").force(Level::Notify, "rule:test");
+        let call = Event::new("bank", "treasury", "a", "Découvert").force(Level::Urgent, "rule:treasury");
+        let notify = Event::new("gmail", "mail", "b", "Contrat à signer").force(Level::Briefing, "rule:test");
         p.ingest(vec![call, notify]).await.unwrap();
         let got = rec.0.lock().unwrap().clone();
         assert!(got.contains(&"call:Découvert".to_string()));
-        assert!(!got.iter().any(|g| g.contains("Contrat"))); // absent : le NOTIFY attend
+        assert!(!got.iter().any(|g| g.contains("Contrat"))); // BRIEFING : attend le résumé du matin
         p.presence.set(true);
-        let n2 = Event::new("gmail", "mail", "c", "Réponse attendue").force(Level::Notify, "rule:test");
-        p.ingest(vec![n2]).await.unwrap();
-        assert!(rec.0.lock().unwrap().contains(&"home:Réponse attendue".to_string()));
+        let n2 = Event::new("gmail", "mail", "c", "Réponse attendue").force(Level::Briefing, "rule:test");
+        let u = Event::new("calendar", "conflict", "d", "Conflit").force(Level::Urgent, "rule:test");
+        p.ingest(vec![n2, u]).await.unwrap();
+        let got = rec.0.lock().unwrap().clone();
+        assert!(!got.iter().any(|g| g.contains("Réponse attendue"))); // même à la maison, aucune interruption
+        assert!(got.contains(&"home:Conflit".to_string()));
+        // le résumé du matin reprend le BRIEFING, une seule fois
+        let q = p.briefing_queue().await.unwrap();
+        assert!(q.iter().any(|x| x["titre"] == "Réponse attendue") && q.iter().any(|x| x["titre"] == "Contrat à signer"));
+        p.briefing_done().await.unwrap();
+        assert!(p.briefing_queue().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn non_critical_alerts_wait_for_the_end_of_a_call() {
+        let (p, rec) = pipeline(true, (0, 0));
+        p.set_busy(true).await;
+        let minor = Event::new("calendar", "conflict", "a", "Conflit").force(Level::Urgent, "rule:test");
+        p.ingest(vec![minor]).await.unwrap();
+        let mut critical = Alert::new("bank:treasury:x", Level::Urgent, "bank", "Découvert imminent", "");
+        critical.score = Some(9.5);
+        p.emit(critical, None).await.unwrap();
+        let got = rec.0.lock().unwrap().clone();
+        assert_eq!(got, vec!["home:Découvert imminent".to_string()]); // seule l'alerte critique passe
+        p.set_busy(false).await;
+        assert!(rec.0.lock().unwrap().contains(&"home:Conflit".to_string())); // dite à la fin de l'appel
+        assert!(p.held.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn quiet_hours_and_fallback() {
         let (p, _) = pipeline(true, (23, 7));
         let night = Utc.with_ymd_and_hms(2026, 11, 26, 23, 30, 0).unwrap(); // 0 h 30 à Paris
-        assert_eq!(p.quiet_hours(Level::Notify, night), Level::Dashboard);
-        assert_eq!(p.quiet_hours(Level::Call, night), Level::Notify); // jamais réveillé par une alerte
+        assert_eq!(p.quiet_hours(Level::Briefing, night), Level::Briefing);
+        assert_eq!(p.quiet_hours(Level::Urgent, night), Level::Briefing); // jamais réveillé par une alerte
         let noon_call = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
-        assert_eq!(p.quiet_hours(Level::Call, noon_call), Level::Call);
+        assert_eq!(p.quiet_hours(Level::Urgent, noon_call), Level::Urgent);
         let noon = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
-        assert_eq!(p.quiet_hours(Level::Notify, noon), Level::Notify);
-        // Vigile hors ligne : DASHBOARD, jamais de dérangement
+        assert_eq!(p.quiet_hours(Level::Briefing, noon), Level::Briefing);
+        // Vigile hors ligne : PASSIF, jamais de dérangement
         let out = p.ingest(vec![Event::new("gmail", "mail", "x", "Bonjour")]).await.unwrap();
-        assert_eq!(out[0].level, Level::Dashboard);
+        assert_eq!(out[0].level, Level::Passive);
     }
 }

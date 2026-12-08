@@ -120,7 +120,7 @@ impl Phone {
                 }
                 continue;
             }
-            let mut a = Alert::new(format!("debrief:{}", at.date_naive()), akastan_core::domain::Level::Call, "debrief", "Débrief du jour", snapshot.to_string());
+            let mut a = Alert::new(format!("debrief:{}", at.date_naive()), akastan_core::domain::Level::Urgent, "debrief", "Débrief du jour", snapshot.to_string());
             a.reason = "débrief quotidien".into();
             self.alert(a).await;
         }
@@ -231,7 +231,7 @@ pub fn request_action(phone: Arc<Phone>) -> akastan_core::actions::ActionSpec {
                 }
                 let minutes = p["dans_minutes"].as_u64().unwrap_or(0).min(240);
                 let motif: String = p["motif"].as_str().unwrap_or_default().chars().take(500).collect();
-                let mut a = Alert::new(format!("demande:{}", Utc::now().timestamp()), akastan_core::domain::Level::Call, crate::call::REQUEST, "Appel demandé", motif);
+                let mut a = Alert::new(format!("demande:{}", Utc::now().timestamp()), akastan_core::domain::Level::Urgent, crate::call::REQUEST, "Appel demandé", motif);
                 a.reason = "appel demandé par Monsieur".into();
                 a.public_title = Some("l'appel que vous m'avez demandé".into());
                 tokio::spawn(async move {
