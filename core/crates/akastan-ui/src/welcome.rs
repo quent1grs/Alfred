@@ -4,6 +4,10 @@
 //! 1 Bienvenue · 2 Prénom · 3 Formule · 4 Âge · 5 Compte · 6 Micro · 7 Votre voix · 8 E-mails et agenda ·
 //! 9 Téléphone · 10 C'est prêt.
 //!
+//! Dès l'écran de bienvenue, deux chemins : « Créer un compte » ouvre ce parcours ; « Se connecter » mène
+//! directement à l'écran Compte, puis, une fois connecté, à la sortie animée (entrée, connexion, sortie, sans les
+//! questions de l'accueil).
+//!
 //! Le profil est écrit sur ce Mac après chaque écran : quitter en route reprend au même endroit. L'appairage et le
 //! « cerveau » ne sont plus demandés : ils se font seuls (clés dans Réglages → Avancé). À la fin, si le noyau est
 //! joint, le prénom, la formule et le numéro vérifié partent dans ses réglages et l'accueil est marqué terminé.
@@ -102,6 +106,8 @@ pub struct Welcome {
     opened: Instant,
     /// L'animation d'ouverture est passée (ou sautée).
     intro_done: bool,
+    /// Chemin « Se connecter » : compte existant, pas de questions ; la connexion mène droit à la sortie.
+    login: bool,
     /// Scène déformée par les vagues de l'ouverture (calculée en arrière-plan, libérée ensuite).
     /// Fond du parcours : le monde d'Alfred révélé par l'ouverture (gardé ensuite, ~1,5 Mo).
     backdrop: Option<std::sync::Arc<gpui_kit::RenderImage>>,
@@ -206,6 +212,7 @@ impl Welcome {
             code,
             phone,
             code_sent_to: None,
+            login: false,
             mic: MicState::Unknown,
             calib,
             busy: None,
@@ -274,10 +281,25 @@ impl Welcome {
     }
 
     fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // chemin « Se connecter » : retour direct à la bienvenue
+        if self.login {
+            self.login = false;
+            return self.go(0, window, cx);
+        }
         if self.index > 0 {
             let n = self.index - 1;
             self.go(n, window, cx);
         }
+    }
+
+    /// « Se connecter » : droit à l'écran Compte.
+    fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.intro_done || self.busy.is_some() || self.closing.is_some() {
+            return;
+        }
+        self.login = true;
+        let to = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(0);
+        self.go(to, window, cx);
     }
 
     /// Opération de service ; la réponse revient dans la fenêtre.
@@ -330,7 +352,7 @@ impl Welcome {
             }
             Screen::Account => {
                 if self.profile.account.is_some() {
-                    return self.next(window, cx);
+                    return if self.login { self.discover(cx) } else { self.next(window, cx) };
                 }
                 match self.code_sent_to.clone() {
                     None => {
@@ -396,6 +418,10 @@ impl Welcome {
             Ok(addr) => {
                 self.profile.account = Some(addr);
                 self.code_sent_to = None;
+                // compte existant : pas de questions, la sortie animée tout de suite
+                if self.login {
+                    return self.discover(cx);
+                }
                 self.next(window, cx);
             }
             Err(e) => self.message = Some((e, true)),
@@ -526,8 +552,8 @@ impl Welcome {
                             .flex_col()
                             .items_center()
                             .gap(px(S3))
-                            .child(light_button("welcome-start", "Commencer", true).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.primary(window, cx))))
-                            .child(text("Appuyez sur ↵", TypeStyle { size: 12.0, line: 16.0 }, alpha(gpui_kit::rgb(0xffffff), 0.35))),
+                            .child(light_button("welcome-start", "Créer un compte", true).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.primary(window, cx))))
+                            .child(later_link("welcome-login", "J'ai déjà un compte : me connecter", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.start_login(window, cx)))),
                     ))
                     .into_any_element()
             }
@@ -579,7 +605,11 @@ impl Welcome {
                 })))
                 .into_any_element(),
             Screen::Account => {
-                let mut c = col().child(head("Gardez vos réglages en sécurité", "Un compte Akastan, facultatif. Votre voix, elle, ne quitte jamais ce Mac."));
+                let mut c = if self.login {
+                    col().child(head("Content de vous revoir", "Connectez-vous à votre compte Akastan : vos réglages vous suivent."))
+                } else {
+                    col().child(head("Gardez vos réglages en sécurité", "Un compte Akastan, facultatif. Votre voix, elle, ne quitte jamais ce Mac."))
+                };
                 if let Some(a) = &self.profile.account {
                     c = c.child(text(format!("✓ Connecté : {a}"), BODY, p.success));
                 } else if let Some(to) = &self.code_sent_to {
@@ -703,7 +733,7 @@ impl Welcome {
             );
         }
         match self.screen() {
-            Screen::Welcome => ("Commencer", true),
+            Screen::Welcome => ("Créer un compte", true),
             Screen::Name => ("Continuer", !self.name.read(cx).value().trim().is_empty()),
             Screen::Address => ("Continuer", self.profile.address.is_some()),
             Screen::Age => ("Continuer", self.profile.age.is_some()),
@@ -1220,7 +1250,7 @@ impl Render for Welcome {
                 .items_center()
                 .justify_end()
                 .gap(px(S3))
-                .when(screen.skippable(), |d| d.child(later_link("welcome-later", "Plus tard", &p).mr(px(S2)).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.next(window, cx)))))
+                .when(screen.skippable() && !self.login, |d| d.child(later_link("welcome-later", "Plus tard", &p).mr(px(S2)).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.next(window, cx)))))
                 .when(current > 0 && screen != Screen::Ready, |d| {
                     d.child(
                         secondary_button("welcome-back", "Retour", &p)
