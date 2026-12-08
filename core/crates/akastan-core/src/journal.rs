@@ -128,10 +128,12 @@ impl Journal {
     }
 
     /// Bloc pour le cerveau : résumés des derniers jours, du plus ancien au plus récent.
+    /// Mémoire courte injectée : les résumés les plus récents (au plus 20) qui tiennent dans `PROMPT_MAX`
+    /// caractères ; le reste se retrouve à la demande par `memoire.chercher`.
     pub async fn prompt(&self, days: i64, tz: chrono_tz::Tz) -> String {
         let eps = self.episodes(now_ms() - days * 24 * 3600 * 1000).await.unwrap_or_default();
-        let lines: Vec<String> = eps.iter().rev().take(20).rev().map(|e| format!("- {} ({}) : {}", from_ms(e.started_at).with_timezone(&tz).format("%d/%m %H:%M"), e.channel, e.summary)).collect();
-        lines.join("\n")
+        let lines: Vec<String> = eps.iter().map(|e| format!("- {} ({}) : {}", from_ms(e.started_at).with_timezone(&tz).format("%d/%m %H:%M"), e.channel, e.summary)).collect();
+        recent_within(&lines, PROMPT_MAX)
     }
 
     /// Contradictions relevées dans la mémoire, à éclaircir avec Monsieur.
@@ -248,9 +250,36 @@ fn episodes_sync(c: &mut rusqlite::Connection, since_ms: i64) -> Result<Vec<Epis
     Ok(rows)
 }
 
+/// Plafond de la mémoire courte injectée dans le contexte d'Alfred (caractères).
+pub const PROMPT_MAX: usize = 3800;
+
+/// Les dernières lignes (au plus 20, dans l'ordre) dont la somme tient dans `max` caractères.
+fn recent_within(lines: &[String], max: usize) -> String {
+    let mut used = 0;
+    let mut keep: Vec<&str> = Vec::new();
+    for l in lines.iter().rev().take(20) {
+        let n = l.chars().count() + 1;
+        if used + n > max {
+            break;
+        }
+        used += n;
+        keep.push(l);
+    }
+    keep.reverse();
+    keep.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_memory_keeps_the_latest_within_budget() {
+        let lines: Vec<String> = (0..30).map(|i| format!("{i:02}{}", "x".repeat(398))).collect();
+        let out = recent_within(&lines, PROMPT_MAX);
+        assert!(out.chars().count() <= PROMPT_MAX);
+        assert!(out.ends_with(&lines[29]) && out.starts_with("21"));
+    }
     use crate::llm::Reply;
     use async_trait::async_trait;
 
