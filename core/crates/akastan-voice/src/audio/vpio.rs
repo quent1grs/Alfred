@@ -24,8 +24,18 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 /// Traitement voulu (conversation ouverte ou Alfred qui parle) : le traitement d'Apple coûte ≈ 20 % d'un cœur,
 /// il est court-circuité le reste du temps (l'écoute du mot « Alfred » n'en a pas besoin).
 static WANT: AtomicBool = AtomicBool::new(false);
-/// Depuis quand le traitement tourne (ms depuis 1970 ; 0 = court-circuité).
+/// Depuis quand le traitement tourne (ms depuis 1970 ; 0 = arrêté).
 static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// L'unité tourne. Arrêtée hors conversation : tant qu'elle tourne, macOS baisse le son des autres apps (comme
+/// pendant un appel FaceTime) ; l'écoute du mot « Alfred » passe alors par le micro ordinaire.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Après le dernier besoin, l'unité tourne encore un peu (pauses entre deux phrases d'Alfred).
+const HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// L'unité tourne (micro et haut-parleur passent par elle).
+pub fn running() -> bool {
+    RUNNING.load(Ordering::Relaxed)
+}
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -39,7 +49,7 @@ pub fn want(on: bool) {
 /// L'écho est réellement retiré : traitement actif depuis au moins une seconde (le temps qu'il s'adapte).
 pub fn cancelling() -> bool {
     let since = SINCE.load(Ordering::Relaxed);
-    ACTIVE.load(Ordering::Relaxed) && since > 0 && now_ms().saturating_sub(since) >= 1000
+    ACTIVE.load(Ordering::Relaxed) && since > 0 && now_ms().saturating_sub(since) >= 1500
 }
 static MIC: Mutex<Option<mpsc::UnboundedSender<Vec<f32>>>> = Mutex::new(None);
 
@@ -91,44 +101,60 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
         buf.level.store((peak * 1000.0) as u32, Ordering::Relaxed);
         Ok(())
     })?;
-    unit.start()?;
+    // démarrée par l'appelant, seulement quand Alfred parle ou qu'une conversation est ouverte
     Ok(unit)
 }
 
-/// Démarre l'unité sur un fil dédié (elle n'est pas `Send`) ; renvoie le fil et la fréquence de sortie.
+/// Fil dédié à l'unité (elle n'est pas `Send`) ; renvoie le fil et la fréquence de sortie. L'unité n'existe que
+/// pendant les conversations : il suffit qu'elle existe, même à l'arrêt, pour que macOS baisse le son des autres
+/// apps, et sa création reconfigure la sortie audio (brève coupure du son). Elle est donc créée seulement au
+/// premier échange, jamais au lancement, et détruite peu après. Si elle ne peut pas l'être, l'annulation d'écho est
+/// abandonnée (le micro ordinaire suffit, avec un casque pour couper la parole à Alfred).
 pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandle<()>, u32)> {
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
         .name("akastan-echo".into())
-        .spawn(move || match build(buf) {
-            Ok(mut unit) => {
-                ACTIVE.store(true, Ordering::Relaxed);
-                let _ = ready_tx.send(Ok(()));
-                let mut applied: Option<bool> = None;
-                while !stop.load(Ordering::Relaxed) {
-                    let want = WANT.load(Ordering::Relaxed);
-                    if applied != Some(want) {
-                        let bypass: u32 = if want { 0 } else { 1 };
-                        match unit.set_property(kAUVoiceIOProperty_BypassVoiceProcessing, Scope::Global, Element::Output, Some(&bypass)) {
-                            Ok(()) => {
-                                SINCE.store(if want { now_ms() } else { 0 }, Ordering::Relaxed);
-                                applied = Some(want);
-                                tracing::debug!(actif = want, "traitement de la voix");
-                            }
-                            Err(e) => {
-                                tracing::warn!(erreur = %e, "traitement de la voix : bascule refusée");
-                                applied = Some(want); // pas de nouvel essai en boucle
-                            }
+        .spawn(move || {
+            ACTIVE.store(true, Ordering::Relaxed);
+            let _ = ready_tx.send(Ok(()));
+            let mut unit: Option<AudioUnit> = None;
+            let mut last_need = std::time::Instant::now() - HOLD;
+            while !stop.load(Ordering::Relaxed) {
+                if WANT.load(Ordering::Relaxed) {
+                    last_need = std::time::Instant::now();
+                }
+                let run = last_need.elapsed() < HOLD;
+                if run && unit.is_none() {
+                    match build(buf.clone()).and_then(|mut u| {
+                        let bypass: u32 = 0;
+                        let _ = u.set_property(kAUVoiceIOProperty_BypassVoiceProcessing, Scope::Global, Element::Output, Some(&bypass));
+                        u.start().map(|_| u)
+                    }) {
+                        Ok(u) => {
+                            unit = Some(u);
+                            RUNNING.store(true, Ordering::Relaxed);
+                            SINCE.store(now_ms(), Ordering::Relaxed);
+                            tracing::debug!("traitement de la voix : en service");
+                        }
+                        Err(e) => {
+                            // l'unité n'existe pas sur ce Mac : on s'en passe pour de bon
+                            tracing::warn!(erreur = %e, "annulation d'écho indisponible");
+                            ACTIVE.store(false, Ordering::Relaxed);
+                            break;
                         }
                     }
-                    std::thread::park_timeout(std::time::Duration::from_millis(100));
+                } else if !run && unit.is_some() {
+                    RUNNING.store(false, Ordering::Relaxed);
+                    SINCE.store(0, Ordering::Relaxed);
+                    // la destruction arrête l'unité et rend le son des autres apps
+                    unit = None;
+                    tracing::debug!("traitement de la voix : arrêté");
                 }
-                ACTIVE.store(false, Ordering::Relaxed);
-                let _ = unit.stop();
+                std::thread::park_timeout(std::time::Duration::from_millis(50));
             }
-            Err(e) => {
-                let _ = ready_tx.send(Err(Error::Audio(format!("annulation d'écho : {e}"))));
-            }
+            RUNNING.store(false, Ordering::Relaxed);
+            ACTIVE.store(false, Ordering::Relaxed);
+            drop(unit);
         })
         .map_err(|e| Error::Audio(e.to_string()))?;
     ready_rx.recv().map_err(|_| Error::Audio("annulation d'écho".into()))??;

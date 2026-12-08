@@ -34,6 +34,94 @@ pub struct Settings {
     pub markets: Markets,
     pub alarms: Alarms,
     pub search: Search,
+    pub maps: Maps,
+    pub messages: Messages,
+    pub text: TextChannel,
+    pub learning: Learning,
+    pub browser: BrowserSites,
+}
+
+/// Navigateur du noyau : sites dont les identifiants sont au coffre (`site:<site>:login`, `site:<site>:password`),
+/// remplis par le noyau sur ce site seulement, jamais montrés au modèle.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrowserSites {
+    pub sites: Vec<String>,
+}
+
+/// Période d'apprentissage du début : Alfred regarde tout ce que fait Monsieur sur le Mac, sans qu'il ait à le
+/// demander, pour apprendre ses habitudes et sa façon de faire. Terminée quand `learned_days` atteint `days`.
+/// ⚠️ Pendant la période, le texte des champs ordinaires est relevé (jamais celui d'un champ secret), gardé
+/// chiffré sur le noyau, résumé chaque nuit par le modèle de la nuit puis effacé.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Learning {
+    /// Monsieur peut la mettre en pause (Réglages > Général, ou à la voix).
+    pub enabled: bool,
+    /// Journées actives à observer pour avoir « entièrement appris ».
+    pub days: u32,
+    /// Journées actives déjà apprises (tenu par le noyau, la nuit).
+    pub learned_days: u32,
+}
+
+impl Default for Learning {
+    fn default() -> Self {
+        Self { enabled: true, days: 14, learned_days: 0 }
+    }
+}
+
+impl Learning {
+    /// La période court encore (active et pas terminée).
+    pub fn running(&self) -> bool {
+        self.enabled && self.learned_days < self.days
+    }
+    /// Avancement, de 0 à 1.
+    pub fn progress(&self) -> f32 {
+        if self.days == 0 { 1.0 } else { (self.learned_days as f32 / self.days as f32).min(1.0) }
+    }
+}
+
+/// Canal écrit quand Monsieur n'est pas devant le Mac, porté par le noyau (iMessage, ou SMS quand il écrit en
+/// SMS). Phrase secrète d'abord (la même qu'au téléphone) ; un seul expéditeur écouté.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextChannel {
+    /// iMessage : numéro ou adresse Apple de Monsieur, seul expéditeur lu (vide : canal fermé). ⚠️ Le noyau a
+    /// besoin de l'accès complet au disque pour lire les messages reçus.
+    pub imessage_from: String,
+}
+
+/// Messages envoyés par Alfred (app Messages du Mac).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Messages {
+    /// Contacts sans iPhone (noms ou numéros) : toujours en SMS, jamais en iMessage.
+    pub sms_contacts: Vec<String>,
+}
+
+/// Cartes : serveurs OpenStreetMap pour les adresses (Nominatim), les itinéraires (OSRM) et les lieux autour
+/// (Overpass) ; serveurs publics par défaut, remplaçables par les vôtres. Transports en commun : Navitia (clé
+/// gratuite, `names::NAVITIA_API_KEY`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Maps {
+    pub nominatim_url: String,
+    /// `{profil}` devient car, bike ou foot.
+    pub osrm_url: String,
+    pub overpass_url: String,
+    /// Adresse de contact envoyée à Nominatim (sa charte d'usage la demande ; vide : aucune).
+    pub contact: String,
+}
+
+impl Default for Maps {
+    fn default() -> Self {
+        Self {
+            nominatim_url: "https://nominatim.openstreetmap.org".into(),
+            osrm_url: "https://routing.openstreetmap.de/routed-{profil}".into(),
+            overpass_url: "https://overpass-api.de/api/interpreter".into(),
+            contact: String::new(),
+        }
+    }
 }
 
 /// Moteurs de recherche web d'Alfred, essayés dans l'ordre (le suivant prend le relais si l'un échoue).
@@ -234,6 +322,11 @@ impl Default for Settings {
             hud: Hud::default(),
             markets: Markets::default(),
             search: Search::default(),
+            maps: Maps::default(),
+            messages: Messages::default(),
+            text: TextChannel::default(),
+            learning: Learning::default(),
+            browser: BrowserSites::default(),
             alarms: Alarms::default(),
         }
     }
@@ -248,7 +341,7 @@ pub struct General {
     pub home_city: String,
     /// Point de départ des trajets (envoyé à OpenStreetMap seulement au calcul d'un trajet ; vide = la ville).
     pub home_address: String,
-    /// Heures calmes : seules les alertes d'appel passent.
+    /// Heures calmes : aucune alerte ne réveille (elles attendent le matin) ; alarmes et appels demandés sonnent.
     pub quiet_start: u8,
     pub quiet_end: u8,
     /// Briefing du matin (« HH:MM », vide = désactivé).
@@ -257,6 +350,9 @@ pub struct General {
     pub away_after_min: u32,
     /// Manifeste de mise à jour signé (HTTPS ; vide = pas de vérification).
     pub update_url: String,
+    /// macOS : le Mac ne se met pas en veille tant qu'il est sur secteur (`caffeinate -s`), pour que briefing,
+    /// débrief, alarmes et veilles arrivent à l'heure. Un peu plus d'énergie ; l'écran s'éteint comme d'habitude.
+    pub keep_awake_on_ac: bool,
 }
 
 impl Default for General {
@@ -271,6 +367,7 @@ impl Default for General {
             briefing_time: "07:30".into(),
             away_after_min: 10,
             update_url: String::new(),
+            keep_awake_on_ac: true,
         }
     }
 }
@@ -291,6 +388,12 @@ pub struct Brain {
     pub night_provider: String,
     /// Garder une session du cerveau prête d'avance (≈ 150 Mo en permanence ; ~1–3 s gagnées).
     pub warm_session: bool,
+    /// Cerveau fort (identifiant d'un [`Provider`]) que le cerveau de la conversation appelle pour une tâche qui
+    /// demande de la réflexion (outil `cerveau_fort`). Vide : pas de cerveau fort, la conversation fait tout.
+    pub heavy_provider: String,
+    /// Plafond mensuel (dollars, équivalent API) au-delà duquel les veilles s'arrêtent jusqu'au mois suivant ;
+    /// les conversations continuent. 0 = pas de plafond.
+    pub monthly_budget_usd: f64,
 }
 
 impl Default for Brain {
@@ -304,6 +407,8 @@ impl Default for Brain {
             phone_provider: String::new(),
             night_provider: "local".into(),
             warm_session: false,
+            heavy_provider: String::new(),
+            monthly_budget_usd: 0.0,
         }
     }
 }
@@ -332,6 +437,10 @@ pub struct Provider {
     pub local: bool,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// Réflexion avant de répondre (`reasoning_effort` des API compatibles OpenAI : « none », « low »…). Vide :
+    /// non envoyé, le fournisseur décide. Moins de réflexion, premier mot plus tôt.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reasoning_effort: String,
 }
 
 /// Comment Akastan s'authentifie auprès d'un serveur MCP distant.
@@ -364,6 +473,7 @@ impl Provider {
                 model: "claude-sonnet-5-5".into(),
                 local: false,
                 enabled: true,
+                reasoning_effort: String::new(),
             },
             Provider {
                 id: "local".into(),
@@ -373,6 +483,7 @@ impl Provider {
                 model: "qwen3:8b".into(),
                 local: true,
                 enabled: true,
+                reasoning_effort: String::new(),
             },
         ]
     }
@@ -454,13 +565,15 @@ impl Default for Calendar {
 #[serde(default)]
 pub struct Bank {
     pub account_ids: Vec<String>,
+    /// Identifiant de l'application Enable Banking (sa clé privée est dans le trousseau).
+    pub enablebanking_app_id: String,
     /// DSP2 : la plupart des banques limitent à 4 lectures par jour et par compte.
     pub poll_minutes: u32,
 }
 
 impl Default for Bank {
     fn default() -> Self {
-        Self { account_ids: Vec::new(), poll_minutes: 360 }
+        Self { account_ids: Vec::new(), enablebanking_app_id: String::new(), poll_minutes: 360 }
     }
 }
 
@@ -701,6 +814,11 @@ impl Settings {
     /// Vérifie tout ce qui vient de l'utilisateur avant de l'accepter.
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::Config(m));
+        for (label, u) in [("Nominatim", &self.maps.nominatim_url), ("OSRM", &self.maps.osrm_url), ("Overpass", &self.maps.overpass_url)] {
+            if !u.starts_with("https://") || u.chars().any(char::is_whitespace) {
+                return bad(format!("cartes : adresse {label} en https:// attendue"));
+            }
+        }
         if self.general.timezone.parse::<chrono_tz::Tz>().is_err() {
             return bad(format!("fuseau horaire inconnu : {}", self.general.timezone));
         }
@@ -843,6 +961,7 @@ mod tests {
             model: "m".into(),
             local: false,
             enabled: true,
+            reasoning_effort: String::new(),
         });
         assert!(s.validate().is_err());
         let mut s = Settings::default();

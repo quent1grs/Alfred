@@ -86,6 +86,99 @@ pub enum Body {
     Chart { points: Vec<f64>, labels: Vec<String>, threshold: Option<f64> },
     /// Barre de progression (0.0 – 1.0).
     Progress { value: f32, caption: String },
+    /// Météo en tuiles : maintenant, pluie à venir, jours suivants (écart de température en barres).
+    Weather {
+        #[serde(default)]
+        now: Option<f64>,
+        condition: String,
+        /// Pictogramme (☀︎, ⛅︎, ☁︎, ☂︎, ❄︎, ⚡︎…).
+        icon: String,
+        #[serde(default)]
+        rain: Option<Rain>,
+        days: Vec<WeatherDay>,
+    },
+    /// Calendrier du mois, interactif : un jour cliqué montre ses rendez-vous.
+    Calendar {
+        /// Aujourd'hui, `AAAA-MM-JJ`.
+        today: String,
+        events: Vec<CalItem>,
+    },
+    /// Trésorerie : solde, solde à l'échéance, mouvements à venir.
+    Movements {
+        balance: f64,
+        projected: f64,
+        /// Échéance de la projection (« 6 déc. »).
+        until: String,
+        #[serde(default)]
+        threshold: Option<f64>,
+        items: Vec<Movement>,
+    },
+    /// Alarmes et rappels, façon Réveil : grandes heures, répétition, interrupteur par alarme.
+    Alarms { items: Vec<AlarmItem> },
+    /// La réponse à une question de Monsieur, seule, mise en forme (le reste reste dans la source).
+    Answer {
+        answer: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        source: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AlarmItem {
+    /// Identifiant court (8 caractères), renvoyé par l'interrupteur.
+    pub id: String,
+    /// Alarme (sonne) ou simple rappel.
+    pub alarm: bool,
+    /// « 07:00 ».
+    pub time: String,
+    /// Vide aujourd'hui, « demain », « sam. 6 déc. »…
+    #[serde(default)]
+    pub when: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub daily: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Rain {
+    /// Heure de début (« 18:00 »).
+    pub at: String,
+    pub pct: i64,
+    #[serde(default)]
+    pub mm: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WeatherDay {
+    /// « Auj. », « Mar. »…
+    pub label: String,
+    pub icon: String,
+    pub lo: f64,
+    pub hi: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalItem {
+    /// `AAAA-MM-JJ`.
+    pub date: String,
+    /// « 12:30 », ou vide pour la journée entière.
+    #[serde(default)]
+    pub time: String,
+    pub title: String,
+    #[serde(default)]
+    pub place: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Movement {
+    /// « 1 déc. ».
+    pub date: String,
+    pub label: String,
+    pub amount: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -137,6 +230,11 @@ impl Card {
         self.body.push(Body::Progress { value, caption: caption.into() });
         self
     }
+    /// Ajoute un contenu quelconque (météo en tuiles, calendrier, mouvements, réponse).
+    pub fn with(mut self, body: Body) -> Self {
+        self.body.push(body);
+        self
+    }
 
     /// Borne les tailles : une carte venue du LLM ne peut pas saturer l'écran ni la mémoire.
     pub fn sanitized(mut self) -> Self {
@@ -172,6 +270,64 @@ impl Card {
                     *value = if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 };
                     *caption = clip(caption, MAX_TEXT);
                 }
+                Body::Weather { now, condition, icon, rain, days } => {
+                    *now = now.filter(|t| t.is_finite());
+                    *condition = clip(condition, 40);
+                    *icon = clip(icon, 3);
+                    if let Some(r) = rain {
+                        r.at = clip(&r.at, 8);
+                        r.pct = r.pct.clamp(0, 100);
+                        if !r.mm.is_finite() {
+                            r.mm = 0.0;
+                        }
+                    }
+                    days.retain(|d| d.lo.is_finite() && d.hi.is_finite());
+                    days.truncate(7);
+                    for d in days.iter_mut() {
+                        d.label = clip(&d.label, 6);
+                        d.icon = clip(&d.icon, 3);
+                    }
+                }
+                Body::Calendar { today, events } => {
+                    *today = clip(today, 10);
+                    events.truncate(120);
+                    for e in events.iter_mut() {
+                        e.date = clip(&e.date, 10);
+                        e.time = clip(&e.time, 5);
+                        e.title = clip(&e.title, MAX_TEXT);
+                        e.place = clip(&e.place, 80);
+                    }
+                }
+                Body::Movements { balance, projected, until, threshold, items } => {
+                    if !balance.is_finite() {
+                        *balance = 0.0;
+                    }
+                    if !projected.is_finite() {
+                        *projected = *balance;
+                    }
+                    *until = clip(until, 16);
+                    *threshold = threshold.filter(|t| t.is_finite());
+                    items.retain(|m| m.amount.is_finite());
+                    items.truncate(MAX_ROWS);
+                    for m in items.iter_mut() {
+                        m.date = clip(&m.date, 10);
+                        m.label = clip(&m.label, 60);
+                    }
+                }
+                Body::Alarms { items } => {
+                    items.truncate(MAX_ROWS);
+                    for a in items.iter_mut() {
+                        a.id = clip(&a.id, 8);
+                        a.time = clip(&a.time, 5);
+                        a.when = clip(&a.when, 16);
+                        a.label = clip(&a.label, 60);
+                    }
+                }
+                Body::Answer { answer, detail, source } => {
+                    *answer = clip(answer, 160);
+                    *detail = clip(detail, 400);
+                    *source = clip(source, 80);
+                }
             }
         }
         self
@@ -183,6 +339,13 @@ impl Card {
 pub struct Confirm {
     pub action_id: String,
     pub text: String,
+    /// Action préparée par Alfred de lui-même : pas de compte à rebours de 15 s, la carte reste jusqu'à la
+    /// décision ou l'expiration fixée par le moteur (puis l'action repasse au briefing).
+    #[serde(default)]
+    pub lasting: bool,
+    /// Aperçu (texte du brouillon), affiché sous le résumé.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// Ordres du moteur vers l'interface.
@@ -208,6 +371,10 @@ pub enum HudCommand {
     OpenSettingsAt { page: String, focus: String },
     /// Aperçu d'un fichier de Monsieur sur l'appareil (Quick Look), en lecture seule.
     Preview { path: String },
+    /// Geste sur le système de l'appareil (appel, message, app, Raccourci, son, musique), revérifié sur place.
+    System(crate::system::SystemCommand),
+    /// Période d'apprentissage du début : avancement (0 à 1), et si Alfred regarde en ce moment.
+    Learning { progress: f32, watching: bool },
 }
 
 /// Retours de l'interface vers le moteur.
@@ -215,6 +382,11 @@ pub enum HudCommand {
 #[serde(tag = "e", content = "v", rename_all = "snake_case")]
 pub enum HudEvent {
     Decide { action_id: String, approve: bool },
+    /// La carte de confirmation est réellement à l'écran (fenêtre ouverte) : la voix peut valider après un court
+    /// délai de sécurité, jamais avant ni en arrière-plan.
+    ConfirmShown(String),
+    /// La carte de confirmation a quitté l'écran.
+    ConfirmHidden(String),
     Dismiss(String),
     /// Geste sur une carte du HUD : `dismiss` (glissée), `pin` (épinglée), `hover` (regardée) ; noté pour
     /// qu'Alfred apprenne ce qui sert.
@@ -308,7 +480,7 @@ impl HudState {
                 *self = Self { surfaces: kept, expires, ..Self::default() };
                 true
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } => false,
         }
     }
 
@@ -422,22 +594,59 @@ impl HudState {
 
 /// Cartes de démonstration (lancement avec `--demo`).
 pub fn demo_cards() -> Vec<Card> {
+    let today = chrono::Local::now().date_naive();
+    let day = |n: i64| (today + chrono::Duration::days(n)).format("%Y-%m-%d").to_string();
+    let ev = |n: i64, time: &str, title: &str, place: &str| CalItem { date: day(n), time: time.into(), title: title.into(), place: place.into() };
     vec![
-        Card::new("meteo", CardKind::Weather, "Lyon").meta("aujourd'hui").metric("14", "°C", "Éclaircies, pluie vers 18 h").chart(
-            vec![9.0, 10.0, 12.0, 14.0, 15.0, 14.0, 12.0, 11.0],
-            ["8h", "10h", "12h", "14h", "16h", "18h", "20h", "22h"].map(String::from).to_vec(),
-            None,
-        ),
-        Card::new("agenda", CardKind::Agenda, "Agenda").meta("3 rendez-vous").rows(vec![
-            Row::new("09:30", "Point équipe").emphasis(),
-            Row::new("12:30", "Déjeuner avec Claire"),
-            Row::new("16:00", "Dentiste"),
-        ]),
-        Card::new("tresor", CardKind::Finance, "Trésorerie").meta("10 jours").metric("1 240", "€", "Solde projeté au 6 décembre").chart(
-            vec![1840.0, 1790.0, 1500.0, 1460.0, 1420.0, 1300.0, 1290.0, 1240.0],
-            Vec::new(),
-            Some(200.0),
-        ),
+        Card::new("meteo", CardKind::Weather, "Lyon").meta("maintenant").with(Body::Weather {
+            now: Some(14.0),
+            condition: "Éclaircies".into(),
+            icon: "⛅︎".into(),
+            rain: Some(Rain { at: "18:00".into(), pct: 70, mm: 2.0 }),
+            days: vec![
+                WeatherDay { label: "Auj.".into(), icon: "⛅︎".into(), lo: 9.0, hi: 15.0 },
+                WeatherDay { label: "Lun.".into(), icon: "☂︎".into(), lo: 7.0, hi: 12.0 },
+                WeatherDay { label: "Mar.".into(), icon: "☀︎".into(), lo: 10.0, hi: 17.0 },
+                WeatherDay { label: "Mer.".into(), icon: "☁︎".into(), lo: 8.0, hi: 13.0 },
+            ],
+        }),
+        Card::new("agenda", CardKind::Agenda, "Agenda").meta("3 rendez-vous aujourd'hui").with(Body::Calendar {
+            today: day(0),
+            events: vec![
+                ev(0, "09:30", "Point équipe", "Visio"),
+                ev(0, "12:30", "Déjeuner avec Claire", "Brasserie Georges"),
+                ev(0, "16:00", "Dentiste", "Cabinet Bellecour"),
+                ev(1, "10:00", "Réunion projet", ""),
+                ev(2, "14:00", "Sport", "Salle Bellecour"),
+                ev(-4, "20:00", "Dîner chez Paul", ""),
+                ev(-10, "17:00", "Kiné", ""),
+                ev(9, "11:00", "Banque", ""),
+            ],
+        }),
+        Card::new("tresorerie", CardKind::Finance, "Trésorerie").meta("3 mouvements à venir").with(Body::Movements {
+            balance: 1840.0,
+            projected: 1325.0,
+            until: "4 déc.".into(),
+            threshold: Some(200.0),
+            items: vec![
+                Movement { date: "1 déc.".into(), label: "Loyer".into(), amount: -900.0 },
+                Movement { date: "2 déc.".into(), label: "EDF".into(), amount: -95.0 },
+                Movement { date: "4 déc.".into(), label: "Remboursement mutuelle".into(), amount: 480.0 },
+            ],
+        }),
+        Card::new("rappels", CardKind::Task, "Alarmes et rappels").meta("4").with(Body::Alarms {
+            items: vec![
+                AlarmItem { id: "a1".into(), alarm: true, time: "07:00".into(), when: String::new(), label: "Travail".into(), daily: true, active: true },
+                AlarmItem { id: "a2".into(), alarm: true, time: "09:30".into(), when: "sam. 6 déc.".into(), label: "Week-end".into(), daily: false, active: false },
+                AlarmItem { id: "r1".into(), alarm: false, time: "14:00".into(), when: String::new(), label: "Appeler le garage".into(), daily: false, active: true },
+                AlarmItem { id: "r2".into(), alarm: false, time: "09:00".into(), when: "demain".into(), label: "Sortir les poubelles".into(), daily: false, active: true },
+            ],
+        }),
+        Card::new("reponse", CardKind::Info, "Musée des Confluences").with(Body::Answer {
+            answer: "Ouvert jusqu'à 18 h 30".into(),
+            detail: "Du mardi au dimanche, dès 10 h 30 ; nocturne le jeudi jusqu'à 22 h.".into(),
+            source: "museedesconfluences.fr".into(),
+        }),
     ]
 }
 
@@ -545,7 +754,7 @@ mod tests {
         assert!(s.visible());
         s.apply(HudCommand::Clear);
         assert!(!s.visible());
-        s.apply(HudCommand::Confirm(Confirm { action_id: "1".into(), text: "Archiver ?".into() }));
+        s.apply(HudCommand::Confirm(Confirm { action_id: "1".into(), text: "Archiver ?".into(), lasting: false, detail: String::new() }));
         assert!(s.visible());
         assert!(!s.apply(HudCommand::ConfirmDone("2".into())));
         assert!(s.apply(HudCommand::ConfirmDone("1".into())));

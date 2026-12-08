@@ -33,6 +33,7 @@ pub struct Wizard {
     new_nickname: Entity<InputState>,
     nickname: Entity<InputState>,
     claude_token: Entity<InputState>,
+    openrouter_key: Entity<InputState>,
     eleven_key: Entity<InputState>,
     voice_id: Entity<InputState>,
     new_profile: bool,
@@ -76,6 +77,7 @@ impl Wizard {
             new_nickname: input(window, cx, "Monsieur, Madame, un prénom…", "", false),
             nickname: input(window, cx, "Monsieur", "", false),
             claude_token: input(window, cx, "facultatif : jeton « claude setup-token »", "", true),
+            openrouter_key: input(window, cx, "clé OpenRouter (sk-or-…)", "", true),
             eleven_key: input(window, cx, "clé d'API ElevenLabs", "", true),
             voice_id: input(window, cx, "identifiant de la voix", "", false),
             remote,
@@ -275,11 +277,27 @@ impl Wizard {
                         cx.notify();
                     })));
                 }
+                // OpenRouter : des centaines de modèles avec une seule clé, préréglé
+                let or_on = s.brain.voice_provider == "openrouter";
+                c = c.child(chip("b-openrouter-preset", "OpenRouter — une clé, des centaines de modèles", or_on).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                    w.put(cx, |s| {
+                        if !s.providers.iter().any(|p| p.id == "openrouter") {
+                            s.providers.push(akastan_core::settings::Provider { id: "openrouter".into(), label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true, reasoning_effort: String::new() });
+                        }
+                        s.brain.voice_provider = "openrouter".into();
+                    });
+                    cx.notify();
+                })));
+                if or_on {
+                    c = c.child(field("Clé OpenRouter", Input::new(&self.openrouter_key).into_any_element())).child(hint("openrouter.ai > Keys. Elle part dans le coffre du noyau."));
+                }
                 c.child(field("Jeton d'abonnement (noyau sur un serveur)", Input::new(&self.claude_token).into_any_element()))
                     .child(hint("Seulement si le noyau n'a pas de session « claude » : lancez « claude setup-token » sur votre poste et collez le jeton. Il va dans le coffre du noyau."))
                     .child(button("try-b", "Essayer le cerveau", false).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
                         let f = w.claude_token.clone();
                         w.secret(names::CLAUDE_TOKEN, &f, window, cx);
+                        let k = w.openrouter_key.clone();
+                        w.secret(&akastan_core::secrets::provider_key("openrouter"), &k, window, cx);
                         w.try_need("cerveau", cx);
                         cx.notify();
                     })))

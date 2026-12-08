@@ -14,41 +14,51 @@ pub enum Sensitivity {
     Sensitive,
 }
 
-/// Niveaux d'escalade, ordonnés.
+/// Niveaux d'attention, ordonnés. Le silence est la règle : Alfred n'interrompt que si ne pas prévenir coûte plus
+/// cher que déranger.
+/// - `Ignore` (0) : aucune trace, aucun bruit (rendez-vous banal dans six jours, newsletter).
+/// - `Passive` (1) : gardé en mémoire sans bruit ; Alfred n'en parle que si Monsieur pose la question.
+/// - `Briefing` (2) : mis de côté pour un résumé groupé et calme (briefing du matin), sans notification.
+/// - `Urgent` (3) : interruption immédiate (HUD à la maison, appel ailleurs) ; une action est requise maintenant
+///   ou dans l'heure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
 pub enum Level {
-    Silence = 0,
-    Dashboard = 1,
-    Notify = 2,
-    Call = 3,
+    #[serde(rename = "IGNORE", alias = "SILENCE")]
+    Ignore = 0,
+    #[serde(rename = "PASSIF", alias = "DASHBOARD")]
+    Passive = 1,
+    #[serde(rename = "BRIEFING", alias = "NOTIFY")]
+    Briefing = 2,
+    #[serde(rename = "URGENT", alias = "CALL")]
+    Urgent = 3,
 }
 
 impl Level {
     pub fn from_i64(v: i64) -> Self {
         match v {
-            i64::MIN..=0 => Level::Silence,
-            1 => Level::Dashboard,
-            2 => Level::Notify,
-            _ => Level::Call,
+            i64::MIN..=0 => Level::Ignore,
+            1 => Level::Passive,
+            2 => Level::Briefing,
+            _ => Level::Urgent,
         }
     }
 
     pub fn name(self) -> &'static str {
         match self {
-            Level::Silence => "SILENCE",
-            Level::Dashboard => "DASHBOARD",
-            Level::Notify => "NOTIFY",
-            Level::Call => "CALL",
+            Level::Ignore => "IGNORE",
+            Level::Passive => "PASSIF",
+            Level::Briefing => "BRIEFING",
+            Level::Urgent => "URGENT",
         }
     }
 
+    /// Accepte aussi les anciens noms (SILENCE, DASHBOARD, NOTIFY, CALL).
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s.trim().to_ascii_uppercase().as_str() {
-            "SILENCE" => Level::Silence,
-            "DASHBOARD" => Level::Dashboard,
-            "NOTIFY" => Level::Notify,
-            "CALL" => Level::Call,
+            "IGNORE" | "SILENCE" => Level::Ignore,
+            "PASSIF" | "PASSIVE" | "DASHBOARD" => Level::Passive,
+            "BRIEFING" | "NOTIFY" => Level::Briefing,
+            "URGENT" | "CALL" => Level::Urgent,
             _ => return None,
         })
     }
@@ -146,6 +156,26 @@ pub struct Alert {
     /// `vigile` | `rule:<nom>`
     #[serde(default = "default_origin")]
     pub origin: String,
+    /// Signaux de l'événement source (expéditeur, montant, échéance…), pour la conversation qui suit l'alerte.
+    #[serde(default)]
+    pub details: Value,
+    /// Note d'interruption du Vigile (0 à 10) ; `None` pour une règle. Pendant un appel, une alerte sous 9 attend.
+    #[serde(default)]
+    pub score: Option<f64>,
+    /// Action déjà préparée (réponse rédigée, rappel…) : une seule carte « Confirmer » au lieu d'une alerte.
+    #[serde(default)]
+    pub prepared: Option<PreparedAction>,
+}
+
+/// Action prête à valider d'un geste ou d'un « oui » : nom de l'action, paramètres complets, résumé lisible et
+/// aperçu (texte du brouillon). Jamais exécutée sans l'accord de Monsieur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedAction {
+    pub action: String,
+    pub params: Value,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 fn default_origin() -> String {
@@ -165,7 +195,19 @@ impl Alert {
             reason: String::new(),
             public_title: None,
             origin: default_origin(),
+            details: Value::Null,
+            score: None,
+            prepared: None,
         }
+    }
+
+    /// Ce qu'Alfred dit de l'alerte, en une demi-phrase concrète : la phrase du Vigile (sans ses garde-fous entre
+    /// crochets) ou, pour une règle, le titre réel. Jamais « un point mérite votre attention ».
+    pub fn spoken(&self) -> String {
+        let vigile = self.origin == "vigile" && !self.reason.is_empty() && !self.reason.starts_with("repli") && !self.reason.starts_with("rule:");
+        let s = if vigile { self.reason.split(" [").next().unwrap_or_default() } else { self.title.as_str() };
+        let s = s.trim().trim_start_matches("⚠ suspect — ").trim_end_matches(['.', ' ']);
+        if s.is_empty() { self.title.trim().to_string() } else { s.chars().take(160).collect() }
     }
 
     /// Titre prononçable ou envoyable à l'extérieur, sans détail.
@@ -197,8 +239,10 @@ mod tests {
 
     #[test]
     fn levels_are_ordered() {
-        assert!(Level::Call > Level::Notify && Level::Notify > Level::Dashboard && Level::Dashboard > Level::Silence);
-        assert_eq!(Level::from_i64(2), Level::Notify);
-        assert_eq!(Level::parse("call"), Some(Level::Call));
+        assert!(Level::Urgent > Level::Briefing && Level::Briefing > Level::Passive && Level::Passive > Level::Ignore);
+        assert_eq!(Level::from_i64(2), Level::Briefing);
+        assert_eq!(Level::parse("call"), Some(Level::Urgent));
+        assert_eq!(Level::parse("passif"), Some(Level::Passive));
+        assert_eq!(serde_json::from_str::<Level>("\"NOTIFY\"").unwrap(), Level::Briefing);
     }
 }

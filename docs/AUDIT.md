@@ -67,6 +67,7 @@ de l'ancienne version.
 |---|---|
 | S1 | ✅ SIP sur TLS vers sip.linphone.org:5061, certificat vérifié (OPTIONS → 200 vérifié) ; SRTP SDES protégé par TLS. La ligne OVH reste en clair (l'opérateur ne chiffre pas). |
 | S2 | ✅ Tous les secrets dans une entrée du trousseau ; `.env` repris par `akastan migrate`. Reste à supprimer `backend/.env` et `.env.bak-…` à la bascule. |
+| S2 bis | ⚠️ 04/12/2026 : sur macOS, le coffre passe du trousseau à un fichier chiffré (`vault.bin`, ChaCha20-Poly1305) avec sa clé en clair dans `vault.key` (0600), à la demande de Monsieur : le trousseau redemandait l'accès à chaque compilation (signature sans identifiant d'équipe Apple). Recul accepté : un programme lancé sous son compte peut lire la clé sans avertissement, et les sauvegardes (Time Machine) contiennent clé et coffre ensemble. Retour possible : `AKASTAN_VAULT=keychain`, ou certificat Apple (identifiant d'équipe stable). |
 | S3 | ✅ SQLCipher, clé aléatoire de 32 octets dans le trousseau. |
 | S4 | ✅ Aucune API HTTP ; le pont MCP de `claude` passe par une socket locale privée avec jeton de session. |
 | S5 | ✅ Contexte contaminé : après un contenu externe, toute écriture demande validation ; « je confirme » est reconnu dans la phrase de Monsieur, jamais décidé par le modèle. |
@@ -86,3 +87,17 @@ de l'ancienne version.
 | B3 | ✅ Rappels en base. |
 | B4 | ✅ Dates en français. |
 | B5 | ⏳ Personnalité réécrite ; à juger à l'usage. |
+
+## 6. Audit des nouvelles portes (04/12/2026)
+
+Navigateur du noyau, actions dans les apps du Mac, canal iMessage et SMS, période d'apprentissage.
+
+| # | Constat | Suite |
+|---|---|---|
+| S10 | Navigateur du noyau : le réseau local n'était refusé qu'à l'ouverture de la première adresse. Un lien suivi, une redirection ou une image d'une page piégée pouvait viser la box, Ollama (`127.0.0.1:11434`) ou le noyau lui-même. | ✅ Chaque requête de la page passe par une garde (protocole DevTools, `Fetch.requestPaused`) : adresse publique ou refus. Résultat gardé par site ; aucun surcoût mesuré. Reste : un site dont l'adresse change entre la vérification et la connexion (rebinding DNS) ; risque faible. |
+| S11 | Identifiants de sites : la page pouvait changer de site entre la vérification du site et la saisie (redirection piégée). | ✅ Site revérifié juste avant de remplir. |
+| S12 | Période d'apprentissage : les adresses de pages relevées gardaient jetons et codes (`?token=…`, liens de réinitialisation), et le texte des champs ordinaires pouvait contenir une carte bancaire ou un IBAN. Le tout part la nuit au modèle de la nuit. | ✅ Adresses gardées sans `?…` ni `#…` ; suites de 8 chiffres ou plus masquées (`[numéro]`). Reste : un texte confidentiel sans chiffres reste relevé (champ ordinaire) ; modèle de la nuit local conseillé. |
+| S13 | SMS : l'expéditeur d'un SMS peut être usurpé. Pendant les 30 min d'une conversation ouverte par SMS, un « oui » usurpé validait une action en attente. | ✅ Aucune validation par SMS (iMessage ou Mac seulement) ; la conversation est liée au service de la phrase secrète, un message d'un autre service la referme. |
+| S14 | ⚠️ La phrase secrète tapée dans Messages reste dans l'historique (Mac, iPhone, iCloud). Quiconque lit le téléphone la connaît. | À décider : phrase écrite distincte de la phrase au téléphone, ou effacer le message après usage. |
+| S15 | Apps du Mac (`mac.agir`) : carte Valider à chaque geste, plancher « payer, envoyer, supprimer… », champ de mot de passe refusé par le client. `mac.lire` contamine la conversation. | ✅ Rien à corriger. Reste : le contenu d'une fenêtre lue part au cerveau. |
+| S16 | ⚠️ Accès complet au disque accordé au noyau pour iMessage : `akastand` peut lire tout le dossier personnel. | Recul accepté (pas d'autre moyen de lire Messages) ; le code ne lit que `chat.db`, en lecture seule. |

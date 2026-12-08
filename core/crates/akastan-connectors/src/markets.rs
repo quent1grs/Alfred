@@ -127,7 +127,7 @@ impl Connector for Markets {
                     if ch.abs() >= self.alert_pct {
                         let day = chrono::Utc::now().format("%Y-%m-%d");
                         let mut ev = Event::new("markets", "move", format!("{}:{day}", q.symbol), format!("{} {:+.1} % aujourd'hui ({:.2} {})", q.name, ch, q.price, q.currency))
-                            .force(if ch.abs() >= self.alert_pct * 2.0 { Level::Notify } else { Level::Dashboard }, "rule:mouvement de bourse");
+                            .force(if ch.abs() >= self.alert_pct * 2.0 { Level::Briefing } else { Level::Passive }, "rule:mouvement de bourse");
                         ev.public_title = Some("Mouvement de bourse".into());
                         ev.sensitivity = Sensitivity::Sensitive;
                         events.push(ev);

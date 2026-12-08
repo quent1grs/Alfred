@@ -21,14 +21,14 @@ pub struct Model {
 }
 
 /// Détecteur de voix Silero v5 (≈ 0,9 Mo).
-pub const VAD: Model = Model { file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", min_bytes: 500_000, sha256: None };
+pub const VAD: Model = Model { file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", min_bytes: 500_000, sha256: Some("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf") };
 /// Petit modèle pour le mot « Alfred » (≈ 60 Mo), réveillé seulement quand quelqu'un parle.
-pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin", min_bytes: 40_000_000, sha256: None };
+pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin", min_bytes: 40_000_000, sha256: Some("422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898") };
 /// Reconnaissance des demandes et de la phrase secrète (≈ 550 Mo, quantifié : ~4× moins de mémoire que large-v3).
-pub const STT: Model = Model { file: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", min_bytes: 400_000_000, sha256: None };
+pub const STT: Model = Model { file: "ggml-large-v3-turbo-q5_0.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin", min_bytes: 400_000_000, sha256: Some("394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2") };
 
 /// Transcription sur un appareil sans accélération graphique (≈ 190 Mo, 3 à 4 fois plus rapide sur processeur).
-pub const SMALL: Model = Model { file: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin", min_bytes: 150_000_000, sha256: None };
+pub const SMALL: Model = Model { file: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin", min_bytes: 150_000_000, sha256: Some("ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb") };
 
 /// Modèle de transcription de l'appareil selon le réglage : `turbo`, `small`, ou `auto` (grand modèle avec Metal,
 /// petit sinon).
@@ -50,6 +50,39 @@ pub const TURN: Model = Model {
     min_bytes: 25_000_000,
     sha256: Some("ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be"),
 };
+
+/// Détecteur du mot « Alfred » : spectre mel et empreintes de parole d'openWakeWord v0.5.1 (Apache-2.0),
+/// révision et empreintes figées.
+pub const KWS_MEL: Model = Model {
+    file: "oww-melspectrogram-0.5.1.onnx",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/melspectrogram.onnx",
+    min_bytes: 900_000,
+    sha256: Some("ba2b0e0f8b7b875369a2c89cb13360ff53bac436f2895cced9f479fa65eb176f"),
+};
+pub const KWS_EMB: Model = Model {
+    file: "oww-embedding-0.5.1.onnx",
+    url: "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/embedding_model.onnx",
+    min_bytes: 1_200_000,
+    sha256: Some("70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
+};
+
+/// Les deux modèles du détecteur « Alfred », téléchargés si besoin.
+pub async fn kws_features() -> Result<crate::kws::Features> {
+    let (mel, emb) = (ensure(KWS_MEL).await?, ensure(KWS_EMB).await?);
+    tokio::task::spawn_blocking(move || crate::kws::Features::load(&mel, &emb)).await.map_err(|e| Error::Model(e.to_string()))?
+}
+
+/// Le détecteur « Alfred », si Monsieur a appris sa voix ; sinon `None` (le mot est cherché par Whisper).
+pub async fn kws() -> Option<std::sync::Arc<crate::kws::Detector>> {
+    let voice = crate::kws::Voiceprint::load_saved()?;
+    match kws_features().await {
+        Ok(features) => Some(std::sync::Arc::new(crate::kws::Detector { features, voice })),
+        Err(e) => {
+            tracing::warn!(erreur = %e, "détecteur « Alfred » indisponible : le mot est cherché par Whisper");
+            None
+        }
+    }
+}
 
 pub fn dir() -> Result<PathBuf> {
     let d = akastan_core::settings::Settings::data_dir().map_err(|e| Error::Model(e.to_string()))?.join("models");

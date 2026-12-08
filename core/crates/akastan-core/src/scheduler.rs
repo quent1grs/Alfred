@@ -76,9 +76,34 @@ impl Reminders {
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?
                 };
+                // gardés en mémoire (60 jours) avant d'être retirés des échéances
+                tx.execute("INSERT INTO reminders_past (id, kind, topic, due_at, payload) SELECT id, kind, topic, due_at, payload FROM reminders WHERE due_at <= ?1", params![to_ms(now)])?;
+                tx.execute("DELETE FROM reminders_past WHERE due_at < ?1", params![to_ms(now - Duration::days(60))])?;
                 tx.execute("DELETE FROM reminders WHERE due_at <= ?1", params![to_ms(now)])?;
                 tx.commit()?;
                 Ok(rows)
+            })
+            .await
+    }
+
+    /// Rappels et alarmes passés depuis `since` (les `kind` donnés), du plus récent au plus ancien.
+    pub async fn past(&self, kinds: &[&str], since: DateTime<Utc>) -> Result<Vec<Reminder>> {
+        let kinds: Vec<String> = kinds.iter().map(|k| k.to_string()).collect();
+        self.db
+            .call(move |c| {
+                let mut st = c.prepare("SELECT id, kind, topic, due_at, payload FROM reminders_past WHERE due_at >= ?1 ORDER BY due_at DESC LIMIT 200")?;
+                let rows = st
+                    .query_map(params![to_ms(since)], |r| {
+                        Ok(Reminder {
+                            id: r.get(0)?,
+                            kind: r.get(1)?,
+                            topic: r.get(2)?,
+                            due_at: from_ms(r.get(3)?),
+                            payload: serde_json::from_str(&r.get::<_, String>(4)?).unwrap_or(Value::Null),
+                        })
+                    })?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(rows.into_iter().filter(|r| kinds.contains(&r.kind)).collect())
             })
             .await
     }
@@ -155,6 +180,20 @@ impl Reminders {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fired_reminders_are_remembered() {
+        let r = Reminders::new(Db::memory().unwrap());
+        let now = Utc::now();
+        r.add("alarme", "reveil", now - Duration::minutes(5), serde_json::json!({"texte": "Réveil"})).await.unwrap();
+        r.add("rappel", "pain", now + Duration::hours(2), serde_json::json!({"texte": "Pain"})).await.unwrap();
+        assert_eq!(r.take_due(now).await.unwrap().len(), 1);
+        assert!(r.take_due(now).await.unwrap().is_empty(), "une seule fois");
+        let past = r.past(&["rappel", "alarme"], now - Duration::days(1)).await.unwrap();
+        assert_eq!(past.len(), 1);
+        assert_eq!(past[0].payload["texte"], "Réveil");
+        assert_eq!(r.upcoming(&["rappel"]).await.unwrap().len(), 1, "l'à-venir reste");
+    }
 
     #[test]
     fn daily_in_timezone() {

@@ -79,14 +79,16 @@ fn fiche(f: &Value, url: &str, fallback_title: &str) -> Value {
     let mut comps = Vec::new();
     let mut ids = Vec::new();
     if let Some(img) = f["image"].as_str() {
-        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "mediumFeature"}));
+        // un produit garde sa photo entière, sur un plateau clair ; le reste en bandeau
+        let variant = if f["prix"].is_number() { "product" } else { "mediumFeature" };
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": variant}));
         ids.push(json!("i"));
     }
     comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(fallback_title), 100), "variant": "h3"}));
     ids.push(json!("t"));
     if let Some(p) = price(f) {
         let mut row = vec![json!("pp")];
-        comps.push(json!({"id": "pp", "component": "Metric", "value": p}));
+        comps.push(json!({"id": "pp", "component": "Text", "text": p, "variant": "price"}));
         if let Some(d) = f["dispo"].as_str() {
             comps.push(json!({"id": "pd", "component": "Badge", "text": d, "tone": if d == "en stock" { "green" } else if d == "épuisé" { "red" } else { "orange" }}));
             row.push(json!("pd"));
@@ -131,10 +133,11 @@ pub fn reader(data: &Value) -> Option<UiMessage> {
     let mut ids = vec![json!("h")];
     let f = &data["fiche"];
     if let Some(img) = data["image"].as_str() {
-        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": "largeFeature"}));
+        let variant = if f["prix"].is_number() { "product" } else { "largeFeature" };
+        comps.push(json!({"id": "i", "component": "Image", "url": img, "variant": variant}));
         ids.push(json!("i"));
     }
-    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(title), 140), "variant": "h2"}));
+    comps.push(json!({"id": "t", "component": "Text", "text": clip(f["nom"].as_str().unwrap_or(title), 140), "variant": "headline"}));
     ids.push(json!("t"));
     if let Some(p) = price(f) {
         comps.push(json!({"id": "pp", "component": "Metric", "value": p, "caption": f["dispo"].as_str().unwrap_or_default()}));
@@ -146,15 +149,51 @@ pub fn reader(data: &Value) -> Option<UiMessage> {
     }
     comps.push(json!({"id": "sep", "component": "Divider"}));
     ids.push(json!("sep"));
-    // le texte de la page, paragraphe par paragraphe (les lignes trop courtes sont du menu ou des boutons)
+    // la page en blocs, mise en page comme un article : intertitres, paragraphes, images, listes, citations
+    let hero = data["image"].as_str().unwrap_or_default();
     let mut n = 0;
-    for para in data["texte"].as_str().unwrap_or_default().lines().map(str::trim).filter(|l| l.chars().count() > 50) {
-        if n >= 40 {
+    let mut images = 0;
+    for b in data["blocs"].as_array().into_iter().flatten() {
+        if n >= 90 {
             break;
         }
-        comps.push(json!({"id": format!("p{n}"), "component": "Text", "text": clip(para, 590)}));
-        ids.push(json!(format!("p{n}")));
+        let x = b["x"].as_str().unwrap_or_default();
+        let id = format!("b{n}");
+        match b["t"].as_str().unwrap_or_default() {
+            // le titre de la page est déjà en tête
+            "h" if x == title || (n == 0 && b["n"].as_u64() == Some(1)) => continue,
+            "h" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 160), "variant": if b["n"].as_u64().unwrap_or(2) <= 2 { "subhead" } else { "h3" }})),
+            "p" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 1200), "variant": "prose"})),
+            "li" => {
+                comps.push(json!({"id": id, "component": "Row", "align": "start", "children": [format!("{id}_d"), format!("{id}_x")]}));
+                comps.push(json!({"id": format!("{id}_d"), "component": "Text", "text": "•", "variant": "emphasis"}));
+                comps.push(json!({"id": format!("{id}_x"), "component": "Text", "text": clip(x, 600), "variant": "prose"}));
+            }
+            "q" => {
+                comps.push(json!({"id": id, "component": "Card", "child": format!("{id}_x")}));
+                comps.push(json!({"id": format!("{id}_x"), "component": "Text", "text": format!("« {} »", clip(x, 600)), "variant": "quote"}));
+            }
+            "cap" => comps.push(json!({"id": id, "component": "Text", "text": clip(x, 300), "variant": "caption"})),
+            "img" => {
+                let src = b["src"].as_str().unwrap_or_default();
+                if src.is_empty() || src == hero || images >= 12 {
+                    continue;
+                }
+                images += 1;
+                comps.push(json!({"id": id, "component": "Image", "url": src, "description": b["alt"].as_str().unwrap_or_default(), "variant": "largeFeature"}));
+            }
+            _ => continue,
+        }
+        ids.push(json!(id));
         n += 1;
+    }
+    // page sans blocs reconnus : le texte, paragraphe par paragraphe (les lignes courtes sont du menu)
+    if n == 0 {
+        for para in data["texte"].as_str().unwrap_or_default().lines().map(str::trim).filter(|l| l.chars().count() > 50).take(40) {
+            comps.push(json!({"id": format!("p{n}"), "component": "Text", "text": clip(para, 590), "variant": "prose"}));
+            ids.push(json!(format!("p{n}")));
+            n += 1;
+        }
     }
     if n == 0 {
         comps.push(json!({"id": "vide", "component": "Text", "text": "Cette page ne se lit pas ici (contenu chargé par le site) : ouvrez-la dans le navigateur.", "variant": "caption"}));
@@ -178,19 +217,21 @@ fn search(params: &Value, data: &Value) -> Option<Value> {
             continue;
         }
         let card = format!("r{i}");
-        let mut inner = vec![json!(format!("{card}_h")), json!(format!("{card}_x"))];
+        let mut inner = vec![json!(format!("{card}_d")), json!(format!("{card}_h")), json!(format!("{card}_x"))];
         comps.push(json!({"id": format!("{card}_h"), "component": "Text", "text": clip(r["titre"].as_str().unwrap_or(url), 90), "variant": "h3"}));
         comps.push(json!({"id": format!("{card}_x"), "component": "Text", "text": clip(r["extrait"].as_str().unwrap_or_default(), 180), "variant": "caption"}));
-        if let Some(img) = r["image"].as_str() {
-            comps.push(json!({"id": format!("{card}_i"), "component": "Image", "url": img, "variant": "smallFeature"}));
-            inner.insert(0, json!(format!("{card}_i")));
-        }
-        comps.push(json!({"id": format!("{card}_p"), "component": "Row", "justify": "spaceBetween", "children": [format!("{card}_d"), format!("{card}_o")]}));
-        comps.push(json!({"id": format!("{card}_d"), "component": "Text", "text": domain(url), "variant": "muted"}));
+        comps.push(json!({"id": format!("{card}_d"), "component": "Text", "text": domain(url), "variant": "label"}));
         comps.extend(button(&format!("{card}_o"), "Ouvrir", url));
-        inner.push(json!(format!("{card}_p")));
+        inner.push(json!(format!("{card}_o")));
         comps.push(json!({"id": format!("{card}_c"), "component": "Column", "children": inner}));
-        comps.push(json!({"id": card.clone(), "component": "Card", "child": format!("{card}_c")}));
+        // le texte à gauche, la vraie vignette de la page à droite
+        let mut row = vec![json!(format!("{card}_c"))];
+        if let Some(img) = r["image"].as_str() {
+            comps.push(json!({"id": format!("{card}_i"), "component": "Image", "url": img, "variant": "thumb"}));
+            row.push(json!(format!("{card}_i")));
+        }
+        comps.push(json!({"id": format!("{card}_r"), "component": "Row", "align": "start", "justify": "spaceBetween", "children": row}));
+        comps.push(json!({"id": card.clone(), "component": "Card", "child": format!("{card}_r")}));
         ids.push(json!(card));
     }
     comps.insert(0, json!({"id": "root", "component": "Column", "children": ids}));
@@ -267,7 +308,8 @@ pub fn surface_for(action: &str, params: &Value, out: &Value) -> Option<UiMessag
     }
     let data = &out["data"];
     let msg = match action {
-        "web.chercher" => search(params, data)?,
+        // la liste des résultats ne s'affiche plus : Alfred montre seulement la réponse (afficher_reponse)
+        "web.chercher" if params["montrer_resultats"].as_bool() == Some(true) => search(params, data)?,
         "web.lire" => page(data)?,
         "bourse.cours" => quotes(data)?,
         "bourse.historique" => history(data)?,
@@ -293,7 +335,9 @@ mod tests {
             {"titre": "Horaires TCL", "url": "https://www.tcl.fr/horaires", "extrait": "Les horaires du métro…", "image": "https://imgs.search.brave.com/a"},
             {"titre": "Piège", "url": "javascript:alert(1)", "extrait": "x"}
         ]});
-        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).unwrap();
+        // par défaut, plus de liste de résultats : Alfred montre la réponse seule
+        assert!(surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).is_none());
+        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon", "montrer_resultats": true}), &out).unwrap();
         let k = kinds(&m);
         assert!(k.iter().all(|k| *k != Kind::Unsupported));
         assert_eq!(k.iter().filter(|k| matches!(k, Kind::Card { .. })).count(), 1, "l'adresse non web est écartée");
@@ -310,13 +354,83 @@ mod tests {
             "fiche": {"type": "produit", "nom": "AirPods Pro 3", "prix": 249.0, "devise": "EUR", "dispo": "en stock", "note": 4.7, "avis": 1200, "image": "https://www.apple.com/a.jpg"}});
         let f = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": data})).unwrap();
         let UiMessage::Create { surface } = &f else { panic!() };
-        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Metric { .. })), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "price")), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Image { variant: Some(v), .. } if v == "product")), "photo du produit entière");
         assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Badge { .. })), "disponibilité");
         let r = reader(&data).unwrap();
         let UiMessage::Create { surface } = &r else { panic!() };
         assert_eq!(surface.id, "lecture");
         assert!(surface.place.keep);
-        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: None, .. })).count(), 1, "seul le vrai paragraphe");
+        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "prose")).count(), 1, "seul le vrai paragraphe");
         assert!(surface_for("tasks.add", &json!({}), &out).is_none());
     }
+}
+
+// — cartes d'information construites des vraies données (agenda du mois, trésorerie) —
+
+const MONTHS_SHORT: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+
+fn short_date(d: chrono::NaiveDate) -> String {
+    use chrono::Datelike;
+    format!("{} {}", d.day(), MONTHS_SHORT[d.month0() as usize])
+}
+
+/// Calendrier du mois depuis le résultat de `calendar.list` (rendez-vous datés).
+pub fn calendar_card(items: &Value, today: chrono::NaiveDate) -> akastan_core::hud::Card {
+    use akastan_core::hud::{Body, CalItem, Card, CardKind};
+    let events: Vec<CalItem> = items
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let start = chrono::DateTime::parse_from_rfc3339(e["debut"].as_str()?).ok()?;
+            let all_day = e["journee"].as_bool().unwrap_or(false);
+            Some(CalItem {
+                date: start.format("%Y-%m-%d").to_string(),
+                time: if all_day { String::new() } else { start.format("%H:%M").to_string() },
+                title: e["titre"].as_str().unwrap_or("Rendez-vous").to_string(),
+                place: e["lieu"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    let today_s = today.format("%Y-%m-%d").to_string();
+    let n = events.iter().filter(|e| e.date == today_s).count();
+    Card::new("agenda", CardKind::Agenda, "Agenda")
+        .meta(match n {
+            0 => "rien aujourd'hui".to_string(),
+            1 => "1 rendez-vous aujourd'hui".to_string(),
+            n => format!("{n} rendez-vous aujourd'hui"),
+        })
+        .with(Body::Calendar { today: today_s, events })
+}
+
+/// Trésorerie depuis le résultat de `bank.summary` (premier compte) : solde, projection, mouvements à venir.
+pub fn bank_card(out: &Value) -> Option<akastan_core::hud::Card> {
+    use akastan_core::hud::{Body, Card, CardKind, Movement};
+    if out["status"].as_str() != Some("executed") {
+        return None;
+    }
+    let acc = out["data"]["comptes"].as_array()?.first()?;
+    let items: Vec<Movement> = acc["a_venir"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|u| {
+            let date = chrono::NaiveDate::parse_from_str(u["date"].as_str()?, "%Y-%m-%d").ok()?;
+            Some((date, Movement { date: short_date(date), label: u["libelle"].as_str().unwrap_or("Mouvement").to_string(), amount: u["montant"].as_f64()? }))
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|(_, m)| m)
+        .collect();
+    let last = acc["a_venir"].as_array().and_then(|a| a.iter().filter_map(|u| chrono::NaiveDate::parse_from_str(u["date"].as_str()?, "%Y-%m-%d").ok()).max());
+    Some(
+        Card::new("tresorerie", CardKind::Finance, "Trésorerie").meta(format!("{} mouvement{} à venir", items.len(), if items.len() > 1 { "s" } else { "" })).with(Body::Movements {
+            balance: acc["solde"].as_f64().unwrap_or(0.0),
+            projected: acc["projete"].as_f64().unwrap_or(0.0),
+            until: last.map(short_date).unwrap_or_default(),
+            threshold: acc["seuil"].as_f64(),
+            items,
+        }),
+    )
 }

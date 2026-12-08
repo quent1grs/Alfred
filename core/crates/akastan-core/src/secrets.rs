@@ -1,8 +1,12 @@
-//! Secrets d'Akastan : rangés dans le trousseau du système, jamais dans un fichier.
+//! Secrets d'Akastan : un coffre JSON unique, chiffré, réécrit d'un bloc à chaque modification.
 //!
-//! Tous les secrets tiennent dans **une seule entrée** du trousseau (un coffre JSON) : une seule autorisation au
-//! démarrage sur macOS au lieu d'une par clé, et une seule écriture atomique par modification.
-//! Trousseau macOS, Gestionnaire d'identifiants Windows, Secret Service sous Linux (crate `keyring`).
+//! - **macOS (décidé le 04/12/2026)** : fichier chiffré `vault.bin` (ChaCha20-Poly1305), clé dans `vault.key`
+//!   (0600) à côté. Le trousseau redemandait l'accès à chaque compilation, faute d'identifiant d'équipe Apple.
+//!   ⚠️ Compromis accepté par Monsieur : tout programme lancé sous son compte peut lire la clé, sans fenêtre
+//!   d'avertissement. Les secrets déjà dans le trousseau sont repris une fois. `AKASTAN_VAULT=keychain` revient
+//!   au trousseau.
+//! - Windows, Linux de bureau : trousseau du système (crate `keyring`), une seule entrée.
+//! - Noyau Linux sans bureau : fichier chiffré, clé de `systemd-creds` (`AKASTAN_VAULT=file`).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -58,12 +62,24 @@ pub mod names {
     pub const GOCARDLESS_SECRET_ID: &str = "gocardless_secret_id";
     pub const GOCARDLESS_SECRET_KEY: &str = "gocardless_secret_key";
     pub const GOCARDLESS_TOKENS: &str = "gocardless_tokens";
+    /// Enable Banking : clé privée de l'application (PEM), session (comptes, fin de l'accès), état d'une
+    /// autorisation en cours.
+    pub const ENABLEBANKING_KEY: &str = "enablebanking_key";
+    pub const ENABLEBANKING_SESSION: &str = "enablebanking_session";
+    pub const ENABLEBANKING_STATE: &str = "enablebanking_state";
     /// Recherche sur Internet (Brave Search API).
     pub const BRAVE_API_KEY: &str = "brave_api_key";
     /// Recherche sur Internet (Staan, index européen de Qwant et Ecosia ; prioritaire sur Brave).
     pub const STAAN_API_KEY: &str = "staan_api_key";
+    /// Transports en commun (Navitia : SNCF, TCL et la plupart des réseaux français).
+    pub const NAVITIA_API_KEY: &str = "navitia_api_key";
+    /// Fond de carte sombre du HUD (MapTiler) ; transmise aux appareils appairés, qui dessinent la carte.
+    pub const MAPTILER_KEY: &str = "maptiler_key";
     /// Jeton de l'abonnement Claude (`claude setup-token`), pour un noyau sans navigateur (serveur).
     pub const CLAUDE_TOKEN: &str = "claude_oauth_token";
+    /// Litière PetKit : compte (de préférence dédié à Alfred, la litière lui étant partagée).
+    pub const PETKIT_EMAIL: &str = "petkit_email";
+    pub const PETKIT_PASSWORD: &str = "petkit_password";
 
     /// Liste affichée dans les réglages (nom, libellé).
     pub const KNOWN: &[(&str, &str)] = &[
@@ -76,6 +92,10 @@ pub mod names {
         (GITHUB_WEBHOOK_SECRET, "Secret des webhooks GitHub"),
         (GOCARDLESS_SECRET_ID, "GoCardless : identifiant"),
         (GOCARDLESS_SECRET_KEY, "GoCardless : clé"),
+        (NAVITIA_API_KEY, "Navitia (transports en commun)"),
+        (MAPTILER_KEY, "MapTiler (carte sombre)"),
+        (PETKIT_EMAIL, "PetKit : e-mail du compte"),
+        (PETKIT_PASSWORD, "PetKit : mot de passe"),
     ];
 }
 
@@ -149,7 +169,9 @@ impl FileVault {
             Err(_) => {
                 getrandom::fill(key.as_mut()).map_err(|e| Error::Secret(e.to_string()))?;
                 write_private(&key_path, key.as_ref())?;
-                tracing::warn!("coffre : clé dans un fichier local (préférez systemd-creds, voir packaging/akastand.service)");
+                if cfg!(target_os = "linux") {
+                    tracing::warn!("coffre : clé dans un fichier local (préférez systemd-creds, voir packaging/akastand.service)");
+                }
             }
         }
         Ok(key)
@@ -247,13 +269,31 @@ impl Vault {
         Self::open(Arc::new(Keyring::for_profile(crate::profiles::MAIN)))
     }
 
-    /// Coffre d'un profil : trousseau du système, ou fichier chiffré si `AKASTAN_VAULT=file` (noyau Linux sans
-    /// bureau ; posé par le service systemd).
+    /// Coffre d'un profil : fichier chiffré sur macOS (ou si `AKASTAN_VAULT=file`, noyau Linux sans bureau),
+    /// trousseau du système ailleurs (ou si `AKASTAN_VAULT=keychain`). Sur macOS, un coffre encore dans le
+    /// trousseau est repris une fois dans le fichier (une dernière autorisation) ; l'entrée du trousseau reste
+    /// en copie de secours.
     pub fn for_profile(layout: &crate::profiles::Layout, profile: &str) -> Result<Self> {
-        if std::env::var("AKASTAN_VAULT").as_deref() == Ok("file") {
-            return Self::open(Arc::new(FileVault::open(layout.profile_dir(profile).join("vault.bin"))?));
+        let file = match std::env::var("AKASTAN_VAULT").as_deref() {
+            Ok("file") => true,
+            Ok("keychain") => false,
+            _ => cfg!(target_os = "macos"),
+        };
+        if !file {
+            return Self::open(Arc::new(Keyring::for_profile(profile)));
         }
-        Self::open(Arc::new(Keyring::for_profile(profile)))
+        let fv = FileVault::open(layout.profile_dir(profile).join("vault.bin"))?;
+        if cfg!(target_os = "macos") && fv.load()?.is_none() {
+            match Keyring::for_profile(profile).load() {
+                Ok(Some(blob)) => {
+                    fv.save(&blob)?;
+                    tracing::info!(profil = profile, "coffre repris du trousseau dans un fichier chiffré");
+                }
+                Ok(None) => {}
+                Err(e) => return Err(Error::Secret(format!("reprise du trousseau impossible : {e}"))),
+            }
+        }
+        Self::open(Arc::new(fv))
     }
 
     pub fn in_memory() -> Self {

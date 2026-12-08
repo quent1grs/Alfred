@@ -58,16 +58,22 @@ impl Hub {
             voice: voice.clone(),
             hud: engine.hud.clone(),
             open: engine.opener(false, String::new()),
-            decide: engine.decider(),
             engine: engine.clone(),
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
             hide_after: Duration::from_secs(s.hud.hide_after_secs as u64),
         };
         tokio::spawn(home.run(home_rx));
         let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
+        let weak = Arc::downgrade(&hub);
+        crate::screen::set_asker(Box::new(move |msg| {
+            if let Some(h) = weak.upgrade() {
+                h.route(msg);
+            }
+        }));
         let h = hub.clone();
         tokio::spawn(async move {
             while let Some(cmd) = hud_rx.recv().await {
+                crate::screen::observe(&cmd);
                 h.route(ToClient::Hud(cmd));
             }
         });

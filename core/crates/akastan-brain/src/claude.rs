@@ -28,6 +28,9 @@ pub struct ClaudeSession {
     notes: Vec<String>,
     /// Pour savoir quand « terminer » a été appelé : plus rien n'est dit ensuite.
     tools: ToolBox,
+    /// `total_cost_usd` est cumulé sur la session (entrée en flux) : on garde le dernier pour l'écart du tour.
+    last_total_usd: f64,
+    usage: crate::Usage,
 }
 
 /// Trouve `claude` : PATH, puis les emplacements d'installation habituels.
@@ -68,7 +71,9 @@ fn private_file(path: &std::path::Path, data: &[u8]) -> Result<()> {
 
 impl ClaudeSession {
     /// `token` : jeton d'abonnement (`claude setup-token`) quand le noyau n'a pas de session `claude` ouverte.
-    pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>) -> Result<Self> {
+    /// `effort` : réflexion avant de répondre (`--effort` de claude : low, medium, high…) ; vide : low, le plus vif.
+    pub async fn start(model: &str, system: &str, tools: ToolBox, token: Option<akastan_core::secrets::Secret>, effort: &str) -> Result<Self> {
+        let effort = if effort.trim().is_empty() { "low" } else { effort.trim() };
         let claude = find_claude().ok_or_else(|| Error::Provider("programme « claude » introuvable".into()))?;
         let bridge = BridgeServer::start(tools.clone())?;
         let mcp = json!({"mcpServers": {"akastan": {
@@ -94,7 +99,7 @@ impl ClaudeSession {
             .arg("--system-prompt-file")
             .arg(&system_file)
             .args(["--tools", "", "--strict-mcp-config", "--setting-sources", "", "--no-session-persistence"])
-            .args(["--permission-mode", "dontAsk", "--allowedTools", "mcp__akastan", "--effort", "low"])
+            .args(["--permission-mode", "dontAsk", "--allowedTools", "mcp__akastan", "--effort", effort])
             .arg("--mcp-config")
             .arg(&mcp_file)
             .current_dir(dir.path())
@@ -107,7 +112,7 @@ impl ClaudeSession {
             .map_err(|e| Error::Provider(format!("lancement de claude : {e}")))?;
         let stdin = child.stdin.take().ok_or_else(|| Error::Provider("stdin".into()))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| Error::Provider("stdout".into()))?).lines();
-        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools })
+        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -161,6 +166,16 @@ impl Session for ClaudeSession {
                         }
                 }
                 Some("result") => {
+                    // usage : ce tour seulement ; total_cost_usd : cumul de la session
+                    let u = &v["usage"];
+                    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+                    let total = v["total_cost_usd"].as_f64().unwrap_or(self.last_total_usd);
+                    self.usage.add(crate::Usage {
+                        input_tokens: n("input_tokens") + n("cache_creation_input_tokens") + n("cache_read_input_tokens"),
+                        output_tokens: n("output_tokens"),
+                        cost_usd: (total - self.last_total_usd).max(0.0),
+                    });
+                    self.last_total_usd = total.max(self.last_total_usd);
                     if v["is_error"].as_bool() == Some(true) && !interrupted {
                         let msg: String = v["result"].as_str().unwrap_or("erreur").chars().take(200).collect();
                         return Err(Error::Provider(msg));
@@ -175,6 +190,10 @@ impl Session for ClaudeSession {
     async fn note(&mut self, text: &str) {
         // claude répond à chaque tour utilisateur : la note est jointe au prochain message de Monsieur
         self.notes.push(text.to_string());
+    }
+
+    fn take_usage(&mut self) -> crate::Usage {
+        std::mem::take(&mut self.usage)
     }
 
     async fn close(&mut self) {
@@ -192,7 +211,7 @@ mod live {
     #[tokio::test]
     #[ignore]
     async fn background_turn_collects_text() {
-        let mut s = ClaudeSession::start("claude-haiku-5-5", &crate::persona::watcher(chrono::Utc::now(), chrono_tz::Europe::Paris), ToolBox::new(vec![]), None).await.unwrap();
+        let mut s = ClaudeSession::start("claude-haiku-5-5", &crate::persona::watcher(chrono::Utc::now(), chrono_tz::Europe::Paris), ToolBox::new(vec![]), None, "").await.unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         s.say("Consigne de veille de Monsieur : dis-moi seulement si 2 + 2 ne fait plus 4.\nTon dernier compte rendu : aucun.", tx, tokio_util::sync::CancellationToken::new()).await.unwrap();
         s.close().await;

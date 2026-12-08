@@ -203,6 +203,7 @@ pub fn parse(text: &str, start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz, me: &
             busy: !get("TRANSP").is_some_and(|p| p.value.eq_ignore_ascii_case("TRANSPARENT")),
             attendees: all("ATTENDEE").map(|p| p.value.to_lowercase().trim_start_matches("mailto:").to_string()).filter(|a| a != me).collect(),
             calendar: String::new(),
+            recurring: false,
         };
         let occurrences: Vec<DateTime<Utc>> = match get("RRULE").filter(|_| !is_override) {
             None => vec![dtstart],
@@ -217,6 +218,7 @@ pub fn parse(text: &str, start: DateTime<Utc>, end: DateTime<Utc>, tz: Tz, me: &
                 continue; // occurrence remplacée par sa version modifiée
             }
             let mut e = base.clone();
+            e.recurring = recurring;
             e.start = occ;
             e.end = occ + length;
             if recurring {

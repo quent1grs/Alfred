@@ -45,6 +45,14 @@ pub enum ToCore {
     Activity { idle_secs: Option<u32> },
     /// Question avec réponse ([`ToClient::Reply`] de même `id`).
     Request { id: u64, req: Request },
+    /// Réponse à [`ToClient::ReadScreen`] : ce qui est au premier plan sur l'appareil (app, fenêtre, sélection,
+    /// adresse de la page, texte d'un PDF…), ou une erreur (autorisation refusée…).
+    Screen { id: u64, context: Result<serde_json::Value, String> },
+    /// Mode apprentissage : gestes de Monsieur relevés depuis le dernier envoi (app, fenêtre, cible
+    /// d'accessibilité, texte saisi hors champs secrets).
+    Learned { steps: Vec<serde_json::Value> },
+    /// Réponse à [`ToClient::Act`].
+    Acted { id: u64, result: Result<serde_json::Value, String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -60,6 +68,8 @@ pub enum ProfileChoice {
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Request {
     Settings,
+    /// Clé MapTiler, pour dessiner la carte sombre sur l'appareil (appareils appairés seulement).
+    MapKey,
     PutSettings { settings: Box<Settings> },
     SetSecret { name: String, value: String },
     DeleteSecret { name: String },
@@ -84,6 +94,12 @@ pub enum Request {
     RestartCore,
     /// Rappels et alarmes à venir.
     Reminders,
+    /// Banques reliées par Enable Banking.
+    BankLinks,
+    /// Ouvrir l'autorisation d'une banque (nom tel qu'Enable Banking le connaît, pays « FR »…).
+    BankLink { bank: String, country: String },
+    /// Adresse de retour de la banque (contient le code) : l'accès est enregistré.
+    BankCode { url: String },
     /// Activer ou désactiver une alarme.
     SetReminderActive { id: String, active: bool },
     /// Sauter la prochaine sonnerie d'une alarme.
@@ -122,12 +138,22 @@ pub enum ToClient {
     /// Couper la voix d'Alfred : les paquets de génération inférieure sont jetés.
     Flush { generation: u32 },
     Reply { id: u64, result: Result<Response, String> },
+    /// Alfred, pendant une conversation, a besoin de ce que Monsieur regarde : lecture unique, à la demande.
+    ReadScreen { id: u64 },
+    /// Où sont les cartes du HUD (cadres en points, écran) : réponse par [`ToCore::Screen`] du même `id`.
+    HudLayout { id: u64 },
+    /// Mode apprentissage (« regarde-moi faire ») : relever les gestes de Monsieur sur tout le Mac, ou arrêter.
+    Learn { on: bool },
+    /// Geste d'Alfred dans une app du Mac (savoir-faire refait) : `geste` = « lire », « cliquer » ou « saisir »,
+    /// élément visé par son nom d'accessibilité dans la fenêtre de `app` (amenée au premier plan).
+    Act { id: u64, app: String, geste: String, cible: String, texte: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
     Done,
+    MapKey { key: Option<String> },
     Settings { settings: Box<Settings>, secrets: Vec<String> },
     Memory {
         notes: Vec<Note>,
@@ -140,6 +166,8 @@ pub enum Response {
     Medic { report: MedicReport },
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
+    BankLinks { items: Vec<BankLinkInfo> },
+    BankLinkUrl { url: String, bank: String },
     Watches { items: Vec<WatchInfo> },
     /// `mode` : none, key ou oauth.
     McpDetected { name: String, mode: String, detail: String },
@@ -167,6 +195,14 @@ pub struct WatchInfo {
     pub next: i64,
     pub last: String,
     pub active: bool,
+}
+
+/// Une banque reliée : son nom, la fin de l'accès (AAAA-MM-JJ), le nombre de comptes.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BankLinkInfo {
+    pub bank: String,
+    pub until: String,
+    pub accounts: usize,
 }
 
 /// Un rappel ou une alarme, pour la page des réglages.

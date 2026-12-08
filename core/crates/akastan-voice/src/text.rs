@@ -89,6 +89,18 @@ pub fn wake_request(transcript: &str) -> Option<String> {
     })
 }
 
+/// Mot bref qui fait taire Alfred pendant qu'il parle : « stop », « chut », « arrête », « tais-toi »…
+pub fn is_stop(said: &str) -> bool {
+    let n = normalize(said);
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() || words.len() > 4 {
+        return false;
+    }
+    const STOP: [&str; 12] = ["stop", "chut", "arrete", "arretez", "arrete toi", "tais toi", "taisez vous", "silence", "ca suffit", "pause", "attends", "attendez"];
+    let joined = words.join(" ");
+    STOP.iter().any(|s| joined == *s || joined.starts_with(&format!("{s} ")) || joined.ends_with(&format!(" {s}")) || words.contains(s))
+}
+
 /// « Je confirme » / « annulez » dits par Monsieur (phrase courte, sans autre demande).
 pub fn decision(said: &str) -> Option<bool> {
     let n = normalize(said);
@@ -105,6 +117,39 @@ pub fn decision(said: &str) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// Accord ou refus dit simplement (« oui », « vas-y », « non », « laisse tomber ») : ne compte que juste après
+/// qu'Alfred a proposé une action (vérifié par l'appelant), car ces mots servent aussi ailleurs.
+pub fn soft_decision(said: &str) -> Option<bool> {
+    let n = normalize(said);
+    if n.split(' ').count() > 5 {
+        return None;
+    }
+    const YES: [&str; 19] = [
+        "oui", "oui vas y", "vas y", "allez y", "envoie", "envoie le", "envoie la", "envoyez", "d accord", "oui d accord", "c est bon",
+        "parfait", "exactement", "fais le", "faites le", "oui envoie", "oui envoie le", "oui envoie la", "oui fais le",
+    ];
+    const NO: [&str; 12] = ["non", "non merci", "laisse tomber", "laissez tomber", "n envoie pas", "ne l envoie pas", "surtout pas", "non laisse tomber", "ignore", "ignorez", "non annule", "oublie"];
+    let n = n.trim_end_matches(" merci").trim_end_matches(" alfred").trim_start_matches("alfred ").to_string();
+    if YES.contains(&n.as_str()) {
+        return Some(true);
+    }
+    if NO.contains(&n.as_str()) {
+        return Some(false);
+    }
+    None
+}
+
+/// « Plus tard » : l'action en attente repasse au briefing (ni accord ni refus).
+pub fn later(said: &str) -> bool {
+    let n = normalize(said);
+    if n.split(' ').count() > 6 {
+        return false;
+    }
+    let n = n.trim_end_matches(" merci").trim_end_matches(" alfred").trim_start_matches("alfred ");
+    const LATER: [&str; 8] = ["plus tard", "pas maintenant", "tout a l heure", "on verra plus tard", "remets ca a plus tard", "garde ca pour plus tard", "pas tout de suite", "on verra ca plus tard"];
+    LATER.contains(&n) || n.ends_with(" plus tard") && n.split(' ').count() <= 4
 }
 
 // ------------------------------------------------------------------ nombres en lettres
@@ -185,6 +230,11 @@ pub fn to_spoken(text: &str) -> String {
         LazyLock::new(|| Regex::new(r"(?P<neg>[-−–]\s?)?(?P<int>\d{1,3}(?:[  .]\d{3})+|\d+)(?:,(?P<dec>\d{1,2}))?\s?(?:€|EUR\b|euros?\b)").unwrap());
     static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?P<d>[0-3]?\d)/(?P<m>[01]?\d)(?:/(?P<y>\d{2,4}))?\b").unwrap());
     static NEG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w\d])[-−–](\d)").unwrap());
+    // « 10 h », « 10h30 », « 10 h 30 » (pas « km/h ») ; « 5 min »
+    static HOURS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(^|[^\w/])(?P<h>[0-2]?\d)\s?h(?:\s?(?P<m>[0-5]\d))?\b").unwrap());
+    static MINUTES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?P<n>\d+)\s?min\b\.?").unwrap());
+    // apostrophes typographiques (que les modèles de langage emploient) : la voix les lit mal (« cesste »)
+    let text = &text.replace(['’', '‘', 'ʼ'], "'");
     let t = STAGE.replace_all(text, "");
     let t = AMOUNT.replace_all(&t, |c: &regex::Captures| {
         let n: u64 = c["int"].chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0);
@@ -208,6 +258,23 @@ pub fn to_spoken(text: &str) -> String {
             Some(y) => format!("{day} {} {}", MONTHS[m - 1], y.as_str()),
             None => format!("{day} {}", MONTHS[m - 1]),
         }
+    });
+    let t = HOURS.replace_all(&t, |c: &regex::Captures| {
+        let h: u32 = c["h"].parse().unwrap_or(0);
+        if h > 24 {
+            return c[0].to_string();
+        }
+        let hours = match h {
+            0 => "minuit".to_string(),
+            1 => "une heure".to_string(),
+            _ => format!("{h} heures"),
+        };
+        let minutes = c.name("m").map(|m| m.as_str().trim_start_matches('0')).filter(|m| !m.is_empty()).map(|m| format!(" {m}")).unwrap_or_default();
+        format!("{}{hours}{minutes}", &c[1])
+    });
+    let t = MINUTES.replace_all(&t, |c: &regex::Captures| {
+        let n: u64 = c["n"].parse().unwrap_or(0);
+        format!("{n} {}", if n <= 1 { "minute" } else { "minutes" })
     });
     let t = NEG.replace_all(&t, "${1}moins ${2}");
     t.replace("Akastan", "Akastane").replace("dashboard", "tableau de bord")
@@ -249,6 +316,36 @@ impl Sentences {
 }
 
 #[cfg(test)]
+mod spoken_tests {
+    use super::to_spoken;
+
+    #[test]
+    fn hours_minutes_and_apostrophes() {
+        assert_eq!(to_spoken("Rendez-vous à 10 h."), "Rendez-vous à 10 heures.");
+        assert_eq!(to_spoken("Départ 10h30, arrivée 11 h 05"), "Départ 10 heures 30, arrivée 11 heures 5");
+        assert_eq!(to_spoken("à 1 h du matin"), "à une heure du matin");
+        assert_eq!(to_spoken("dans 5 min"), "dans 5 minutes");
+        assert_eq!(to_spoken("vent à 30 km/h"), "vent à 30 km/h");
+        assert_eq!(to_spoken("C’est prêt"), "C'est prêt");
+    }
+}
+
+#[cfg(test)]
+mod stop_tests {
+    use super::is_stop;
+
+    #[test]
+    fn short_stop_words() {
+        for w in ["Stop.", "chut", "Arrête !", "tais-toi", "Alfred, stop", "attends"] {
+            assert!(is_stop(w), "{w}");
+        }
+        for w in ["arrête de chercher les prix et donne-moi la météo", "quelle heure est-il", ""] {
+            assert!(!is_stop(w), "{w}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -280,6 +377,13 @@ mod tests {
         assert_eq!(decision("Alfred, je confirme."), Some(true));
         assert_eq!(decision("je confirme que demain il pleut et que j'ai rendez-vous chez le dentiste"), None);
         assert_eq!(decision("quel temps fait-il"), None);
+        assert_eq!(soft_decision("Vas-y."), Some(true));
+        assert_eq!(soft_decision("D'accord"), Some(true));
+        assert_eq!(soft_decision("Laisse tomber"), Some(false));
+        assert!(later("Plus tard."));
+        assert!(later("Pas maintenant, Alfred"));
+        assert!(!later("rappelle-moi plus tard de faire les courses et d'appeler maman ce soir"));
+        assert_eq!(soft_decision("pas maintenant"), None);
     }
 
     #[test]
@@ -305,5 +409,22 @@ mod tests {
         assert!(s.push("Bonjour Monsieur").is_empty());
         assert_eq!(s.push(". Il fait 3.5 degrés. Et").as_slice(), ["Bonjour Monsieur.", "Il fait 3.5 degrés."]);
         assert_eq!(s.finish().as_deref(), Some("Et"));
+    }
+}
+
+#[cfg(test)]
+mod soft_decision_tests {
+    use super::soft_decision;
+
+    #[test]
+    fn simple_yes_and_no() {
+        for y in ["Oui.", "Vas-y", "Oui, envoie-le", "D'accord", "Envoie !", "c'est bon"] {
+            assert_eq!(soft_decision(y), Some(true), "{y}");
+        }
+        for n in ["Non.", "Laisse tomber", "Non merci"] {
+            assert_eq!(soft_decision(n), Some(false), "{n}");
+        }
+        assert_eq!(soft_decision("Oui mais change le texte d'abord"), None, "une demande, pas un accord");
+        assert_eq!(soft_decision("Envoie-lui plutôt un mail"), None);
     }
 }

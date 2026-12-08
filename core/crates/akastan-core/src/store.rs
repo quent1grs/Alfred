@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS alert_state (
     count            INTEGER NOT NULL DEFAULT 0,
     title            TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS triage_rules (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    text       TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS feed (
     id         TEXT PRIMARY KEY,
     topic      TEXT NOT NULL,
@@ -95,6 +100,15 @@ CREATE TABLE IF NOT EXISTS reminders (
     due_at  INTEGER NOT NULL,
     payload TEXT NOT NULL DEFAULT '{}'
 );
+-- rappels et alarmes déjà passés (gardés 60 jours) : Alfred s'en souvient
+CREATE TABLE IF NOT EXISTS reminders_past (
+    id      TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    topic   TEXT NOT NULL,
+    due_at  INTEGER NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS reminders_past_due ON reminders_past (due_at);
 "#;
 
 fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {

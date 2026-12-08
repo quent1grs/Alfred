@@ -1,6 +1,10 @@
 //! Fournisseur compatible OpenAI (`/chat/completions` en flux) : Eden AI, Mistral, OpenRouter, LM Studio,
 //! et Ollama par son point d'entrée `/v1`. La boucle d'outils tourne ici.
 
+/// Plafond de réponse demandé au fournisseur : sans lui, certaines passerelles (OpenRouter…) réservent le maximum
+/// du modèle (128 000 jetons) sur le solde et refusent la requête (HTTP 402).
+const MAX_TOKENS: u32 = 4096;
+
 use std::time::Duration;
 
 use akastan_core::llm::{Message, ToolCall};
@@ -23,6 +27,9 @@ pub struct OpenAiSession {
     model: String,
     history: Vec<Message>,
     tools: ToolBox,
+    usage: std::sync::Mutex<crate::Usage>,
+    /// `reasoning_effort` envoyé tel quel ; vide : rien.
+    reasoning: String,
 }
 
 impl OpenAiSession {
@@ -39,7 +46,14 @@ impl OpenAiSession {
             model: model.into(),
             history: vec![Message::system(system)],
             tools,
+            usage: Default::default(),
+            reasoning: String::new(),
         })
+    }
+
+    pub fn reasoning(mut self, effort: &str) -> Self {
+        self.reasoning = effort.trim().to_string();
+        self
     }
 
     fn body(&self) -> Value {
@@ -63,9 +77,17 @@ impl OpenAiSession {
             })
             .collect();
         let tools: Vec<Value> = self.tools.specs().into_iter().map(|t| json!({"type": "function", "function": t})).collect();
-        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "temperature": 0.7});
+        let mut b = json!({"model": self.model, "messages": messages, "stream": true, "stream_options": {"include_usage": true}, "temperature": 0.7, "max_tokens": MAX_TOKENS});
         if !tools.is_empty() {
             b["tools"] = json!(tools);
+        }
+        // « { … } » : champs ajoutés tels quels au corps (réglages propres à une passerelle) ; sinon reasoning_effort
+        if let Ok(Value::Object(extra)) = serde_json::from_str::<Value>(&self.reasoning) {
+            for (k, v) in extra {
+                b[k] = v;
+            }
+        } else if !self.reasoning.is_empty() {
+            b["reasoning_effort"] = json!(self.reasoning);
         }
         b
     }
@@ -102,6 +124,19 @@ impl OpenAiSession {
                     continue;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+                if let Some(u) = v.get("usage").filter(|u| u.is_object()) {
+                    // cache des consignes (Anthropic/Bedrock via passerelle) : noms selon la passerelle
+                    let n = |p: &str| u.pointer(p).and_then(Value::as_u64).unwrap_or(0);
+                    let read = n("/cache_read_input_tokens").max(n("/prompt_tokens_details/cached_tokens"));
+                    let write = n("/cache_creation_input_tokens").max(n("/prompt_tokens_details/cache_write_tokens")).max(n("/prompt_tokens_details/cache_creation_tokens"));
+                    tracing::info!(entree = n("/prompt_tokens"), cache_lu = read, cache_ecrit = write, reflexion = n("/completion_tokens_details/reasoning_tokens"), "usage du cerveau");
+                    tracing::debug!(usage = %u, "usage brut");
+                    self.usage.lock().unwrap().add(crate::Usage {
+                        input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
+                        output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+                        cost_usd: u["cost"].as_f64().unwrap_or(0.0), // passerelles qui l'annoncent (OpenRouter)
+                    });
+                }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(t) = delta["content"].as_str() {
                     let visible = think.push(t);
@@ -166,6 +201,10 @@ impl Session for OpenAiSession {
     }
 
     async fn close(&mut self) {}
+
+    fn take_usage(&mut self) -> crate::Usage {
+        std::mem::take(&mut *self.usage.lock().unwrap())
+    }
 }
 
 /// Retire les blocs `<think>…</think>` d'un flux (modèles « raisonneurs » comme qwen3).

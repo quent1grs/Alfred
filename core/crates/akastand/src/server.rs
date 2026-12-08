@@ -166,6 +166,9 @@ impl Core {
                 ToCore::Interrupt => hub.interrupt(),
                 ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
                 ToCore::Playback { .. } => {}
+                ToCore::Screen { id, context } => crate::screen::screen_reply(id, context),
+                ToCore::Learned { steps } => crate::learn::received(steps),
+                ToCore::Acted { id, result } => crate::screen::screen_reply(id, result),
                 ToCore::Request { id, req } => {
                     let (me, hub, device, tx) = (self.clone(), hub.clone(), device.clone(), tx.clone());
                     tokio::spawn(async move {
@@ -185,9 +188,25 @@ impl Core {
         let e = &hub.engine;
         let err = |x: &dyn std::fmt::Display| x.to_string();
         Ok(match req {
+            Request::MapKey => Response::MapKey { key: e.vault.get(akastan_core::secrets::names::MAPTILER_KEY).map(|k| k.expose().to_string()) },
             Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
             Request::PutSettings { settings } => {
                 settings.validate().map_err(|x| err(&x))?;
+                // un serveur MCP renommé (même adresse, même place) garde sa clé et ses jetons
+                let old = e.settings.read().await.mcp.clone();
+                for (o, n) in old.iter().zip(settings.mcp.iter()) {
+                    if o.name != n.name && o.transport == n.transport {
+                        let from = format!("mcp:{}:", o.name);
+                        for k in e.vault.names().into_iter().filter(|k| k.starts_with(&from)) {
+                            if let Some(v) = e.vault.get(&k) {
+                                let to = format!("mcp:{}:{}", n.name, &k[from.len()..]);
+                                if e.vault.set(&to, v.expose()).is_ok() {
+                                    let _ = e.vault.delete(&k);
+                                }
+                            }
+                        }
+                    }
+                }
                 settings.save(&e.settings_path).map_err(|x| err(&x))?;
                 if let Err(x) = self.layout.update(&e.profile, |p| p.nickname = settings.general.user_name.clone()) {
                     tracing::warn!(erreur = %x, "surnom du profil");
@@ -264,6 +283,8 @@ impl Core {
                 let auth = akastan_brain::mcp_auth::try_key(&url, &key).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::key_name(&name), key.trim()).map_err(|x| err(&x))?;
                 e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
                 Response::McpAuthSet { name, auth }
             }
             Request::McpOauthStart { name, url, port } => {
@@ -277,6 +298,8 @@ impl Core {
                 let tokens = akastan_brain::mcp_auth::finish(&flow, &code, iss.as_deref()).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::oauth_name(&name), &serde_json::to_string(&tokens).map_err(|x| err(&x))?).map_err(|x| err(&x))?;
                 e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
                 Response::McpAuthSet { name, auth: akastan_core::settings::McpAuth::Oauth }
             }
             Request::McpTools { name } => {
@@ -306,6 +329,57 @@ impl Core {
             }
             Request::Onboarded => {
                 self.layout.update(&e.profile, |p| p.onboarded = true).map_err(|x| err(&x))?;
+                Response::Done
+            }
+            Request::BankLinks => {
+                let stored = e.vault.get(akastan_core::secrets::names::ENABLEBANKING_SESSION);
+                let items = stored
+                    .map(|s| akastan_connectors::enablebanking::sessions(s.expose()))
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|v| akastan_link::proto::BankLinkInfo {
+                        bank: v["banque"].as_str().unwrap_or("Banque").to_string(),
+                        until: v["valid_until"].as_str().and_then(|d| d.get(..10)).unwrap_or_default().to_string(),
+                        accounts: v["accounts"].as_array().map_or(0, |a| a.len()),
+                    })
+                    .collect();
+                Response::BankLinks { items }
+            }
+            Request::BankLink { bank, country } => {
+                let eb = enable_banking(e).await?;
+                let country = if country.trim().is_empty() { "FR".to_string() } else { country.trim().to_uppercase() };
+                let banks = eb.banks(&country).await.map_err(|x| err(&x))?;
+                let want = akastan_voice::text::normalize(&bank);
+                let found: Vec<&(String, i64)> = banks.iter().filter(|(n, _)| akastan_voice::text::normalize(n).contains(&want)).collect();
+                let (name, max) = match found.as_slice() {
+                    [one] => (*one).clone(),
+                    [] => return Err(format!("banque « {bank} » introuvable ({country})")),
+                    many => many
+                        .iter()
+                        .find(|(n, _)| akastan_voice::text::normalize(n) == want)
+                        .map(|x| (*x).clone())
+                        .ok_or_else(|| format!("plusieurs banques : {}", many.iter().take(6).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ")))?,
+                };
+                let mut b = [0u8; 16];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).map_err(|_| "aléa indisponible".to_string())?;
+                let state: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                e.vault.set(akastan_core::secrets::names::ENABLEBANKING_STATE, &state).map_err(|x| err(&x))?;
+                let url = eb.start(&name, &country, max, &state).await.map_err(|x| err(&x))?;
+                Response::BankLinkUrl { url, bank: name }
+            }
+            Request::BankCode { url } => {
+                let eb = enable_banking(e).await?;
+                let (code, state) = akastan_connectors::enablebanking::code_from_url(&url).ok_or("aucun code dans cette adresse (autorisation refusée ou adresse incomplète)")?;
+                // l'état doit être celui de notre demande : une adresse venue d'ailleurs est refusée
+                if e.vault.get(akastan_core::secrets::names::ENABLEBANKING_STATE).is_none_or(|s| s.expose() != state) {
+                    return Err("cette adresse ne correspond pas à l'autorisation demandée : recommencez".into());
+                }
+                let sess = eb.session(&code).await.map_err(|x| err(&x))?;
+                let all = akastan_connectors::enablebanking::add_session(e.vault.get(akastan_core::secrets::names::ENABLEBANKING_SESSION).as_ref().map(|s| s.expose()), sess);
+                e.vault.set(akastan_core::secrets::names::ENABLEBANKING_SESSION, &all.to_string()).map_err(|x| err(&x))?;
+                let _ = e.vault.delete(akastan_core::secrets::names::ENABLEBANKING_STATE);
+                let en = e.clone();
+                tokio::spawn(async move { en.poll_bank_now().await });
                 Response::Done
             }
             Request::Reminders => {
@@ -381,4 +455,11 @@ fn validate_secret_name(name: &str) -> Result<(), String> {
     }
     let ok = name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || "_:-.".contains(c));
     if ok { Ok(()) } else { Err("nom de secret invalide".into()) }
+}
+
+/// Client Enable Banking du profil (identifiant d'application des réglages, clé privée du trousseau).
+async fn enable_banking(e: &crate::engine::Engine) -> Result<akastan_connectors::enablebanking::EnableBanking, String> {
+    let app = e.settings.read().await.bank.enablebanking_app_id.clone();
+    let key = e.vault.get(akastan_core::secrets::names::ENABLEBANKING_KEY).filter(|_| !app.is_empty()).ok_or("Enable Banking n'est pas configuré (identifiant et clé de l'application)")?;
+    Ok(akastan_connectors::enablebanking::EnableBanking::new(akastan_connectors::http_client(), &app, key))
 }

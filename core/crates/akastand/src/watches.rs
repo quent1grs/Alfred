@@ -19,6 +19,8 @@ use akastan_core::store::{Db, from_ms, new_id, now_ms, to_ms};
 pub const MIN_INTERVAL_MIN: u32 = 30;
 pub const MAX_WATCHES: usize = 20;
 pub const MAX_RUNS_PER_DAY: i64 = 48;
+/// Retard au-delà duquel un passage à heure fixe est sauté.
+pub const LATE_SKIP: Duration = Duration::minutes(90);
 
 const JOURS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
 
@@ -61,6 +63,23 @@ impl Schedule {
                 }
                 Ok(Self::Every { minutes: m.min(7 * 24 * 60) })
             }
+        }
+    }
+
+    /// Un passage à heure fixe (quotidien, hebdomadaire, unique) manqué de plus de `LATE_SKIP` (Mac en veille,
+    /// noyau arrêté) n'a plus de sens : on le saute au lieu de le faire des heures plus tard. Un intervalle, lui,
+    /// est toujours rattrapé.
+    pub fn too_late(&self, due: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        !matches!(self, Self::Every { .. }) && now - due > LATE_SKIP
+    }
+
+    /// Passages par mois (pour estimer le coût d'une veille), plafonnés par la limite quotidienne.
+    pub fn runs_per_month(&self) -> f64 {
+        match self {
+            Self::Every { minutes } => (24.0 * 60.0 / f64::from((*minutes).max(1))).min(MAX_RUNS_PER_DAY as f64) * 30.0,
+            Self::Daily { .. } => 30.0,
+            Self::Weekly { .. } => 4.3,
+            Self::Once { .. } => 1.0,
         }
     }
 
@@ -129,6 +148,10 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Watch> {
 const COLS: &str = "id, instruction, schedule, next_at, last_at, last_said, urgent, active";
 
 impl Watches {
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
     pub async fn new(db: Db) -> Result<Self> {
         db.call(|c| {
             c.execute_batch(
@@ -265,6 +288,9 @@ mod tests {
         assert!(Schedule::from_params(&json!({"frequence": "hebdomadaire", "jour": "blurp"}), paris).is_err());
         let once = Schedule::Once { at: now };
         assert_eq!(once.next(now, paris), None);
+        // Mac en veille : un passage à heure fixe très en retard est sauté, un intervalle est rattrapé
+        assert!(d.too_late(now, now + Duration::hours(4)) && !d.too_late(now, now + Duration::minutes(20)));
+        assert!(!Schedule::Every { minutes: 60 }.too_late(now, now + Duration::hours(4)));
         assert!(nothing("RIEN") && nothing(" rien. ") && nothing("") && !nothing("Le prix a baissé : 89 €."));
     }
 

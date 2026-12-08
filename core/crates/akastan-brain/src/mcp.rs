@@ -104,7 +104,10 @@ impl McpClient {
             McpTransport::Http { url, headers } => {
                 let http = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| Error::Mcp(e.to_string()))?;
                 let mut hs: Vec<(String, String)> = headers.iter().filter_map(|h| vault.get(&mcp_key(&server.name, h)).map(|v| (h.clone(), v.expose().to_string()))).collect();
-                if let Some(h) = crate::mcp_auth::header(&server.name, &server.auth, vault).await? {
+                let auth = crate::mcp_auth::header(&server.name, &server.auth, vault).await?;
+                // diagnostic : présence et longueur de l'authentification, jamais sa valeur
+                tracing::info!(serveur = %server.name, mode = ?server.auth, jointe = auth.is_some(), longueur = auth.as_ref().map_or(0, |h| h.1.len()), "MCP authentification");
+                if let Some(h) = auth {
                     hs.retain(|(k, _)| !k.eq_ignore_ascii_case(&h.0));
                     hs.push(h);
                 }
@@ -119,7 +122,12 @@ impl McpClient {
     /// v2 d'abord (`server/discover`) ; une erreur moderne reconnue reste en v2, tout autre échec passe à l'ancienne.
     async fn negotiate(&self) -> Result<()> {
         match self.raw("server/discover", json!({}), None).await {
-            Ok(Reply::Ok(_)) => return Ok(()),
+            // certains serveurs se présentent en v2 mais n'y honorent pas l'authentification : la liste des
+            // outils le dit ; refusée, on repasse à l'ancienne époque
+            Ok(Reply::Ok(_)) => match self.raw("tools/list", json!({}), None).await {
+                Err(Error::Mcp(m)) if m.contains("HTTP 401") || m.contains("HTTP 403") => {}
+                _ => return Ok(()),
+            },
             Ok(Reply::Rpc(-32022, _, data)) => {
                 let supported: Vec<String> = data["supported"].as_array().or(data["supportedVersions"].as_array()).into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
                 if let Some(v) = supported.iter().filter(|v| v.as_str() >= "2026-01-01").max() {
@@ -312,8 +320,13 @@ impl McpClient {
                     serde_json::from_str(&body).ok()
                 };
                 match parsed {
-                    // une erreur JSON-RPC peut arriver avec un 400 (v2)
-                    Some(v) if v.get("error").is_some() || status.is_success() => v,
+                    // une erreur JSON-RPC (objet) peut arriver avec un 400 (v2)
+                    Some(v) if v["error"].is_object() || status.is_success() => v,
+                    // refus d'accès à la manière OAuth ({"error": "invalid_token", "error_description": …})
+                    Some(v) if v["error"].is_string() => {
+                        let why: String = v["error_description"].as_str().or(v["error"].as_str()).unwrap_or_default().chars().take(200).collect();
+                        return Err(Error::Mcp(format!("HTTP {status} : {why}")));
+                    }
                     _ => return Err(Error::Mcp(format!("HTTP {status}"))),
                 }
             }

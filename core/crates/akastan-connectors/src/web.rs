@@ -129,6 +129,14 @@ static TITLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<title[^>]*>(
 static OG_IMAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"(?is)<meta[^>]+(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["'][^>]*content\s*=\s*["']([^"']+)["']|<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*(?:property|name)\s*=\s*["'](?:og:image|twitter:image)["']"#).unwrap()
 });
+/// Blocs de la vue lecture, dans l'ordre de la page : titres, paragraphes, éléments de liste, citations, images.
+static BLOCK: LazyLock<Regex> = LazyLock::new(|| {
+    let mut alts: Vec<String> = ["h1", "h2", "h3", "h4", "p", "li", "blockquote", "figcaption"].iter().map(|t| format!(r"<({t})\b[^>]*>(.*?)</\s*{t}\s*>")).collect();
+    alts.push(r"<(img)\b([^>]*)>".into());
+    Regex::new(&format!("(?is){}", alts.join("|"))).unwrap()
+});
+static MAIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?is)<article\b[^>]*>(.*)</\s*article\s*>|<main\b[^>]*>(.*)</\s*main\s*>").unwrap());
+static ATTR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?is)\b(src|data-src|data-lazy-src|srcset|data-srcset|alt|width|height)\s*=\s*["']([^"']*)["']"#).unwrap());
 static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t\u{a0}]+").unwrap());
 static LINES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\n\s*\n+").unwrap());
 static ENTITY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);").unwrap());
@@ -174,6 +182,91 @@ fn thumbnail(x: &Value) -> Value {
         .find(|u| u.starts_with("https://"))
         .map(|u| Value::String(u.to_string()))
         .unwrap_or(Value::Null)
+}
+
+fn inline_text(fragment: &str) -> String {
+    let t = TAG.replace_all(fragment, " ");
+    SPACES.replace_all(&decode(&t), " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Image d'un bloc : https, assez grande, ni logo, ni icône, ni pixel de suivi.
+fn block_image(attrs: &str, base: &reqwest::Url) -> Option<Value> {
+    let mut src = None;
+    let (mut alt, mut w, mut h) = (String::new(), None::<u32>, None::<u32>);
+    for c in ATTR.captures_iter(attrs) {
+        let v = decode(c[2].trim());
+        match c[1].to_lowercase().as_str() {
+            "alt" => alt = v,
+            "width" => w = v.trim_end_matches("px").parse().ok(),
+            "height" => h = v.trim_end_matches("px").parse().ok(),
+            "srcset" | "data-srcset" => {
+                // la plus grande des variantes déclarées
+                let best = v.split(',').filter_map(|x| { let mut it = x.split_whitespace(); Some((it.next()?.to_string(), it.next().and_then(|d| d.trim_end_matches(['w', 'x']).parse::<f32>().ok()).unwrap_or(1.0))) }).max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((u, _)) = best {
+                    src = Some(u);
+                }
+            }
+            _ if src.is_none() && !v.starts_with("data:") => src = Some(v),
+            _ => {}
+        }
+    }
+    if w.is_some_and(|w| w < 160) || h.is_some_and(|h| h < 110) {
+        return None;
+    }
+    let u = base.join(&src?).ok().filter(|u| u.scheme() == "https")?;
+    let low = u.path().to_lowercase();
+    if [".svg", ".gif", ".ico"].iter().any(|e| low.ends_with(e)) || ["logo", "icon", "sprite", "avatar", "pixel", "badge", "emoji", "spinner", "placeholder"].iter().any(|k| low.contains(k)) {
+        return None;
+    }
+    Some(json!({"t": "img", "src": u.to_string(), "alt": alt.chars().take(200).collect::<String>()}))
+}
+
+/// Contenu de la page en blocs pour la vue lecture (pas pour le cerveau : il a le texte).
+pub fn html_blocks(html: &str, base: &reqwest::Url) -> Vec<Value> {
+    let cleaned = DROP.replace_all(html, " ");
+    let body = MAIN.captures(&cleaned).and_then(|c| c.get(1).or(c.get(2))).map(|m| m.as_str().to_string()).filter(|b| b.len() > 600).unwrap_or_else(|| cleaned.to_string());
+    let (mut out, mut chars, mut images) = (Vec::new(), 0usize, 0usize);
+    let mut seen = std::collections::HashSet::new();
+    for c in BLOCK.captures_iter(&body) {
+        let Some(tag) = (1..c.len()).step_by(2).find_map(|i| c.get(i)).map(|m| m.as_str().to_lowercase()) else { continue };
+        let inner = (1..c.len()).step_by(2).find_map(|i| c.get(i).and(c.get(i + 1))).map(|m| m.as_str()).unwrap_or_default();
+        let block = if tag == "img" {
+            if images >= 10 {
+                continue;
+            }
+            let b = block_image(inner, base);
+            images += b.is_some() as usize;
+            b
+        } else {
+            let x = inline_text(inner);
+            let min = match tag.as_str() {
+                "p" => 40,
+                "li" => 18,
+                "blockquote" => 30,
+                "figcaption" => 10,
+                _ => 3,
+            };
+            if x.chars().count() < min || !seen.insert(x.clone()) {
+                continue;
+            }
+            chars += x.chars().count();
+            let x: String = x.chars().take(1200).collect();
+            Some(match tag.as_str() {
+                "h1" | "h2" | "h3" | "h4" => json!({"t": "h", "n": tag[1..].parse::<u8>().unwrap_or(2), "x": x}),
+                "li" => json!({"t": "li", "x": x}),
+                "blockquote" => json!({"t": "q", "x": x}),
+                "figcaption" => json!({"t": "cap", "x": x}),
+                _ => json!({"t": "p", "x": x}),
+            })
+        };
+        if let Some(b) = block {
+            out.push(b);
+        }
+        if out.len() >= 120 || chars > 16_000 {
+            break;
+        }
+    }
+    out
 }
 
 pub fn html_to_text(html: &str) -> (String, String) {
@@ -332,9 +425,11 @@ impl Web {
                 .filter(|u| u.scheme() == "https")
                 .map(|u| u.to_string());
             // fiche déclarée par la page (produit et prix, recette, événement, lieu…) : affichée telle quelle
-            let fiche = if ctype.contains("html") || html.contains("<html") { crate::fiche::extract(&html, &url) } else { None };
+            let is_html = ctype.contains("html") || html.contains("<html");
+            let fiche = if is_html { crate::fiche::extract(&html, &url) } else { None };
+            let blocks = if is_html { html_blocks(&html, &url) } else { Vec::new() };
             let image = image.or_else(|| fiche.as_ref().and_then(|f| f["image"].as_str().map(String::from)));
-            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated, "image": image, "fiche": fiche}));
+            return Ok(json!({"url": url.as_str(), "titre": title, "texte": text.chars().take(MAX_TEXT).collect::<String>(), "tronque": truncated, "image": image, "fiche": fiche, "blocs": blocks}));
         }
         Err(Error::Remote("trop de redirections".into()))
     }
@@ -362,7 +457,14 @@ impl Connector for Web {
             json!({"type": "object", "required": ["url"], "properties": {"url": {"type": "string"}}}),
             move |p: Value| {
                 let w = a.clone();
-                async move { Ok(w.read(p["url"].as_str().unwrap_or_default()).await?) }
+                async move {
+                    let mut page = w.read(p["url"].as_str().unwrap_or_default()).await?;
+                    // les blocs servent à la vue lecture ; le cerveau a déjà le texte
+                    if let Some(o) = page.as_object_mut() {
+                        o.remove("blocs");
+                    }
+                    Ok(page)
+                }
             },
         )
         .read_only()];
@@ -370,8 +472,8 @@ impl Connector for Web {
             v.push(
                 ActionSpec::new(
                     "web.chercher",
-                    "Chercher sur Internet (actualité, faits, horaires, prix…). Rend titres, adresses et extraits ; lis une page avec web__lire si besoin.",
-                    json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}}}),
+                    "Chercher sur Internet (actualité, faits, horaires, prix…). Rend titres, adresses et extraits ; lis une page avec web__lire si besoin. Ensuite, montre la réponse seule avec afficher_reponse (la liste des résultats ne s'affiche que si Monsieur la demande : montrer_resultats).",
+                    json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}, "montrer_resultats": {"type": "boolean", "description": "afficher la liste des résultats à l'écran (seulement si Monsieur le demande)"}}}),
                     move |p: Value| {
                         let w = b.clone();
                         async move { Ok(w.search(p["requete"].as_str().unwrap_or_default()).await?) }
@@ -387,6 +489,22 @@ impl Connector for Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_blocks() {
+        let html = r#"<html><nav><p>Accueil Produits Contact et encore des liens de menu</p></nav><article>
+            <h1>Lyon</h1><p>Lyon est une ville française située au confluent du Rhône et de la Saône, au cœur de la région.</p>
+            <figure><img src="/img/vieux-lyon.jpg" alt="Vieux Lyon" width="800"><figcaption>Le Vieux Lyon</figcaption></figure>
+            <img src="/logo.png"><img src="https://cdn.x.fr/p.jpg" width="1" height="1">
+            <h2>Histoire</h2><ul><li>Fondée en 43 av. J.-C. sous le nom de Lugdunum</li></ul>
+            <blockquote>Lyon, capitale des Gaules, et de la gastronomie.</blockquote>
+            <p>Lyon est une ville française située au confluent du Rhône et de la Saône, au cœur de la région.</p>
+            </article></html>"#;
+        let b = html_blocks(html, &reqwest::Url::parse("https://fr.example.org/wiki/Lyon").unwrap());
+        let kinds: Vec<&str> = b.iter().map(|x| x["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["h", "p", "img", "cap", "h", "li", "q"], "{b:?}");
+        assert_eq!(b[2]["src"], "https://fr.example.org/img/vieux-lyon.jpg");
+    }
 
     #[test]
     fn og_image() {

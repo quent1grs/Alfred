@@ -56,14 +56,14 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     NaiveDate::from_ymd_opt(ny, nm, 1).unwrap().pred_opt().unwrap().day()
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Upcoming {
     pub date: NaiveDate,
     pub amount: f64,
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Projection {
     pub account_id: String,
     pub balance: f64,
@@ -195,9 +195,9 @@ pub fn treasury_alert(p: &Projection, today: NaiveDate, currency: &str, critical
     let (level, title) = match p.first_breach(0.0) {
         Some(zero) if (zero - today).num_days() <= critical_days => {
             let when = if zero == today { "aujourd'hui".to_string() } else { format!("le {}", zero.format("%d/%m")) };
-            (Level::Call, format!("Découvert imminent {when}"))
+            (Level::Urgent, format!("Découvert imminent {when}"))
         }
-        _ => (Level::Notify, "Trésorerie sous le seuil de sécurité".to_string()),
+        _ => (Level::Briefing, "Trésorerie sous le seuil de sécurité".to_string()),
     };
     let mut lines = vec![
         format!("Solde actuel : {:.2} {currency}", p.balance),
@@ -215,6 +215,10 @@ pub fn treasury_alert(p: &Projection, today: NaiveDate, currency: &str, critical
         reason: "rule:treasury".into(),
         public_title: Some("Alerte trésorerie (détails sur le tableau de bord)".into()),
         origin: "rule:treasury".into(),
+        details: serde_json::json!({"compte": p.account_id}),
+        // découvert imminent : critique, il passe même pendant un appel
+        score: (level == Level::Urgent).then_some(9.5),
+        prepared: None,
     })
 }
 
@@ -282,11 +286,11 @@ mod tests {
         let mut p = Projection { account_id: "a".into(), balance: 150.0, balance_includes_pending: false,
                                  upcoming: vec![], threshold: 200.0 };
         p.upcoming.push(Upcoming { date: d(2026, 11, 9), amount: -100.0, label: "x".into() });
-        assert_eq!(treasury_alert(&p, today, "EUR", 3).unwrap().level, Level::Notify);
+        assert_eq!(treasury_alert(&p, today, "EUR", 3).unwrap().level, Level::Briefing);
         p.upcoming[0].date = d(2026, 11, 2);
         p.upcoming[0].amount = -200.0;
         let a = treasury_alert(&p, today, "EUR", 3).unwrap();
-        assert_eq!(a.level, Level::Call);
+        assert_eq!(a.level, Level::Urgent);
         assert_eq!(a.title, "Découvert imminent le 02/11");
         p.upcoming.clear();
         p.balance = 500.0;

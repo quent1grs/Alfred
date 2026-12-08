@@ -25,45 +25,59 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-// ------------------------------------------------------------------ couleurs (macOS, mode sombre)
+// ------------------------------------------------------------------ couleurs : design system « Alfred », sombre
+
+use crate::design::{self as ds, Palette, alpha};
+
+/// Les réglages suivent la palette sombre du design system : encre, fond liquide, verre fumé.
+const P: Palette = Palette::dark();
 
 fn c_window() -> Rgba {
-    rgb(0x1e1e1f)
+    P.window
 }
 fn c_sidebar() -> Rgba {
-    rgb(0x262628)
+    alpha(rgb(0xffffff), 0.025)
 }
 fn c_card() -> Rgba {
-    rgb(0x2b2b2e)
+    P.surface
 }
 fn c_sep() -> Rgba {
-    rgba(0xffffff14)
+    P.line
 }
 fn c_text() -> Rgba {
-    rgb(0xf2f2f4)
+    P.text
 }
 fn c_muted() -> Rgba {
-    rgba(0xebebf599)
+    P.text_secondary
 }
 fn c_faint() -> Rgba {
-    rgba(0xebebf55c)
+    P.text_faint
 }
 fn c_accent() -> Rgba {
-    rgb(0x0a84ff)
+    P.accent
 }
 fn c_danger() -> Rgba {
-    rgb(0xff453a)
+    P.danger
 }
 fn c_control() -> Rgba {
-    rgba(0xffffff1f)
+    P.secondary_fill
+}
+fn c_success() -> Rgba {
+    P.success
+}
+fn c_warning() -> Rgba {
+    P.warning
 }
 
-const FONT: &str = ".SystemUIFont";
+const FONT: &str = ds::FONT;
 
 // ------------------------------------------------------------------ pages
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
+    Account,
+    Mail,
+    Advanced,
     Home,
     General,
     Brain,
@@ -81,21 +95,24 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 14] = [Page::Home, Page::General, Page::Reminders, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Voice, Page::Phone, Page::Medic, Page::Devices, Page::Privacy];
+    /// Les sept pages visibles, pour tout le monde.
+    const MAIN: [Page; 7] = [Page::General, Page::Account, Page::Voice, Page::Mail, Page::Phone, Page::Privacy, Page::Advanced];
 
-    /// Barre latérale par intention (et non par technique).
-    const SECTIONS: [(&'static str, &'static [Page]); 5] = [
-        ("Alfred", &[Page::Home, Page::General, Page::Reminders, Page::Memory]),
-        ("Intelligence", &[Page::Models, Page::Brain]),
-        ("Connexions", &[Page::Connectors, Page::Mcp, Page::Map]),
-        ("Voix et téléphone", &[Page::Voice, Page::Phone]),
-        ("Système", &[Page::Medic, Page::Devices, Page::Privacy]),
-    ];
+    /// Pages techniques, rangées sous « Avancé » (montrées quand on y est, ou par la recherche).
+    const ADVANCED: [Page; 10] = [Page::Home, Page::Reminders, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Medic, Page::Devices];
+
+    fn is_advanced(self) -> bool {
+        Self::ADVANCED.contains(&self)
+    }
 
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).
     fn from_key(k: &str) -> Option<Page> {
         Some(match k {
-            "accueil" => Page::Home,
+            "profil" => Page::General,
+            "compte" => Page::Account,
+            "emails" | "agenda" => Page::Mail,
+            "avance" => Page::Advanced,
+            "accueil" | "etat" => Page::Home,
             "general" => Page::General,
             "cerveau" => Page::Brain,
             "mcp" => Page::Mcp,
@@ -115,8 +132,11 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
-            Page::Home => "Accueil",
-            Page::General => "Vous",
+            Page::Account => "Compte",
+            Page::Mail => "E-mails et agenda",
+            Page::Advanced => "Avancé",
+            Page::Home => "État d'Alfred",
+            Page::General => "Profil",
             Page::Brain => "Fournisseurs",
             Page::Mcp => "Outils MCP",
             Page::Connectors => "Services",
@@ -133,6 +153,9 @@ impl Page {
     }
     fn glyph(self) -> &'static str {
         match self {
+            Page::Account => "◐",
+            Page::Mail => "✉",
+            Page::Advanced => "⚙",
             Page::Home => "⌂",
             Page::General => "☺",
             Page::Brain => "✦",
@@ -152,29 +175,35 @@ impl Page {
     /// Couleur de la pastille, comme les icônes de Réglages Système.
     fn tint(self) -> Rgba {
         match self {
-            Page::Home => rgb(0x0a84ff),
-            Page::General => rgb(0x8e8e93),
+            Page::Account => c_accent(),
+            Page::Mail => c_danger(),
+            Page::Advanced => rgb(0x8e8e93),
+            Page::Home => c_accent(),
+            Page::General => c_accent(),
             Page::Brain => rgb(0xbf5af2),
             Page::Mcp => rgb(0x5e5ce6),
-            Page::Connectors => rgb(0x0a84ff),
-            Page::Voice => rgb(0xff9f0a),
-            Page::Phone => rgb(0x30d158),
+            Page::Connectors => c_accent(),
+            Page::Voice => c_warning(),
+            Page::Phone => c_success(),
             Page::Memory => rgb(0xff375f),
-            Page::Reminders => rgb(0xff9f0a),
+            Page::Reminders => c_warning(),
             Page::Privacy => rgb(0x64d2ff),
             Page::Models => rgb(0xac8e68),
-            Page::Map => rgb(0x0a84ff),
+            Page::Map => c_accent(),
             Page::Devices => rgb(0x8e8e93),
-            Page::Medic => rgb(0xff453a),
+            Page::Medic => c_danger(),
         }
     }
     fn keywords(self) -> &'static str {
         match self {
+            Page::Account => "compte akastan sauvegarde apple google e-mail connexion",
+            Page::Mail => "e-mails mails agenda calendrier google outlook microsoft icloud gmail",
+            Page::Advanced => "avancé technique clés cerveau mcp modèles appareils medic appairage",
             Page::Home => "accueil état résumé santé actions",
             Page::General => "nom surnom ville fuseau briefing heures calmes hud présence absent session mise à jour",
             Page::Brain => "fournisseur modèle claude openai ollama vigile clé api",
             Page::Mcp => "serveur outil commande http",
-            Page::Connectors => "services connecteurs gmail mail agenda ical banque gocardless github trésorerie internet recherche moteur searxng google staan brave tavily kagi marchés bourse",
+            Page::Connectors => "services connecteurs gmail mail agenda ical banque gocardless github trésorerie internet recherche moteur searxng google staan brave tavily kagi marchés bourse cartes openstreetmap osm trajet transports navitia sncf tcl lieux",
             Page::Voice => "elevenlabs alfred interruption reconnaissance whisper volume",
             Page::Phone => "linphone ovh sip appel portable phrase secrète débrief",
             Page::Memory => "mémoire notes souvenirs oublier préférences",
@@ -190,6 +219,9 @@ impl Page {
 
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
 
+#[path = "settings_pages.rs"]
+mod pages;
+
 /// Fenêtre de configuration d'une connexion.
 #[derive(Debug, Clone, PartialEq)]
 enum Dialog {
@@ -202,13 +234,15 @@ enum Dialog {
 /// (identifiant, titre, pictogramme, couleur, rôle, nom dans Alfred Medic, essai)
 type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str, &'static str, Option<&'static str>);
 
-const SERVICES: [ServiceSpec; 6] = [
+const SERVICES: [ServiceSpec; 8] = [
     ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
-    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (GoCardless, lecture seule).", "Banque", None),
+    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (Enable Banking ou GoCardless, lecture seule).", "Banque", None),
     ("internet", "Internet", "◍", 0x0a84ff, "Recherche avec les moteurs de votre choix (essayés dans l'ordre) et lecture de pages.", "Internet", Some("internet")),
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
+    ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets et lieux autour (OpenStreetMap) ; transports en commun (Navitia).", "Cartes", None),
+    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état (niveau, bac plein, passages du chat) et commandes (nettoyer, désodoriser…).", "PetKit", None),
 ];
 
 struct Field {
@@ -259,6 +293,14 @@ pub struct SettingsWindow {
     mcp_keys: HashMap<String, String>,
     /// Outils de chaque serveur MCP (demandés une fois à l'ouverture de sa fenêtre).
     mcp_tools: HashMap<String, Vec<akastan_link::proto::McpToolInfo>>,
+    /// Listes d'outils déjà demandées (un échec n'est pas redemandé en boucle ; l'accès modifié efface la marque).
+    mcp_tools_asked: std::collections::HashSet<String>,
+    /// Banques reliées par Enable Banking (demandées une fois à l'ouverture de la page).
+    bank_links: Option<Vec<akastan_link::proto::BankLinkInfo>>,
+    bank_name: String,
+    bank_return: String,
+    /// Autorisation ouverte dans le navigateur (en attente de l'adresse de retour).
+    bank_waiting: Option<String>,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
     /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
@@ -266,6 +308,22 @@ pub struct SettingsWindow {
     /// Dernier enregistrement (« ✓ Enregistré » dans l'en-tête).
     saved_at: Option<std::time::Instant>,
     saved_timer: bool,
+    /// Profil de l'accueil (formule, âge, compte, voix, e-mails, téléphone), gardé sur ce Mac.
+    profile: crate::services::Profile,
+    services: crate::services::Services,
+    /// Opérations de service en cours (clé → libellé) et dernier message d'un service.
+    svc_busy: std::collections::HashSet<String>,
+    svc_msg: Option<(String, bool)>,
+    /// Compte par e-mail : adresse à laquelle le code a été envoyé.
+    code_sent_to: Option<String>,
+    account_email: String,
+    account_code: String,
+    phone_input: String,
+    /// Calibrage de la voix ouvert par « Recommencer ».
+    calib: Option<Entity<crate::voice_calib::VoiceCalibration>>,
+    _calib_sub: Option<Subscription>,
+    aurora: Entity<crate::design::aurora::Aurora>,
+    dark_applied: bool,
     _search_sub: Subscription,
     _pump: gpui_kit::Task<()>,
 }
@@ -302,7 +360,7 @@ impl SettingsWindow {
         let sub = cx.subscribe_in(&search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let q = s.read(cx).value().to_lowercase();
-                if let Some(p) = Page::ALL.into_iter().find(|p| matches_query(*p, &q)) {
+                if let Some(p) = Page::MAIN.into_iter().chain(Page::ADVANCED).find(|p| matches_query(*p, &q)) {
                     this.page = p;
                 }
                 cx.notify();
@@ -337,10 +395,27 @@ impl SettingsWindow {
             mcp_busy: Default::default(),
             mcp_keys: HashMap::new(),
             mcp_tools: HashMap::new(),
+            mcp_tools_asked: Default::default(),
+            bank_links: None,
+            bank_name: String::new(),
+            bank_return: String::new(),
+            bank_waiting: None,
             local,
             open: Default::default(),
             saved_at: None,
             saved_timer: false,
+            profile: crate::services::Profile::load(),
+            services: crate::services::Services::mock(),
+            svc_busy: Default::default(),
+            svc_msg: None,
+            code_sent_to: None,
+            account_email: String::new(),
+            account_code: String::new(),
+            phone_input: String::new(),
+            calib: None,
+            _calib_sub: None,
+            aurora: cx.new(crate::design::aurora::Aurora::new),
+            dark_applied: false,
             _search_sub: sub,
             _pump: pump,
         }
@@ -357,7 +432,7 @@ impl SettingsWindow {
                 self.mcp_busy.clear();
                 self.toast = Some((e, true));
             }
-            Ok(Response::Done) => {}
+            Ok(Response::Done) | Ok(Response::MapKey { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();
                 self.pending_secrets.clear();
@@ -376,6 +451,13 @@ impl SettingsWindow {
                 self.blocks_cache = blocks;
             }
             Ok(Response::Reminders { items }) => self.reminders_cache = Some(items),
+            Ok(Response::BankLinks { items }) => self.bank_links = Some(items),
+            Ok(Response::BankLinkUrl { url, bank }) => {
+                crate::tiles::open_url(&url);
+                self.bank_waiting = Some(bank);
+                self.bank_return.clear();
+                self.fields.remove("bank-return");
+            }
             Ok(Response::Watches { items }) => self.watches_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
             Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
@@ -388,7 +470,11 @@ impl SettingsWindow {
                 self.mcp_detect.insert(name, (mode, detail));
             }
             Ok(Response::McpAuthSet { name, auth }) => {
+                if matches!(auth, McpAuth::Key { .. }) {
+                    self.secrets.insert(format!("mcp:{name}:__key"));
+                }
                 self.mcp_busy.remove(&name);
+                self.mcp_tools_asked.remove(&name);
                 self.mcp_keys.remove(&name);
                 self.fields.remove(&format!("mcpkey:{name}"));
                 self.set_mcp_auth(&name, auth);
@@ -488,6 +574,7 @@ impl SettingsWindow {
             Dialog::Service("internet") => next.search = from.search.clone(),
             Dialog::Service("marches") => next.markets = from.markets.clone(),
             Dialog::Service("github") => next.github = from.github.clone(),
+            Dialog::Service("cartes") => next.maps = from.maps.clone(),
             Dialog::Service(_) => {}
             Dialog::Provider(_) => {
                 next.providers = from.providers.clone();
@@ -607,7 +694,7 @@ impl SettingsWindow {
         let ready = !matches!((&m.transport, &m.auth), (McpTransport::Http { .. }, McpAuth::Auto));
         let Some(tools) = self.mcp_tools.get(&m.name).cloned() else {
             let ask = format!("tools:{}", m.name);
-            if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) {
+            if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) && self.mcp_tools_asked.insert(m.name.clone()) {
                 self.mcp_busy.insert(ask);
                 self.send(Request::McpTools { name: m.name.clone() });
             }
@@ -689,27 +776,66 @@ impl SettingsWindow {
         let control: AnyElement = match &m.auth {
             McpAuth::Oauth => {
                 let n = name.clone();
-                div().flex().items_center().gap(px(8.0)).child(pill("✓ Connecté (compte)", rgb(0x30d158))).child(small_button(b("mcp-out"), "Se déconnecter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("✓ Connecté (compte)", c_success())).child(small_button(b("mcp-out"), "Se déconnecter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     signout(this, &n);
+                    cx.notify();
+                }))).into_any_element()
+            }
+            McpAuth::Key { .. } if !self.secrets.contains(&format!("mcp:{name}:__key")) => {
+                // réglée sur une clé, mais aucune clé dans le coffre (serveur renommé, clé effacée) : la redemander
+                let n = name.clone();
+                let commit: Commit = Rc::new(move |this, v| {
+                    this.mcp_keys.insert(n.clone(), v.trim().to_string());
+                    Ok(())
+                });
+                let input = self.input(&format!("mcpkey:{name}"), "", "Clé manquante : la coller ici", true, commit, window, cx);
+                let (n, u) = (name.clone(), url.to_string());
+                div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(small_button(b("mcp-key"), "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(k) = this.mcp_keys.get(&n).cloned().filter(|k| !k.is_empty()) {
+                        this.mcp_busy.insert(n.clone());
+                        this.send(Request::McpSetKey { name: n.clone(), url: u.clone(), key: k });
+                    }
                     cx.notify();
                 }))).into_any_element()
             }
             McpAuth::Key { .. } => {
                 let n = name.clone();
-                div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", rgb(0x30d158))).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", c_success())).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     signout(this, &n);
                     cx.notify();
                 }))).into_any_element()
             }
-            McpAuth::None => pill("Aucune nécessaire", rgb(0x30d158)),
+            McpAuth::None => pill("Aucune nécessaire", c_success()),
             McpAuth::Auto if busy => pill("Vérification…", rgb(0x8e8e93)),
             McpAuth::Auto => match self.mcp_detect.get(&name).map(|d| d.0.clone()).as_deref() {
                 Some("oauth") => {
+                    // connexion par le navigateur, ou une clé d'accès du service (jeton d'API)
                     let (n, u) = (name.clone(), url.to_string());
-                    small_button(b("mcp-login"), "Se connecter…", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let login = small_button(b("mcp-login"), "Se connecter…", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.mcp_login(n.clone(), u.clone());
                         cx.notify();
-                    })).into_any_element()
+                    }));
+                    let n = name.clone();
+                    let commit: Commit = Rc::new(move |this, v| {
+                        this.mcp_keys.insert(n.clone(), v.trim().to_string());
+                        Ok(())
+                    });
+                    let input = self.input(&format!("mcpkey:{name}"), "", "ou coller une clé", true, commit, window, cx);
+                    let (n, u) = (name.clone(), url.to_string());
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(login)
+                        .child(div().w(px(170.0)).child(input))
+                        .child(small_button(b("mcp-key"), "Enregistrer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if let Some(k) = this.mcp_keys.get(&n).cloned().filter(|k| !k.is_empty()) {
+                                this.mcp_busy.insert(n.clone());
+                                this.send(Request::McpSetKey { name: n.clone(), url: u.clone(), key: k });
+                            }
+                            cx.notify();
+                        })))
+                        .into_any_element()
                 }
                 Some("key") => {
                     let n = name.clone();
@@ -839,12 +965,60 @@ impl SettingsWindow {
         match id {
             "gmail" => !s.mail.gmail_address.is_empty() && has(names::GMAIL_APP_PASSWORD),
             "agenda" => s.calendar.source == CalendarSource::Mac || has(names::CALENDAR_ICS_URL) || self.medic.as_ref().is_some_and(|m| m.checks.iter().any(|c| c.group == "connecteurs" && c.name == "Agenda")),
-            "banque" => has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY) && !s.bank.account_ids.is_empty(),
+            "banque" => (has(names::GOCARDLESS_SECRET_ID) && has(names::GOCARDLESS_SECRET_KEY) && !s.bank.account_ids.is_empty()) || (!s.bank.enablebanking_app_id.is_empty() && has(names::ENABLEBANKING_KEY)),
             "internet" => self.engines_view().iter().any(|e| e.enabled && (!e.needs_key || has(&e.key_name()))),
             "marches" => !s.markets.watchlist.is_empty(),
             "github" => has(names::GITHUB_TOKEN),
+            "cartes" => true, // serveurs publics sans clé ; Navitia en plus
+            "petkit" => has(names::PETKIT_EMAIL) && has(names::PETKIT_PASSWORD),
             _ => false,
         }
+    }
+
+    /// Banques Enable Banking : celles reliées (fin de l'accès), et en relier ou renouveler une.
+    fn bank_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.bank_links.is_none() {
+            self.bank_links = Some(Vec::new());
+            self.send(Request::BankLinks);
+        }
+        let mut rows: Vec<AnyElement> = self
+            .bank_links
+            .clone()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| row(&b.bank, &format!("{} compte{} · accès jusqu'au {}", b.accounts, if b.accounts > 1 { "s" } else { "" }, fr_date(&b.until)), div()))
+            .collect();
+        let commit: Commit = Rc::new(|this, v| {
+            this.bank_name = v.trim().to_string();
+            Ok(())
+        });
+        let input = self.input("bank-name", "", "Revolut, Société Générale…", false, commit, window, cx);
+        let link = small_button("bank-link", "Relier…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if !this.bank_name.is_empty() {
+                this.send(Request::BankLink { bank: this.bank_name.clone(), country: "FR".into() });
+            }
+            cx.notify();
+        }));
+        rows.push(row("Relier ou renouveler une banque", "Son nom tel qu'Enable Banking le connaît ; l'accord s'ouvre dans le navigateur.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(link)));
+        if let Some(bank) = self.bank_waiting.clone() {
+            let commit: Commit = Rc::new(|this, v| {
+                this.bank_return = v.trim().to_string();
+                Ok(())
+            });
+            let input = self.input("bank-return", "", "https://localhost/akastan?…", true, commit, window, cx);
+            let done = small_button("bank-code", "Valider", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if !this.bank_return.is_empty() {
+                    this.send(Request::BankCode { url: this.bank_return.clone() });
+                    this.bank_waiting = None;
+                    this.bank_links = None; // relue après l'enregistrement
+                }
+                cx.notify();
+            }));
+            rows.push(row(&format!("Adresse de retour ({bank})"), "À la fin, la page « localhost » ne s'affiche pas : copiez son adresse ici.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(done)));
+        }
+        rows.push(self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", self.draft.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx));
+        rows.push(self.stepper_row("horizon", "Horizon", "Jours de projection.", self.draft.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx));
+        rows
     }
 
     /// Champs d'un service intégré (dans sa fenêtre de configuration).
@@ -872,6 +1046,7 @@ impl SettingsWindow {
                     self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
                 ], Some("L'adresse iCal secrète se trouve dans les réglages de partage de votre agenda."))
             }
+            "banque" if !s.bank.enablebanking_app_id.is_empty() => (self.bank_rows(window, cx), Some("Accès en lecture seule à vos comptes (Enable Banking, DSP2). Chaque banque donne son accord pour 180 jours environ ; renouvelez-le ici.")),
             "banque" => (vec![
                 self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
                 self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
@@ -884,6 +1059,18 @@ impl SettingsWindow {
                 self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
                 self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
             ], Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent.")),
+            "cartes" => (vec![
+                self.secret_row(names::NAVITIA_API_KEY.into(), "Clé Navitia (transports en commun)", window, cx),
+                self.secret_row(names::MAPTILER_KEY.into(), "Clé MapTiler (carte sombre)", window, cx),
+                self.text_row("maps-contact", "Contact pour Nominatim", "Adresse e-mail envoyée avec chaque recherche d'adresse, comme le demande la charte d'OpenStreetMap (facultatif).", s.maps.contact.clone(), |s, v| s.maps.contact = v.trim().to_string(), window, cx),
+                self.text_row("maps-nominatim", "Serveur d'adresses (Nominatim)", "", s.maps.nominatim_url.clone(), |s, v| s.maps.nominatim_url = v.trim().to_string(), window, cx),
+                self.text_row("maps-osrm", "Serveur d'itinéraires (OSRM)", "{profil} devient car, bike ou foot.", s.maps.osrm_url.clone(), |s, v| s.maps.osrm_url = v.trim().to_string(), window, cx),
+                self.text_row("maps-overpass", "Serveur de lieux (Overpass)", "", s.maps.overpass_url.clone(), |s, v| s.maps.overpass_url = v.trim().to_string(), window, cx),
+            ], Some("OpenStreetMap fonctionne sans clé. Avec une clé MapTiler (cloud.maptiler.com), les cartes du HUD passent en sombre ; MapTiler voit alors la zone affichée. Clé Navitia gratuite sur navitia.io (SNCF, TCL et la plupart des réseaux). Seules les adresses demandées partent.")),
+            "petkit" => (vec![
+                self.secret_row(names::PETKIT_EMAIL.into(), "E-mail du compte PetKit", window, cx),
+                self.secret_row(names::PETKIT_PASSWORD.into(), "Mot de passe PetKit", window, cx),
+            ], Some("Conseil : créez un compte PetKit pour Alfred et partagez-lui la litière depuis l'application (Partage familial) ; se connecter avec votre compte principal peut déconnecter votre téléphone. Le mot de passe part haché, en HTTPS, vers le serveur européen de PetKit.")),
             "github" => (vec![
                 self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
                 self.secret_row(names::GITHUB_TOKEN.into(), "Jeton d'accès", window, cx),
@@ -964,7 +1151,7 @@ impl SettingsWindow {
                 })))
             })
             .child(div().flex_1().min_w_0().text_size(px(12.0)).truncate().when_some(result, |d, (ok, ms, detail)| {
-                let color = if detail.ends_with('…') { c_muted() } else if ok { rgb(0x30d158) } else { c_danger() };
+                let color = if detail.ends_with('…') { c_muted() } else if ok { c_success() } else { c_danger() };
                 d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
             }))
             .when(dialog_dirty, |d| {
@@ -1063,7 +1250,7 @@ impl SettingsWindow {
             return row(
                 title,
                 "Sera retirée à l'enregistrement.",
-                div().flex().items_center().gap(px(8.0)).child(pill("À retirer", rgb(0xff9f0a))).child(small_button(SharedString::from(format!("undo-{name}")), "Garder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("À retirer", c_warning())).child(small_button(SharedString::from(format!("undo-{name}")), "Garder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.pending_deletes.remove(&undo);
                     cx.notify();
                 }))),
@@ -1078,7 +1265,7 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(pill("✓ Enregistrée", rgb(0x30d158)))
+                    .child(pill("✓ Enregistrée", c_success()))
                     .child(small_button(SharedString::from(format!("rep-{name}")), "Remplacer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open.insert(format!("replace:{r}"));
                         cx.notify();
@@ -1147,9 +1334,9 @@ impl SettingsWindow {
         if let Some(c) = self.medic.as_ref().and_then(|m| m.checks.iter().find(|c| c.group == "connecteurs" && c.name == medic_name)) {
             return match c.health {
                 Health::Ok if c.latency_ms.is_none() => ("Prêt", rgb(0x64d2ff), c.detail.clone()),
-                Health::Ok => ("Connecté", rgb(0x30d158), c.detail.clone()),
-                Health::Warn => ("À vérifier", rgb(0xff9f0a), c.detail.clone()),
-                Health::Down => ("Erreur", rgb(0xff453a), c.detail.clone()),
+                Health::Ok => ("Connecté", c_success(), c.detail.clone()),
+                Health::Warn => ("À vérifier", c_warning(), c.detail.clone()),
+                Health::Down => ("Erreur", c_danger(), c.detail.clone()),
                 Health::Off => ("Désactivé", rgb(0x8e8e93), c.detail.clone()),
             };
         }
@@ -1230,7 +1417,7 @@ impl SettingsWindow {
                         cx.notify();
                     })).into_any_element()
                 } else {
-                    pill("✓ Enregistré", rgb(0x30d158))
+                    pill("✓ Enregistré", c_success())
                 })
                 .child({
                     let id = eid.clone();
@@ -1371,6 +1558,8 @@ impl SettingsWindow {
             }
             "marches" => vec![if s.markets.watchlist.is_empty() { "Aucune valeur suivie".into() } else { format!("{} · alerte à {} %", s.markets.watchlist.iter().take(4).cloned().collect::<Vec<_>>().join(", "), s.markets.alert_pct) }],
             "github" => vec![if s.github.login.is_empty() { "Aucun compte".into() } else { format!("@{}", s.github.login) }],
+            "petkit" => vec![if has(names::PETKIT_EMAIL) { "Compte renseigné".into() } else { "Aucun compte".into() }],
+            "cartes" => vec![if has(names::NAVITIA_API_KEY) { "OpenStreetMap · transports en commun".into() } else { "OpenStreetMap · sans transports en commun".into() }],
             _ => Vec::new(),
         }
     }
@@ -1379,7 +1568,7 @@ impl SettingsWindow {
         row(
             title,
             caption,
-            toggle(SharedString::from(id.to_string()), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            toggle(SharedString::from(id.to_string()), on).aria_label(title.to_string()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let _ = this.edit(|s| write(s, !on));
                 cx.notify();
             })),
@@ -1404,9 +1593,11 @@ impl SettingsWindow {
             div()
                 .flex()
                 .items_center()
-                .h(px(24.0))
-                .rounded(px(6.0))
+                .h(px(32.0))
+                .rounded(px(8.0))
                 .bg(c_control())
+                .border(px(ds::BORDER))
+                .border_color(P.secondary_border)
                 .child(step_button(SharedString::from(format!("{id}-m")), "−").on_click(minus))
                 .child(div().min_w(px(56.0)).flex().justify_center().text_size(px(13.0)).child(format!("{shown}{unit}")))
                 .child(step_button(SharedString::from(format!("{id}-p")), "+").on_click(plus)),
@@ -1415,18 +1606,18 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn segmented_row(&self, id: &str, title: &str, caption: &str, options: &[(&'static str, &'static str)], selected: &str, write: fn(&mut Settings, &str), cx: &mut Context<Self>) -> AnyElement {
-        let seg = div().flex().p(px(2.0)).gap(px(2.0)).rounded(px(7.0)).bg(c_control()).children(options.iter().map(|(value, label)| {
+        let seg = div().flex().p(px(2.0)).gap(px(2.0)).rounded(px(9.0)).bg(P.sunken).border(px(ds::BORDER)).border_color(P.line).children(options.iter().map(|(value, label)| {
             let on = *value == selected;
             let v = *value;
             div()
                 .id(SharedString::from(format!("{id}-{value}")))
-                .px(px(12.0))
-                .h(px(22.0))
+                .px(px(ds::S3))
+                .h(px(28.0))
                 .flex()
                 .items_center()
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .when(on, |d| d.bg(rgba(0xffffff33)).font_weight(FontWeight::MEDIUM))
+                .rounded(px(7.0))
+                .text_size(px(ds::CAPTION.size))
+                .when(on, |d| d.bg(P.secondary_hover).border(px(ds::BORDER)).border_color(P.line_strong).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
                 .cursor_pointer()
                 .child(*label)
@@ -1442,23 +1633,30 @@ impl SettingsWindow {
 
     fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
-        vec![
-            group(Some("Identité"), vec![
-                self.text_row("name", "Surnom", "Comment Alfred s'adresse à vous, avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
+        let mut out = self.profile_groups(window, cx);
+        out.extend(vec![
+            group(Some("Où vous êtes"), vec![
+                self.text_row("name", "Alfred vous appelle", "Suit votre formule ; modifiable à la main.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
                 self.text_row("city", "Ville", "Pour la météo : seule la ville est envoyée.", s.general.home_city.clone(), |s, v| s.general.home_city = v, window, cx),
                 self.text_row("address", "Adresse", "Départ des trajets : envoyée à OpenStreetMap seulement quand vous demandez un trajet.", s.general.home_address.clone(), |s, v| s.general.home_address = v, window, cx),
                 self.text_row("tz", "Fuseau horaire", "Exemple : Europe/Paris.", s.general.timezone.clone(), |s, v| s.general.timezone = v, window, cx),
             ], None),
             group(Some("Rythme de la journée"), vec![
                 self.text_row("brief", "Briefing du matin", "HH:MM. Vide pour le désactiver.", s.general.briefing_time.clone(), |s, v| s.general.briefing_time = v, window, cx),
-                self.stepper_row("qs", "Heures calmes : début", "Seuls les appels urgents passent.", s.general.quiet_start as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_start = v as u8, cx),
+                self.stepper_row("qs", "Heures calmes : début", "Aucune alerte ne vous réveille ; alarmes et appels demandés sonnent.", s.general.quiet_start as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_start = v as u8, cx),
                 self.stepper_row("qe", "Heures calmes : fin", "", s.general.quiet_end as f64, 0.0, 23.0, 1.0, " h", |s, v| s.general.quiet_end = v as u8, cx),
+                self.toggle_row("awake", "Mac éveillé sur secteur", "Briefing, débrief et alarmes à l'heure. Un peu plus d'énergie ; l'écran s'éteint comme d'habitude. Pris en compte au prochain démarrage du noyau.", s.general.keep_awake_on_ac, |s, v| s.general.keep_awake_on_ac = v, cx),
             ], None),
+            group(Some("Il apprend de vous"), vec![
+                self.toggle_row("learn", "Apprentissage du début", &crate::tray::learning_text(s.learning.progress(), s.learning.running()), s.learning.enabled, |s, v| s.learning.enabled = v, cx),
+                self.stepper_row("learnd", "Durée", "Journées actives observées avant d'avoir tout appris.", s.learning.days as f64, 3.0, 60.0, 1.0, " j", |s, v| s.learning.days = v as u32, cx),
+            ], Some("Pendant cette période, Alfred regarde ce que vous faites sur le Mac (apps, fenêtres, clics, texte des champs, jamais un mot de passe) pour apprendre vos habitudes. Gardé chiffré sur le noyau, résumé chaque nuit puis effacé.")),
             group(Some("Discrétion"), vec![
                 self.stepper_row("ncool", "Entre deux rappels", "Pour un même sujet.", s.antispam.notify_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.notify_cooldown_min = v as u32, cx),
                 self.stepper_row("ccool", "Entre deux appels", "Pour un même sujet.", s.antispam.call_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.call_cooldown_min = v as u32, cx),
             ], Some("Alfred ne revient sur un même sujet qu'après ce délai, sauf si la situation s'aggrave.")),
-        ]
+        ]);
+        out
     }
 
     fn brain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1523,7 +1721,7 @@ impl SettingsWindow {
                 ProviderKind::OpenAi if !p.local => self.secrets.contains(&secrets::provider_key(&p.id)) || self.pending_secrets.contains_key(&secrets::provider_key(&p.id)),
                 _ => true,
             };
-            let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", rgb(0x30d158), String::new()) } else { ("Clé manquante", rgb(0xff9f0a), String::new()) };
+            let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", c_success(), String::new()) } else { ("Clé manquante", c_warning(), String::new()) };
             cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), cx));
         }
         out.extend(tiles(cards));
@@ -1531,6 +1729,16 @@ impl SettingsWindow {
             div()
                 .flex()
                 .justify_end()
+                .gap(px(8.0))
+                .child(small_button("add-openrouter", "Ajouter OpenRouter (des centaines de modèles)", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    // préréglé : il ne reste que la clé d'OpenRouter à coller ; « openrouter/auto » choisit le modèle
+                    this.open_dialog(Dialog::Provider(this.draft.providers.len()));
+                    let _ = this.edit(|st| {
+                        let id = if st.providers.iter().any(|p| p.id == "openrouter") { format!("openrouter-{}", st.providers.len()) } else { "openrouter".into() };
+                        st.providers.push(Provider { id, label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true, reasoning_effort: String::new() });
+                    });
+                    cx.notify();
+                })))
                 .child(small_button("add-provider", "Ajouter un fournisseur compatible OpenAI…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                     let _ = this.edit(|st| {
@@ -1543,6 +1751,7 @@ impl SettingsWindow {
                             model: "modele".into(),
                             local: false,
                             enabled: true,
+                            reasoning_effort: String::new(),
                         });
                     });
                     cx.notify();
@@ -1806,15 +2015,31 @@ impl SettingsWindow {
             .id(SharedString::from(format!("nav-{}", p.title())))
             .flex()
             .items_center()
-            .gap(px(9.0))
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .when(on, |d| d.bg(c_accent()))
-            .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff0d))))
+            .gap(px(ds::S3 - 2.0))
+            .h(px(36.0))
+            .px(px(ds::S2))
+            .rounded(px(9.0))
+            .border(px(ds::BORDER))
+            .when(on, |d| d.bg(P.accent_soft).border_color(alpha(P.accent, 0.55)))
+            .when(!on, |d| d.border_color(alpha(P.line, 0.0)).hover(|s| s.bg(P.tertiary_hover)))
             .cursor_pointer()
-            .child(div().size(px(20.0)).rounded(px(5.0)).bg(p.tint()).flex().items_center().justify_center().text_size(px(11.0)).text_color(rgb(0xffffff)).child(p.glyph()))
-            .child(div().text_size(px(13.0)).child(p.title()))
+            // pastille de verre, glyphe monochrome : un seul accent dans toute la fenêtre
+            .child(
+                div()
+                    .size(px(24.0))
+                    .flex_none()
+                    .rounded(px(7.0))
+                    .bg(if on { alpha(P.accent, 0.22) } else { P.surface_hover })
+                    .border(px(ds::BORDER))
+                    .border_color(if on { alpha(P.accent, 0.5) } else { P.line })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(if on { P.text } else { P.text_secondary })
+                    .child(p.glyph()),
+            )
+            .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(p.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.page = p;
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
@@ -1860,7 +2085,7 @@ impl SettingsWindow {
                     .child(div().text_size(px(12.0)).text_color(c_muted()).child(if presence.is_empty() { "Connexion au noyau…".to_string() } else { presence }))
                     .when(!version.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_faint()).child(format!("Noyau {version}")))),
             )
-            .child(pill(if self.loaded { "Connecté" } else { "Hors ligne" }, if self.loaded { rgb(0x30d158) } else { rgb(0xff453a) }));
+            .child(pill(if self.loaded { "Connecté" } else { "Hors ligne" }, if self.loaded { c_success() } else { c_danger() }));
         let health = div()
             .id("home-health")
             .flex()
@@ -1872,9 +2097,9 @@ impl SettingsWindow {
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff0a)))
             .child(div().flex_1().text_size(px(13.0)).child(if down > 0 { format!("{down} service(s) en erreur") } else if warn > 0 { format!("{warn} point(s) à vérifier") } else { "Tout fonctionne".to_string() }))
-            .child(pill(&format!("{ok} ok"), rgb(0x30d158)))
-            .when(warn > 0, |d| d.child(pill(&format!("{warn} à vérifier"), rgb(0xff9f0a))))
-            .when(down > 0, |d| d.child(pill(&format!("{down} en erreur"), rgb(0xff453a))))
+            .child(pill(&format!("{ok} ok"), c_success()))
+            .when(warn > 0, |d| d.child(pill(&format!("{warn} à vérifier"), c_warning())))
+            .when(down > 0, |d| d.child(pill(&format!("{down} en erreur"), c_danger())))
             .child(div().text_size(px(12.0)).text_color(c_muted()).child("Alfred Medic ›"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Medic;
@@ -1927,7 +2152,9 @@ impl SettingsWindow {
         let s = self.draft.clone();
         let adv = vec![self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx)];
         let adv = self.advanced("voice", adv, cx);
+        let print = self.voice_print_group(cx);
         vec![
+            print,
             group(Some("Voix d'Alfred"), vec![
                 self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé ElevenLabs", window, cx),
                 self.text_row("voice", "Voix", "Identifiant de la voix ElevenLabs.", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
@@ -1945,7 +2172,9 @@ impl SettingsWindow {
 
     fn phone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
+        let number = self.phone_number_group(window, cx);
         vec![
+            number,
             group(Some("Linphone"), vec![
                 self.text_row("lin", "Compte appelé", "Exemple : pseudo@sip.linphone.org.", s.phone.linphone_to.clone(), |s, v| s.phone.linphone_to = v, window, cx),
                 self.stepper_row("ring", "Sonnerie", "Avant de passer à la ligne OVH.", s.phone.ring_seconds as f64, 10.0, 120.0, 5.0, " s", |s, v| s.phone.ring_seconds = v as u32, cx),
@@ -1962,6 +2191,9 @@ impl SettingsWindow {
                 self.text_row("debrief", "Débrief quotidien", "HH:MM. Vide pour le désactiver.", s.phone.debrief_time.clone(), |s, v| s.phone.debrief_time = v, window, cx),
                 self.stepper_row("maxmin", "Durée maximale", "", s.phone.max_minutes as f64, 1.0, 60.0, 1.0, " min", |s, v| s.phone.max_minutes = v as u32, cx),
             ], Some("Alfred ne dit rien de personnel avant d'avoir entendu la phrase secrète.")),
+            group(Some("Par écrit"), vec![
+                self.text_row("imsg", "iMessage et SMS", "Votre numéro ou adresse Apple : Alfred vous répond dans Messages, en SMS si vous lui écrivez en SMS. Demande l'accès complet au disque pour le noyau (akastand).", s.text.imessage_from.clone(), |s, v| s.text.imessage_from = v.trim().to_string(), window, cx),
+            ], Some("Phrase secrète d'abord, comme au téléphone. En votre absence, une décision qui vous attend vous est signalée ici.")),
             group(Some("Absence"), vec![
                 self.stepper_row("away", "Absent après", "Sans activité sur aucun de vos appareils, Alfred appelle au lieu de parler.", s.general.away_after_min as f64, 1.0, 240.0, 1.0, " min", |s, v| s.general.away_after_min = v as u32, cx),
             ], None),
@@ -2336,6 +2568,7 @@ impl SettingsWindow {
                 self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions de la journée partent chez ce fournisseur." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
                 row("Vigile (tri des mails, de la banque…)", "Toujours local : il lit tout ce qui arrive. Modèle Ollama dans « Cerveau ».", div().text_size(px(12.0)).text_color(c_muted()).child(s.brain.vigile_model.clone())),
                 self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
+                self.stepper_row("m-budget", "Plafond mensuel", "Au-delà, les veilles s'arrêtent jusqu'au mois suivant ; les conversations continuent. 0 = aucun. Coûts dans Alfred Medic.", s.brain.monthly_budget_usd, 0.0, 500.0, 5.0, " $", |s, v| s.brain.monthly_budget_usd = v, cx),
             ], None),
             group(Some("Écoute et voix"), vec![
                 self.segmented_row("m-stt", "Transcription sur l'appareil", if s.voice.stt_device == "scribe" { "⚠ Scribe : après « Alfred », votre phrase part chez ElevenLabs (via le noyau, sans conservation)." } else { "« Auto » : grand modèle avec accélération graphique, plus petit sinon. Votre voix ne quitte pas l'appareil." }, &[("auto", "Auto"), ("turbo", "Grand"), ("small", "Petit"), ("scribe", "Scribe")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
@@ -2556,13 +2789,22 @@ impl SettingsWindow {
         ]
     }
 
-    fn privacy(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn privacy(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
+        // identifiants de sites pour le navigateur d'Alfred : une paire de secrets par site
+        let mut sites = vec![self.text_row("sites", "Sites", "Séparés par des virgules, ex. impots.gouv.fr, ameli.fr.", s.browser.sites.join(", "), |s, v| {
+            s.browser.sites = v.split(',').map(|x| x.trim().trim_start_matches("https://").trim_start_matches("www.").trim_end_matches('/').to_lowercase()).filter(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_alphanumeric() || ".-".contains(c))).collect();
+        }, window, cx)];
+        for site in &s.browser.sites {
+            sites.push(self.secret_row(format!("site:{site}:login"), &format!("{site} : identifiant"), window, cx));
+            sites.push(self.secret_row(format!("site:{site}:password"), &format!("{site} : mot de passe"), window, cx));
+        }
         let pol = if s.brain.sensitive_policy == SensitivePolicy::Anonymize { "anonymize" } else { "ask" };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
                 self.segmented_row("policy", "Politique", "Mails, banque et outils sensibles.", &[("ask", "Demander"), ("anonymize", "Pseudonymiser")], pol, |s, v| s.brain.sensitive_policy = if v == "anonymize" { SensitivePolicy::Anonymize } else { SensitivePolicy::Ask }, cx),
             ], Some("« Demander » bloque l'envoi jusqu'à votre accord. « Pseudonymiser » remplace noms, adresses et numéros en local avant l'envoi.")),
+            group(Some("Identifiants de sites"), sites, Some("Pour le navigateur d'Alfred : le noyau les remplit lui-même sur ce site seulement ; le modèle ne les voit jamais. ⚠️ Pas de carte bancaire.")),
             div()
                 .id("to-map")
                 .flex()
@@ -2604,9 +2846,9 @@ fn pill(text: &str, color: Rgba) -> AnyElement {
 /// Ligne d'Alfred Medic : pastille d'état, nom, lieu, latence, détail.
 fn health_row(name: &str, place: &str, health: Health, latency: Option<u32>, detail: &str, cloud: Option<bool>) -> AnyElement {
     let color = match health {
-        Health::Ok => rgb(0x30d158),
-        Health::Warn => rgb(0xff9f0a),
-        Health::Down => rgb(0xff453a),
+        Health::Ok => c_success(),
+        Health::Warn => c_warning(),
+        Health::Down => c_danger(),
         Health::Off => rgb(0x8e8e93),
     };
     let mut caption = String::new();
@@ -2653,10 +2895,10 @@ fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
         .w_full()
         .flex()
         .items_center()
-        .gap(px(16.0))
-        .px(px(14.0))
-        .min_h(px(44.0))
-        .py(px(10.0))
+        .gap(px(ds::S4))
+        .px(px(ds::S4))
+        .min_h(px(52.0))
+        .py(px(ds::S3))
         .child(
             div()
                 .flex_1()
@@ -2664,8 +2906,8 @@ fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().text_size(px(13.0)).child(title.to_string()))
-                .when(!caption.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child(caption.to_string()))),
+                .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
+                .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string()))),
         )
         .child(div().flex_none().max_w(px(320.0)).child(control))
         .into_any_element()
@@ -2676,78 +2918,78 @@ fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&str>) -> An
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .when_some(title, |d, t| d.child(div().px(px(4.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(t.to_string())))
+        .gap(px(ds::S2))
+        .when_some(title, |d, t| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_uppercase())))
         .child(
-            div()
+            ds::components::panel(ds::RADIUS_CARD, &P)
                 .flex()
                 .flex_col()
-                .rounded(px(10.0))
-                .bg(c_card())
-                .border(px(0.5))
-                .border_color(rgba(0xffffff0f))
+                .overflow_hidden()
                 .children(rows.into_iter().enumerate().map(move |(i, r)| {
-                    div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r)
+                    div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)
                 })),
         )
-        .when_some(footer, |d, f| d.child(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(f.to_string())))
+        .when_some(footer, |d, f| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
 }
 
-/// Interrupteur macOS.
+/// Interrupteur du design system.
 fn toggle(id: impl Into<ElementId>, on: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if on { c_accent() } else { rgba(0xffffff29) })
-        .flex()
-        .when(on, |d| d.justify_end())
-        .cursor_pointer()
-        .child(div().size(px(18.0)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
+    ds::components::toggle(id, if on { 1.0 } else { 0.0 }, &P)
 }
 
 fn radio(on: bool) -> impl IntoElement {
-    div()
-        .size(px(16.0))
-        .rounded_full()
+    ds::components::radio_dot(on, &P).size(px(18.0))
+}
+
+/// Petit bouton des lignes de réglage : même matière que les boutons du design system, en plus compact (32 px).
+fn small_button(id: impl Into<ElementId>, label: &str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let base = div()
+        .id(id)
+        .relative()
+        .h(px(32.0))
+        .px(px(ds::S4 - 2.0))
         .flex()
         .items_center()
         .justify_center()
-        .when(on, |d| d.bg(c_accent()).child(div().size(px(6.0)).rounded_full().bg(rgb(0xffffff))))
-        .when(!on, |d| d.border(px(1.0)).border_color(rgba(0xffffff40)))
-}
-
-fn small_button(id: impl Into<ElementId>, label: &str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .h(px(24.0))
-        .px(px(12.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .text_size(px(12.0))
+        .rounded(px(8.0))
+        .border(px(ds::BORDER))
+        .text_size(px(ds::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
-        .bg(if primary { c_accent() } else { c_control() })
-        .hover(move |s| s.bg(if primary { rgb(0x3395ff) } else { rgba(0xffffff2e) }))
         .cursor_pointer()
-        .child(label.to_string())
+        .child(label.to_string());
+    if primary {
+        let (hover, hover_border, pressed) = (P.button_fill(true), P.button_border_hover, P.button_fill_pressed());
+        base.bg(P.button_fill(false))
+            .border_color(P.button_border)
+            .shadow(vec![ds::components::inner_highlight(P.button_bevel)])
+            .text_color(P.on_accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(move |s| s.bg(hover).border_color(hover_border))
+            .active(move |s| s.top(px(1.0)).bg(pressed))
+    } else {
+        let (hover, hover_border) = (P.secondary_hover, P.line_strong);
+        base.bg(P.secondary_fill)
+            .border_color(P.secondary_border)
+            .shadow(vec![ds::components::inner_highlight(P.secondary_bevel)])
+            .text_color(P.secondary_text)
+            .hover(move |s| s.bg(hover).border_color(hover_border))
+            .active(|s| s.top(px(1.0)).opacity(0.85))
+    }
 }
 
 fn step_button(id: impl Into<ElementId>, label: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .w(px(26.0))
+        .w(px(30.0))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(14.0))
+        .text_size(px(15.0))
         .text_color(c_muted())
-        .rounded(px(6.0))
-        .hover(|s| s.bg(rgba(0xffffff1a)).text_color(c_text()))
+        .rounded(px(7.0))
+        .hover(|s| s.bg(P.secondary_hover).text_color(c_text()))
         .cursor_pointer()
         .child(label)
 }
@@ -2757,27 +2999,30 @@ impl Render for SettingsWindow {
         let query = self.search.read(cx).value().to_lowercase();
         let page = self.page;
         let sidebar = div()
-            .w(px(220.0))
+            .w(px(236.0))
             .h_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .pt(px(48.0))
-            .px(px(10.0))
+            .pt(px(52.0))
+            .px(px(ds::S3))
             .bg(c_sidebar())
-            .border_r(px(0.5))
-            .border_color(rgba(0x00000066))
+            .border_r(px(ds::HAIRLINE))
+            .border_color(P.line)
             .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
-            .children(Page::SECTIONS.iter().filter_map(|(title, pages)| {
-                let shown: Vec<Page> = pages.iter().copied().filter(|p| matches_query(*p, &query)).collect();
-                (!shown.is_empty()).then_some((title, shown))
-            }).flat_map(|(title, shown)| {
-                std::iter::once(div().pt(px(10.0)).pb(px(3.0)).px(px(8.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c_faint()).child(title.to_string()).into_any_element())
-                    .chain(shown.into_iter().map(|p| self.nav_item(p, page, cx)))
-                    .collect::<Vec<_>>()
+            .children(Page::MAIN.into_iter().filter(|p| matches_query(*p, &query) || (*p == Page::Advanced && !query.is_empty() && Page::ADVANCED.iter().any(|a| matches_query(*a, &query)))).flat_map(|p| {
+                let mut items = vec![self.nav_item(p, page, cx)];
+                // pages techniques : sous « Avancé », seulement quand on y est ou qu'une recherche les vise
+                if p == Page::Advanced && (page == Page::Advanced || page.is_advanced() || !query.is_empty()) {
+                    items.extend(Page::ADVANCED.into_iter().filter(|a| matches_query(*a, &query)).map(|a| div().pl(px(ds::S4)).child(self.nav_item(a, page, cx)).into_any_element()));
+                }
+                items
             }));
 
         let groups = match page {
+            Page::Account => self.account_page(window, cx),
+            Page::Mail => self.mail_page(cx),
+            Page::Advanced => self.advanced_page(cx),
             Page::Home => self.home(cx),
             Page::General => self.general(window, cx),
             Page::Brain => self.brain(window, cx),
@@ -2787,13 +3032,13 @@ impl Render for SettingsWindow {
             Page::Phone => self.phone(window, cx),
             Page::Memory => self.memory(cx),
             Page::Reminders => self.reminders_page(cx),
-            Page::Privacy => self.privacy(cx),
+            Page::Privacy => self.privacy(window, cx),
             Page::Models => self.models(cx),
             Page::Map => self.map(cx),
             Page::Devices => self.devices_page(window, cx),
             Page::Medic => self.medic_page(cx),
         };
-        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home) { groups } else { vec![loading("Connexion au noyau…")] };
+        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home | Page::Account | Page::Mail | Page::Advanced) { groups } else { vec![loading("Connexion au noyau…")] };
         // « ✓ Enregistré » quelques secondes après chaque modification
         let saved = self.saved_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         if saved && !self.saved_timer {
@@ -2816,21 +3061,20 @@ impl Render for SettingsWindow {
             .flex_col()
             .child(
                 div()
-                    .h(px(52.0))
+                    .h(px(76.0))
                     .flex()
-                    .items_center()
-                    .px(px(28.0))
-                    .border_b(px(0.5))
-                    .border_color(c_sep())
-                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
-                    .when(saved, |d| d.child(div().text_size(px(12.0)).text_color(rgb(0x30d158)).child("✓ Enregistré"))),
+                    .items_end()
+                    .pb(px(ds::S3))
+                    .px(px(ds::S8))
+                    .child(div().flex_1().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
             )
             .child(
                 div()
                     .id("content")
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(div().w_full().flex().flex_col().gap(px(22.0)).px(px(28.0)).pt(px(22.0)).pb(px(90.0)).max_w(px(700.0)).children(groups)),
+                    .child(div().w_full().flex().flex_col().gap(px(ds::S6)).px(px(ds::S8)).pt(px(ds::S4)).pb(px(90.0)).max_w(px(760.0)).children(groups)),
             )
             .when_some(toast, |d, (msg, err)| {
                 d.child(
@@ -2854,9 +3098,9 @@ impl Render for SettingsWindow {
                         .py(px(12.0))
                         .border_t(px(0.5))
                         .border_color(c_sep())
-                        .bg(rgb(0x252527))
+                        .bg(alpha(rgb(0x14141a), 0.92))
                         .when(dirty, |d| {
-                            d.child(div().size(px(8.0)).rounded_full().bg(rgb(0xff9f0a)))
+                            d.child(div().size(px(8.0)).rounded_full().bg(c_warning()))
                                 .child(div().flex_1().text_size(px(13.0)).child("Modifications non enregistrées"))
                                 .child(small_button("discard", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.discard();
@@ -2883,7 +3127,22 @@ impl Render for SettingsWindow {
         if self.dialog.is_some() && dialog.is_none() {
             self.close_dialog(true); // l'élément a été retiré
         }
-        div().relative().size_full().flex().font_family(FONT).text_color(c_text()).bg(c_window()).child(sidebar).child(content).when_some(dialog, |d, dl| d.child(dl))
+        if !self.dark_applied {
+            // la matière du design system est pensée en sombre : la fenêtre (et son flou natif) le suit
+            crate::native::set_appearance(window, Some(true));
+            self.dark_applied = true;
+        }
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .font_family(FONT)
+            .text_color(c_text())
+            .bg(c_window())
+            .child(self.aurora.clone())
+            .child(sidebar)
+            .child(content)
+            .when_some(dialog, |d, dl| d.child(dl))
     }
 }
 
@@ -2897,4 +3156,10 @@ pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalCheck
         ..Default::default()
     };
     gpui_kit::open_window(opts, cx, move |window, cx| cx.new(|cx| SettingsWindow::new(remote, events, local, window, cx))).ok()
+}
+
+/// « 2027-05-28 » → « 28/05/2027 ».
+fn fr_date(iso: &str) -> String {
+    let p: Vec<&str> = iso.split('-').collect();
+    if p.len() == 3 { format!("{}/{}/{}", p[2], p[1], p[0]) } else { iso.to_string() }
 }

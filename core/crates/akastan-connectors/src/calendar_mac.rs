@@ -1,6 +1,6 @@
 //! Agenda du Mac (EventKit) : tous les calendriers configurés sur la machine (iCloud, Google, Exchange…), sans
 //! adresse secrète ni réseau. Autorisation demandée une fois par macOS (« Akastan souhaite accéder à votre
-//! calendrier »). Lecture seule.
+//! calendrier »). Lecture, et ajout d'un événement quand Monsieur le demande (sans carte).
 
 use chrono::{DateTime, Utc};
 
@@ -47,6 +47,31 @@ mod imp {
         Utc.timestamp_opt(secs.floor() as i64, 0).single().unwrap_or_else(Utc::now)
     }
 
+    /// Ajoute un événement au calendrier par défaut ; renvoie son identifiant EventKit.
+    pub fn add(title: &str, start: DateTime<Utc>, end: DateTime<Utc>, all_day: bool, notes: &str) -> Result<String> {
+        use objc2_event_kit::{EKEvent, EKSpan};
+        use objc2_foundation::NSString;
+        if !authorized() {
+            return Err(Error::Denied("accès à l'agenda du Mac non accordé (Réglages Système > Confidentialité > Calendriers)".into()));
+        }
+        // SAFETY : objets EventKit créés et utilisés sur ce fil uniquement.
+        unsafe {
+            let store = EKEventStore::new();
+            let cal = store.defaultCalendarForNewEvents().ok_or(Error::Missing("calendrier par défaut"))?;
+            let ev = EKEvent::eventWithEventStore(&store);
+            ev.setTitle(Some(&NSString::from_str(title)));
+            ev.setStartDate(Some(&NSDate::dateWithTimeIntervalSince1970(start.timestamp() as f64)));
+            ev.setEndDate(Some(&NSDate::dateWithTimeIntervalSince1970(end.timestamp() as f64)));
+            ev.setAllDay(all_day);
+            if !notes.is_empty() {
+                ev.setNotes(Some(&NSString::from_str(notes)));
+            }
+            ev.setCalendar(Some(&cal));
+            store.saveEvent_span_commit_error(&ev, EKSpan::ThisEvent, true).map_err(|e| Error::Remote(e.localizedDescription().to_string()))?;
+            Ok(ev.calendarItemIdentifier().to_string())
+        }
+    }
+
     pub fn events(start: DateTime<Utc>, end: DateTime<Utc>, exclude: &[String]) -> Result<Vec<CalEvent>> {
         if !authorized() {
             return Err(Error::Denied("accès à l'agenda du Mac non accordé".into()));
@@ -76,6 +101,7 @@ mod imp {
                     busy: ev.availability() != EKEventAvailability::Free,
                     attendees: ev.attendees().map(|a| a.iter().map(|p| p.URL().absoluteString().map(|s| s.to_string()).unwrap_or_default().trim_start_matches("mailto:").to_lowercase()).collect()).unwrap_or_default(),
                     calendar,
+                    recurring: ev.hasRecurrenceRules(),
                 });
             }
             out.sort_by_key(|e| e.start);
@@ -96,6 +122,9 @@ mod imp {
     pub fn events(_: DateTime<Utc>, _: DateTime<Utc>, _: &[String]) -> Result<Vec<CalEvent>> {
         Err(Error::Missing("agenda du Mac (macOS uniquement)"))
     }
+    pub fn add(_: &str, _: DateTime<Utc>, _: DateTime<Utc>, _: bool, _: &str) -> Result<String> {
+        Err(Error::Missing("agenda du Mac (macOS uniquement)"))
+    }
 }
 
 pub use imp::{authorized, request};
@@ -109,5 +138,14 @@ impl MacSource {
     pub async fn events(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<CalEvent>> {
         let ex = self.exclude.clone();
         tokio::task::spawn_blocking(move || imp::events(start, end, &ex)).await.map_err(|e| Error::Remote(e.to_string()))?
+    }
+
+    pub async fn add(&self, title: &str, start: DateTime<Utc>, end: DateTime<Utc>, all_day: bool, notes: &str) -> Result<String> {
+        let (t, n): (String, String) = (title.chars().take(200).collect(), notes.chars().take(2000).collect());
+        // pas encore autorisé : la fenêtre de macOS s'ouvre maintenant, plutôt qu'un renvoi vers les réglages
+        if !imp::authorized() && !imp::request().await {
+            return Err(Error::Denied("Monsieur a refusé l'accès à l'agenda (Réglages Système > Confidentialité > Calendriers pour revenir dessus)".into()));
+        }
+        tokio::task::spawn_blocking(move || imp::add(&t, start, end, all_day, &n)).await.map_err(|e| Error::Remote(e.to_string()))?
     }
 }

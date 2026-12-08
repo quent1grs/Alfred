@@ -188,7 +188,10 @@ impl Device {
                 }
             };
             let t0 = Instant::now();
-            match transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone())).await {
+            // une tentative bloquée (réveil de veille, réseau qui change) ne doit pas figer la reconnexion
+            let attempt = tokio::time::timeout(Duration::from_secs(10), transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone()))).await;
+            let attempt = attempt.unwrap_or_else(|_| Err(akastan_link::transport::LinkError::Io("délai de connexion dépassé".into())));
+            match attempt {
                 Ok((_endpoint, conn)) => {
                     backoff = Duration::from_secs(1);
                     local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), cfg.core.clone());
@@ -261,8 +264,12 @@ impl Device {
             if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                 apply_listening(&settings, &flags);
             }
+            refresh_map_key(&remote).await;
         });
         tracing::info!("liaison avec le noyau établie");
+        let eyes = tokio::spawn(eyes(self.remote.clone(), self.conversation.subscribe()));
+        // mode apprentissage en cours : drapeau d'arrêt du relevé
+        let mut learning: Option<Arc<AtomicBool>> = None;
         loop {
             match transport::recv::<ToClient>(&mut recv).await {
                 Ok(Some(ToClient::Hud(cmd))) => {
@@ -279,8 +286,41 @@ impl Device {
                 Ok(Some(ToClient::Reply { id, result })) => {
                     if let Ok(Response::Settings { settings, .. }) = &result {
                         apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone()));
+                        // clé MapTiler peut-être ajoutée ou retirée dans les réglages
+                        let remote = self.remote.clone();
+                        tokio::spawn(async move { refresh_map_key(&remote).await });
                     }
                     self.remote.resolve(id, result);
+                }
+                Ok(Some(ToClient::Learn { on })) => {
+                    // déjà en train de relever : rien à faire (le noyau le redit chaque minute pendant la période)
+                    if on && learning.as_ref().is_some_and(|l| !l.load(Ordering::Relaxed)) {
+                        continue;
+                    }
+                    if let Some(old) = learning.take() {
+                        old.store(true, Ordering::Relaxed);
+                    }
+                    if on {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        learning = Some(stop.clone());
+                        let remote = self.remote.clone();
+                        tokio::task::spawn_blocking(move || crate::learn::record(stop, |steps| {
+                            remote.send(ToCore::Learned { steps });
+                        }));
+                    }
+                }
+                Ok(Some(ToClient::Act { id, app, geste, cible, texte })) => {
+                    // geste d'Alfred dans une app (savoir-faire refait, déjà validé par le noyau)
+                    let remote = self.remote.clone();
+                    tokio::task::spawn_blocking(move || remote.send(ToCore::Acted { id, result: crate::learn::act(&app, &geste, &cible, &texte) }));
+                }
+                Ok(Some(ToClient::ReadScreen { id })) => {
+                    // lecture complète (texte du PDF compris), à la demande d'Alfred
+                    let remote = self.remote.clone();
+                    tokio::task::spawn_blocking(move || remote.send(ToCore::Screen { id, context: crate::screen_read::read() }));
+                }
+                Ok(Some(ToClient::HudLayout { id })) => {
+                    self.remote.send(ToCore::Screen { id, context: Ok(akastan_ui::layout::report()) });
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -294,6 +334,10 @@ impl Device {
             }
         }
         writer.abort();
+        eyes.abort();
+        if let Some(l) = learning {
+            l.store(true, Ordering::Relaxed);
+        }
         if let Some(v) = voice {
             v.abort();
         }
@@ -370,9 +414,11 @@ impl Device {
                 }
             }
         });
+        let kws = akastan_voice::models::kws().await;
         let ears = Ears {
             vad,
             wake,
+            kws: kws.clone(),
             stt_path,
             stt: std::sync::Mutex::new(Some(stt)),
             unload_idle: self.unload_idle.clone(),
@@ -383,6 +429,7 @@ impl Device {
             wake_word: self.wake_word.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
+        local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });
         if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
             local_check(&self.local, "Micro", Health::Down, None, e.to_string());
         }
@@ -390,6 +437,13 @@ impl Device {
 }
 
 type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>, Arc<AtomicBool>);
+
+/// Clé MapTiler du noyau : la carte du HUD passe en sombre avec elle, en OpenStreetMap standard sans elle.
+async fn refresh_map_key(remote: &Remote) {
+    if let Ok(Response::MapKey { key }) = remote.call(Request::MapKey).await {
+        akastan_ui::tiles::set_maptiler_key(key);
+    }
+}
 
 fn apply_listening(s: &Settings, f: &Flags) {
     f.0.store(s.voice.local_barge_in, Ordering::Relaxed);
@@ -415,6 +469,37 @@ pub fn mouth() -> Option<Arc<Mouth>> {
         Err(e) => {
             tracing::warn!(erreur = %e, "haut-parleur");
             None
+        }
+    }
+}
+
+/// Pendant qu'Alfred est éveillé (conversation en cours), un coup d'œil toutes les 2 s sur ce que Monsieur
+/// regarde, envoyé au noyau quand il change (et toutes les 10 s pour rester frais). Rien quand Alfred dort.
+async fn eyes(remote: Remote, mut awake: watch::Receiver<bool>) {
+    let mut asked = false;
+    loop {
+        if awake.wait_for(|a| *a).await.is_err() {
+            return;
+        }
+        if !asked {
+            asked = true;
+            // fenêtre de macOS « autoriser Akastan à contrôler cet ordinateur », une fois par lancement si besoin
+            tokio::task::spawn_blocking(crate::screen_read::ask_accessibility);
+        }
+        let mut last = serde_json::Value::Null;
+        let mut sent = std::time::Instant::now() - std::time::Duration::from_secs(60);
+        while *awake.borrow() {
+            if let Ok(Ok(v)) = tokio::task::spawn_blocking(crate::screen_read::glance).await
+                && (v != last || sent.elapsed() > std::time::Duration::from_secs(10))
+            {
+                remote.send(ToCore::Screen { id: 0, context: Ok(v.clone()) });
+                last = v;
+                sent = std::time::Instant::now();
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                _ = awake.changed() => {}
+            }
         }
     }
 }

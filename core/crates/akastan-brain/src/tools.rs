@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
 use akastan_core::llm::ToolSpec;
 use serde_json::Value;
@@ -56,17 +56,61 @@ impl Tool {
     }
 }
 
+/// Un appel en cours ; relâché même si l'appel est annulé en route.
+struct Busy {
+    running: Arc<AtomicUsize>,
+    since: Arc<AtomicI64>,
+}
+
+impl Busy {
+    fn start(running: &Arc<AtomicUsize>, since: &Arc<AtomicI64>) -> Self {
+        if running.fetch_add(1, Ordering::Relaxed) == 0 {
+            since.store(now_ms(), Ordering::Relaxed);
+        }
+        Self { running: running.clone(), since: since.clone() }
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if self.running.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.since.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+}
+
 /// Ensemble d'outils d'une conversation, avec son état de contamination.
 #[derive(Clone, Default)]
 pub struct ToolBox {
     tools: Arc<BTreeMap<String, Tool>>,
     tainted: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
+    /// Appels en cours, et depuis quand (ms depuis l'époque Unix, 0 : aucun) : pour l'accusé de réception à voix
+    /// haute quand un outil prend du temps.
+    running: Arc<AtomicUsize>,
+    busy_since: Arc<AtomicI64>,
 }
 
 impl ToolBox {
     pub fn new(tools: Vec<Tool>) -> Self {
         Self { tools: Arc::new(tools.into_iter().map(|t| (t.spec.name.clone(), t)).collect()), ..Default::default() }
+    }
+
+    /// La même boîte (même état de contamination) avec un outil de plus.
+    pub fn with(&self, tool: Tool) -> Self {
+        let mut map = (*self.tools).clone();
+        map.insert(tool.spec.name.clone(), tool);
+        Self { tools: Arc::new(map), ..self.clone() }
+    }
+
+    /// Depuis combien de millisecondes au moins un outil travaille (`None` : aucun).
+    pub fn busy_ms(&self) -> Option<i64> {
+        let since = self.busy_since.load(Ordering::Relaxed);
+        (since > 0).then(|| now_ms() - since)
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {
@@ -94,6 +138,7 @@ impl ToolBox {
         };
         let args = if args.is_object() { args } else { Value::Object(Default::default()) };
         tracing::info!(outil = name, "appel d'outil");
+        let _busy = Busy::start(&self.running, &self.busy_since);
         let out = (tool.run)(args, CallCtx { tainted: self.tainted() }).await;
         if tool.taints {
             self.taint();
@@ -109,6 +154,26 @@ impl ToolBox {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn busy_while_a_tool_runs_and_added_tool_shares_taint() {
+        let slow = Tool::new("lent", "", json!({}), |_, _| async {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            json!({})
+        });
+        let b = ToolBox::new(vec![slow]);
+        assert!(b.busy_ms().is_none());
+        let b2 = b.clone();
+        let h = tokio::spawn(async move { b2.call("lent", json!({})).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(b.busy_ms().is_some());
+        h.await.unwrap();
+        assert!(b.busy_ms().is_none());
+        let more = b.with(Tool::new("autre", "", json!({}), |_, _| async { json!({}) }).tainting());
+        more.call("autre", json!({})).await;
+        assert!(b.tainted());
+        assert_eq!(more.specs().len(), 2);
+    }
 
     #[tokio::test]
     async fn taint_propagates() {

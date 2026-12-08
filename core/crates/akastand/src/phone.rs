@@ -20,11 +20,13 @@ pub struct Phone {
     db: Db,
     busy: Mutex<()>,
     engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
+    /// Réveille les boucles du briefing et du débrief quand une heure change.
+    pub schedule_changed: tokio::sync::Notify,
 }
 
 impl Phone {
     pub fn new(settings: Arc<RwLock<Settings>>, vault: Vault, db: Db) -> Self {
-        Self { settings, vault, db, busy: Mutex::new(()), engine: std::sync::OnceLock::new() }
+        Self { settings, vault, db, busy: Mutex::new(()), engine: std::sync::OnceLock::new(), schedule_changed: tokio::sync::Notify::new() }
     }
 
     /// Lignes configurées, dans l'ordre d'essai.
@@ -81,26 +83,166 @@ impl Phone {
         &self.db
     }
 
-    /// Débrief quotidien à l'heure choisie, uniquement si Monsieur n'est pas à la maison.
+    /// Débrief quotidien à l'heure choisie : à la maison, Alfred le dit à voix haute ; ailleurs, il appelle.
+    /// « Ne pas déranger » le fait taire à la maison (il reste dans le fil).
     pub async fn debrief_loop(self: Arc<Self>, engine: Arc<Engine>) {
         loop {
             let (time, tz) = {
                 let s = self.settings.read().await;
                 (s.phone.debrief_time.clone(), s.tz())
             };
-            if time.is_empty() {
-                tokio::time::sleep(Duration::from_secs(3600)).await;
+            let at = if time.is_empty() { None } else { next_daily(&time, tz, Utc::now()).ok() };
+            let wait = at.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.schedule_changed.notified() => continue,
+            }
+            let Some(at) = at else { continue };
+            let now = Utc::now();
+            if now < at {
+                continue; // réveil d'attente (au plus une heure) : on recalcule
+            }
+            if now - at > chrono::Duration::minutes(90) {
+                tracing::info!("débrief de {time} manqué (Mac en veille ?), sauté");
                 continue;
             }
-            let Ok(at) = next_daily(&time, tz, Utc::now()) else { return };
-            tokio::time::sleep((at - Utc::now()).to_std().unwrap_or_default()).await;
-            if engine.presence.is_home() {
-                continue; // à la maison, rien ne sonne
-            }
             let snapshot = engine.snapshot().await;
-            let mut a = Alert::new(format!("debrief:{}", at.date_naive()), akastan_core::domain::Level::Call, "debrief", "Débrief du jour", snapshot.to_string());
+            if engine.presence.is_home() {
+                if self.settings.read().await.alarms.silenced(now) {
+                    continue;
+                }
+                if let Some(h) = engine.home.lock().await.as_ref() {
+                    let context = format!(
+                        "[Note d'Akastan] C'est l'heure du débrief du jour ({time}). Fais-le en quelques phrases : agenda de demain, ce qui reste à faire, mails importants, banque si une anomalie. Données : {}",
+                        snapshot.to_string().chars().take(6000).collect::<String>()
+                    );
+                    let _ = h.send(akastan_voice::home::HomeCommand::Announce { text: "Monsieur, votre débrief du jour.".into(), context });
+                }
+                continue;
+            }
+            let mut a = Alert::new(format!("debrief:{}", at.date_naive()), akastan_core::domain::Level::Urgent, "debrief", "Débrief du jour", snapshot.to_string());
             a.reason = "débrief quotidien".into();
             self.alert(a).await;
         }
     }
+}
+
+/// « Fais-moi le débrief à 19 h 30 », « le briefing à 7 h » : règle (ou supprime) l'heure du débrief du soir ou du
+/// briefing du matin, dans les réglages.
+pub fn schedule_action(phone: Arc<Phone>, settings_path: std::path::PathBuf) -> akastan_core::actions::ActionSpec {
+    use akastan_core::error::Error;
+    use serde_json::{Value, json};
+    akastan_core::actions::ActionSpec::new(
+        "horaire.programmer",
+        "Régler l'heure du débrief quotidien (le soir : dit à voix haute à la maison, par téléphone ailleurs) ou du briefing du matin (à la maison) quand Monsieur la donne. heure vide : arrêté. Ne crée ni veille ni rappel pour ça.",
+        json!({"type": "object", "required": ["quoi", "heure"], "properties": {
+            "quoi": {"type": "string", "enum": ["debrief", "briefing"]},
+            "heure": {"type": "string", "description": "HH:MM (heure de Monsieur), ou vide pour arrêter"}
+        }}),
+        move |p: Value| {
+            let (phone, path) = (phone.clone(), settings_path.clone());
+            async move {
+                let quoi = if p["quoi"].as_str() == Some("briefing") { "briefing" } else { "debrief" };
+                let heure = normalize_hhmm(p["heure"].as_str().unwrap_or_default());
+                // fichier relu : une modification faite dans la fenêtre des réglages n'est pas écrasée
+                let mut s = Settings::load(&path).map_err(|e| Error::Other(e.to_string()))?;
+                if !heure.is_empty() {
+                    next_daily(&heure, s.tz(), Utc::now()).map_err(|_| Error::InvalidParams(format!("heure invalide : {heure} (HH:MM)")))?;
+                }
+                if quoi == "briefing" {
+                    s.general.briefing_time = heure.clone();
+                } else {
+                    s.phone.debrief_time = heure.clone();
+                }
+                s.save(&path).map_err(|e| Error::Other(e.to_string()))?;
+                *phone.settings.write().await = s;
+                phone.schedule_changed.notify_waiters();
+                // une veille qui faisait office de débrief ou de briefing ferait doublon : retirée
+                let mut retirees = Vec::new();
+                if let Some(engine) = phone.engine() {
+                    let keys: &[&str] = if quoi == "briefing" { &["briefing"] } else { &["débrief", "debrief"] };
+                    for w in engine.watches.list().await.unwrap_or_default() {
+                        let i = w.instruction.to_lowercase();
+                        if keys.iter().any(|k| i.contains(k)) && engine.watches.remove(&w.id).await.unwrap_or(false) {
+                            retirees.push(w.instruction.chars().take(80).collect::<String>());
+                        }
+                    }
+                }
+                let quand = if heure.is_empty() { "arrêté".to_string() } else { format!("chaque jour à {heure}") };
+                Ok(json!({"ok": true, quoi: quand, "veilles_remplacees": retirees, "a_dire": "Confirme en quelques mots, sans répéter la règle."}))
+            }
+        },
+    )
+    .autonomous()
+}
+
+/// « 19h30 », « 19 h 30 », « 7h », « 7 » → « 19:30 », « 07:00 » ; vide reste vide.
+fn normalize_hhmm(raw: &str) -> String {
+    let h = raw.trim().to_lowercase().replace('h', ":").replace(' ', "");
+    match h.split_once(':') {
+        Some((a, b)) if !a.is_empty() => format!("{a:0>2}:{:0>2}", if b.is_empty() { "0" } else { b }),
+        _ if h.is_empty() => String::new(),
+        _ => format!("{h:0>2}:00"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hhmm() {
+        assert_eq!(super::normalize_hhmm("19h30"), "19:30");
+        assert_eq!(super::normalize_hhmm("19 h 30"), "19:30");
+        assert_eq!(super::normalize_hhmm("7h"), "07:00");
+        assert_eq!(super::normalize_hhmm("7"), "07:00");
+        assert_eq!(super::normalize_hhmm(" "), "");
+    }
+}
+
+/// « Appelle-moi » : Alfred appelle Monsieur à sa demande, tout de suite ou dans quelques minutes, par les mêmes
+/// lignes que les alertes (Linphone, puis OVH sans réponse). La phrase secrète reste exigée avant tout détail.
+///
+/// Un appel différé vit en mémoire : perdu si le noyau redémarre avant l'heure (pour une heure précise, mieux vaut
+/// un rappel).
+pub fn request_action(phone: Arc<Phone>) -> akastan_core::actions::ActionSpec {
+    use akastan_core::error::Error;
+    use serde_json::{Value, json};
+    akastan_core::actions::ActionSpec::new(
+        "appel.lancer",
+        "Appelle Monsieur au téléphone quand il le demande (« appelle-moi », « rappelle-moi dans 10 minutes »), par Linphone puis son portable. Après ton annonce, termine la conversation : l'appel part quelques secondes plus tard.",
+        json!({"type": "object", "properties": {
+            "dans_minutes": {"type": "integer", "description": "0 (défaut) : tout de suite ; jusqu'à 240"},
+            "motif": {"type": "string", "description": "ce dont Monsieur veut parler, s'il l'a dit"},
+            "ligne": {"type": "string", "enum": ["auto", "linphone", "ovh"], "description": "auto (défaut) : Linphone puis le portable"}
+        }}),
+        move |p: Value| {
+            let phone = phone.clone();
+            async move {
+                let only = match p["ligne"].as_str().unwrap_or("auto") {
+                    "linphone" => Some("linphone"),
+                    "ovh" => Some("ovh"),
+                    _ => None,
+                };
+                let lines = phone.lines().await;
+                if !lines.iter().any(|l| only.is_none_or(|o| l.name == o)) {
+                    return Err(Error::Other("aucune ligne téléphonique configurée (Réglages > Téléphone)".into()));
+                }
+                if phone.busy.try_lock().is_err() {
+                    return Err(Error::Other("un appel est déjà en cours".into()));
+                }
+                let minutes = p["dans_minutes"].as_u64().unwrap_or(0).min(240);
+                let motif: String = p["motif"].as_str().unwrap_or_default().chars().take(500).collect();
+                let mut a = Alert::new(format!("demande:{}", Utc::now().timestamp()), akastan_core::domain::Level::Urgent, crate::call::REQUEST, "Appel demandé", motif);
+                a.reason = "appel demandé par Monsieur".into();
+                a.public_title = Some("l'appel que vous m'avez demandé".into());
+                tokio::spawn(async move {
+                    // quelques secondes : Alfred finit sa phrase et la conversation à la maison se ferme
+                    tokio::time::sleep(Duration::from_secs(if minutes == 0 { 6 } else { minutes * 60 })).await;
+                    phone.alert_on(a, only).await;
+                });
+                let when = if minutes == 0 { "dans quelques secondes".to_string() } else { format!("dans {minutes} min") };
+                Ok(json!({"ok": true, "appel": when, "a_dire": "Annonce l'appel en une phrase, puis termine la conversation."}))
+            }
+        },
+    )
+    .autonomous()
 }

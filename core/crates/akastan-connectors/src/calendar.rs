@@ -1,4 +1,4 @@
-//! Agenda (lecture seule) : rendez-vous à venir et conflits, remontés au Vigile.
+//! Agenda : rendez-vous à venir et conflits, remontés au Vigile ; ajout d'un événement (agenda du Mac) sur accord.
 
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
@@ -30,6 +30,23 @@ pub struct CalEvent {
     /// Autres participants (adresse de Monsieur exclue).
     pub attendees: Vec<String>,
     pub calendar: String,
+    /// Occurrence d'un événement récurrent (cours, point hebdomadaire…).
+    pub recurring: bool,
+}
+
+/// « aujourd'hui à 14 h », « demain à 9 h 30 », « mardi à 14 h », « le 18/12 à 14 h ».
+pub fn when_fr(at: DateTime<Utc>, now: DateTime<Utc>, tz: Tz) -> String {
+    let (l, n) = (at.with_timezone(&tz), now.with_timezone(&tz));
+    let days = (l.date_naive() - n.date_naive()).num_days();
+    const JOURS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+    let day = match days {
+        0 => "aujourd'hui".to_string(),
+        1 => "demain".to_string(),
+        2..=6 => JOURS[chrono::Datelike::weekday(&l).num_days_from_monday() as usize].to_string(),
+        _ => format!("le {}", l.format("%d/%m")),
+    };
+    let hm = if chrono::Timelike::minute(&l) == 0 { l.format("%-H h").to_string() } else { l.format("%-H h %M").to_string() };
+    format!("{day} à {hm}")
 }
 
 /// Paires d'événements occupés qui se chevauchent (journées entières exclues).
@@ -101,12 +118,19 @@ impl Connector for Calendar {
             if !e.attendees.is_empty() {
                 ev = ev.hint("attendees", e.attendees.len());
             }
+            if e.recurring {
+                ev = ev.hint("recurring", true); // le pré-filtre du Vigile le garde PASSIF
+            }
             events.push(ev);
         }
         for (a, b) in conflicts(&items) {
-            let soon = a.start - now < Duration::hours(48);
-            let mut ev = Event::new("calendar", "conflict", format!("{}|{}", a.id, b.id), format!("Conflit : « {} » et « {} »", a.title, b.title))
-                .force(if soon { Level::Notify } else { Level::Dashboard }, "rule:conflit d'agenda");
+            // conflit qui vient d'apparaître : urgent s'il tombe dans les 12 h, au résumé du matin s'il tombe dans les
+            // 48 h, gardé sans bruit au-delà
+            let until = a.start - now;
+            let level = if until < Duration::hours(12) { Level::Urgent } else if until < Duration::hours(48) { Level::Briefing } else { Level::Passive };
+            let title = format!("Conflit d'agenda {} : « {} » et « {} »", when_fr(a.start, now, self.tz), a.title, b.title);
+            let mut ev = Event::new("calendar", "conflict", format!("{}|{}", a.id, b.id), title)
+                .force(level, "rule:conflit d'agenda");
             ev.deadline = Some(a.start);
             ev.public_title = Some("Conflit d'agenda".into());
             events.push(ev);
@@ -143,13 +167,51 @@ impl Connector for Calendar {
                     let tz = me.tz;
                     let items = me.list(s, e.min(s + Duration::days(62))).await?;
                     Ok(json!(items.iter().map(|e| json!({
-                        "titre": e.title, "lieu": e.location, "journee": e.all_day,
+                        "id": e.id, "titre": e.title, "lieu": e.location, "journee": e.all_day, "participants": e.attendees,
                         "debut": e.start.with_timezone(&tz).to_rfc3339(), "fin": e.end.with_timezone(&tz).to_rfc3339(),
                     })).collect::<Vec<_>>()))
                 }
             },
         )
-        .read_only()]
+        .read_only(),
+        {
+            let me = self.clone();
+            ActionSpec::new(
+                "calendar.ajouter",
+                "Ajouter un événement à l'agenda de Monsieur (calendrier par défaut du Mac) : rendez-vous, échéance, date de préavis… Dates ISO 8601 avec fuseau ; journee: true pour une journée entière (fin = début si inconnue).",
+                json!({"type": "object", "required": ["titre", "debut"], "properties": {
+                    "titre": {"type": "string"},
+                    "debut": {"type": "string"},
+                    "fin": {"type": "string", "description": "par défaut : 1 h après le début (journée entière : le même jour)"},
+                    "journee": {"type": "boolean"},
+                    "notes": {"type": "string", "description": "d'où vient l'information (document, mail…), en une phrase"}
+                }}),
+                move |p: Value| {
+                    let me = me.clone();
+                    async move {
+                        let parse = |k: &str| p[k].as_str().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
+                        let Some(start) = parse("debut") else {
+                            return Err(akastan_core::error::Error::InvalidParams("debut : date ISO 8601 attendue".into()));
+                        };
+                        let all_day = p["journee"].as_bool().unwrap_or(false);
+                        let end = parse("fin").filter(|e| *e >= start).unwrap_or(start + if all_day { Duration::days(1) } else { Duration::hours(1) });
+                        let Source::Mac(m) = &me.source else {
+                            return Err(akastan_core::error::Error::Other("ajout possible seulement avec l'agenda du Mac (Réglages > Connecteurs > Agenda)".into()));
+                        };
+                        let title = p["titre"].as_str().unwrap_or_default().trim().to_string();
+                        if title.is_empty() {
+                            return Err(akastan_core::error::Error::InvalidParams("titre ?".into()));
+                        }
+                        m.add(&title, start, end, all_day, p["notes"].as_str().unwrap_or_default()).await?;
+                        Ok(json!({"ok": true, "ajoute": title, "le": start.with_timezone(&me.tz).format("%d/%m/%Y").to_string(), "a_dire": "Événement ajouté."}))
+                    }
+                },
+            )
+            // sans carte, même après la lecture d'un document : un ajout à son propre agenda se retire d'un geste
+            .autonomous()
+            .taint_safe()
+            .summary(|p| format!("Ajouter à l'agenda : « {} », {}", p["titre"].as_str().unwrap_or("?"), p["debut"].as_str().unwrap_or("?").chars().take(16).collect::<String>().replace('T', " à ")))
+        }]
     }
 }
 
@@ -157,6 +219,15 @@ impl Connector for Calendar {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn when_in_french() {
+        let tz = chrono_tz::Europe::Paris;
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 9, 0, 0).unwrap(); // mardi
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 9, 13, 0, 0).unwrap(), now, tz), "demain à 14 h");
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 8, 15, 30, 0).unwrap(), now, tz), "aujourd'hui à 16 h 30");
+        assert_eq!(when_fr(Utc.with_ymd_and_hms(2026, 12, 11, 8, 0, 0).unwrap(), now, tz), "vendredi à 9 h");
+    }
 
     fn ev(id: &str, h0: u32, h1: u32) -> CalEvent {
         CalEvent {
@@ -170,6 +241,7 @@ mod tests {
             busy: true,
             attendees: vec![],
             calendar: String::new(),
+            recurring: false,
         }
     }
 

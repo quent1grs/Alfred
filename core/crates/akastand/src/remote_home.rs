@@ -12,8 +12,8 @@ use akastan_brain::tools::ToolBox;
 use akastan_core::hud::{HudCommand, Presence};
 use akastan_link::proto::{ToClient, VOICE_RATE, VoiceFrame};
 use akastan_voice::audio::AudioOut;
-use akastan_voice::home::{Decider, HomeCommand, Opener};
-use akastan_voice::text::{Sentences, decision, wake_request};
+use akastan_voice::home::{HomeCommand, Opener};
+use akastan_voice::text::{Sentences, decision, soft_decision, wake_request};
 use akastan_voice::tts::ElevenLabs;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -28,6 +28,120 @@ pub enum Out {
 /// 20 ms à 24 kHz.
 const FRAME: usize = 480;
 
+/// Accusés de réception dits quand un outil prend du temps et qu'Alfred n'a encore rien dit : synthétisés une fois
+/// avec la voix d'Alfred, gardés sur le disque, joués sans réseau. « Monsieur » une fois sur trois.
+const ACKS: [&str; 3] = ["Un instant, Monsieur.", "Je regarde.", "Je m'en occupe."];
+/// Un outil qui travaille depuis plus longtemps que ceci, sans un mot d'Alfred : accusé de réception.
+const ACK_AFTER_MS: i64 = 400;
+/// Rang de l'accusé de réception suivant (les phrases tournent).
+static NEXT_ACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Annonce d'alertes (voir `engine::Escalate`) : toujours concrète, une demi-phrase par alerte (« Conflit d'agenda
+/// demain à 14 h avec votre dentiste »), jamais « un point mérite votre attention ». Plusieurs alertes arrivées
+/// ensemble font une seule annonce.
+/// Attente d'autres alertes avant d'annoncer.
+const GATHER: Duration = Duration::from_millis(1500);
+/// Une nouvelle alerte peu après une annonce : « Encore un point » plutôt que la phrase d'entrée.
+const RECENT: Duration = Duration::from_secs(120);
+/// Au-delà, les autres alertes sont comptées sans être détaillées (elles sont sur le HUD).
+const SAID_MAX: usize = 3;
+
+/// Phrase d'annonce : `alerts` (urgente ?, demi-phrase) ; `again` : une annonce vient d'être faite.
+fn alert_phrase(alerts: &[(bool, String)], again: bool) -> String {
+    const WORDS: [&str; 9] = ["Un", "Deux", "Trois", "Quatre", "Cinq", "Six", "Sept", "Huit", "Neuf"];
+    let count = |n: usize| WORDS.get(n.wrapping_sub(1)).map_or(n.to_string(), |w| w.to_lowercase());
+    let urgent = alerts.iter().any(|(u, _)| *u);
+    let lead = match (urgent, again) {
+        (true, _) => "Pardonnez-moi d'interrompre, Monsieur",
+        (false, true) => "Encore une chose, Monsieur",
+        (false, false) => "Monsieur",
+    };
+    let items: Vec<String> = alerts.iter().take(SAID_MAX).map(|(_, s)| lower_first(s.trim().trim_end_matches(['.', ' ']))).collect();
+    let mut body = match items.as_slice() {
+        [] => return String::new(),
+        [one] => one.clone(),
+        [init @ .., last] => format!("{} ; et {last}", init.join(" ; ")),
+    };
+    if alerts.len() > SAID_MAX {
+        let more = alerts.len() - SAID_MAX;
+        body.push_str(&format!(", plus {} autre{} à l'écran", count(more), if more > 1 { "s" } else { "" }));
+    }
+    format!("{lead} : {body}.")
+}
+
+/// Première lettre en minuscule, sauf sigle ou nom propre probable (deux majuscules de suite, « Claire »…).
+pub(crate) fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match (c.next(), c.clone().next()) {
+        (Some(f), Some(n)) if f.is_uppercase() && n.is_lowercase() && COMMON_START.iter().any(|w| s.starts_with(w)) => f.to_lowercase().chain(c).collect(),
+        _ => s.to_string(),
+    }
+}
+/// Débuts de phrase ordinaires, sûrs à mettre en minuscule après « Monsieur : ».
+const COMMON_START: [&str; 14] = ["Conflit", "Votre", "Vos", "Le ", "La ", "Les ", "Un ", "Une ", "Découvert", "Rendez-vous", "Réponse", "Facture", "Trésorerie", "Accès"];
+
+/// Capte la voix synthétisée au lieu de la jouer (mise en cache des accusés de réception).
+#[derive(Default)]
+struct Capture {
+    samples: Mutex<Vec<f32>>,
+    rate: std::sync::atomic::AtomicU32,
+}
+
+impl AudioOut for Capture {
+    fn push(&self, samples: &[f32], rate: u32) {
+        self.rate.store(rate, std::sync::atomic::Ordering::Relaxed);
+        self.samples.lock().unwrap().extend_from_slice(samples);
+    }
+    fn flush(&self) {}
+    fn pending_secs(&self) -> f32 {
+        0.0
+    }
+    fn level(&self) -> f32 {
+        0.0
+    }
+}
+
+/// Fichier de cache d'une phrase (voix, modèle et texte) : fréquence (u32) puis échantillons f32, petit-boutistes.
+fn ack_path(dir: &std::path::Path, voice: &str, model: &str, text: &str) -> std::path::PathBuf {
+    let mut h: u64 = 0xcbf29ce484222325; // FNV-1a : stable d'une version de Rust à l'autre
+    for b in format!("{voice}|{model}|{text}").bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    dir.join(format!("{h:016x}.pcm"))
+}
+
+fn read_ack(path: &std::path::Path) -> Option<(Vec<f32>, u32)> {
+    let b = std::fs::read(path).ok()?;
+    let rate = u32::from_le_bytes(b.get(..4)?.try_into().ok()?);
+    let s: Vec<f32> = b[4..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect();
+    (rate > 0 && !s.is_empty()).then_some((s, rate))
+}
+
+/// Accusé de réception n° `i` : depuis le cache, sinon synthétisé (une fois) et rangé.
+async fn ack(engine: &crate::engine::Engine, i: usize) -> Option<(Vec<f32>, u32, &'static str)> {
+    let text = ACKS[i % ACKS.len()];
+    let (voice, model) = {
+        let s = engine.settings.read().await;
+        (s.voice.elevenlabs_voice_id.clone(), s.voice.elevenlabs_model.clone())
+    };
+    let dir = engine.settings_path.parent()?.join("voix-cache");
+    let path = ack_path(&dir, &voice, &model, text);
+    if let Some((s, r)) = read_ack(&path) {
+        return Some((s, r, text));
+    }
+    let tts = engine.tts().await.ok()?;
+    let cap = Capture::default();
+    tts.speak(text, &cap, &CancellationToken::new()).await.ok()?;
+    let (s, r) = (std::mem::take(&mut *cap.samples.lock().unwrap()), cap.rate.load(std::sync::atomic::Ordering::Relaxed));
+    if s.is_empty() || r == 0 {
+        return None;
+    }
+    let mut bytes = r.to_le_bytes().to_vec();
+    bytes.extend(s.iter().flat_map(|x| x.to_le_bytes()));
+    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, bytes));
+    Some((s, r, text))
+}
+
 struct VoiceState {
     target: Option<mpsc::UnboundedSender<Out>>,
     encoder: Option<opus::Encoder>,
@@ -40,6 +154,16 @@ struct VoiceState {
 /// La voix d'Alfred, encodée en Opus et envoyée à l'appareil. L'attente de lecture est estimée à l'horloge.
 pub struct RemoteVoice {
     st: Mutex<VoiceState>,
+    /// Ce qu'Alfred a dit récemment : une « phrase de Monsieur » qui le reprend est l'écho de sa propre voix.
+    said: Mutex<std::collections::VecDeque<(Instant, String)>>,
+}
+
+/// Durée pendant laquelle ce qu'Alfred a dit peut revenir en écho.
+const ECHO_MEMORY: Duration = Duration::from_secs(60);
+
+/// Mots significatifs d'une phrase (minuscules, sans accents ni ponctuation, trois lettres au moins).
+fn words(t: &str) -> Vec<String> {
+    akastan_voice::text::normalize(t).split(' ').filter(|w| w.chars().count() >= 3).map(String::from).collect()
 }
 
 impl RemoteVoice {
@@ -50,7 +174,31 @@ impl RemoteVoice {
         }
         Arc::new(Self {
             st: Mutex::new(VoiceState { target: None, encoder, leftover: Vec::new(), last_push: Instant::now(), playback_end: Instant::now(), generation: 1 }),
+            said: Mutex::new(std::collections::VecDeque::new()),
         })
+    }
+
+    /// Note une phrase qu'Alfred va dire.
+    pub fn remember(&self, sentence: &str) {
+        let mut g = self.said.lock().unwrap();
+        g.retain(|(t, _)| t.elapsed() < ECHO_MEMORY);
+        g.push_back((Instant::now(), sentence.to_string()));
+    }
+
+    /// La phrase « entendue » reprend surtout des mots qu'Alfred vient de dire : c'est sa propre voix revenue par
+    /// le micro (annulation d'écho imparfaite), pas Monsieur.
+    pub fn echo_of(&self, heard: &str) -> bool {
+        let heard = words(heard);
+        if heard.len() < 2 {
+            return false;
+        }
+        let g = self.said.lock().unwrap();
+        let recent: std::collections::HashSet<String> = g.iter().filter(|(t, _)| t.elapsed() < ECHO_MEMORY).flat_map(|(_, s)| words(s)).collect();
+        if recent.is_empty() {
+            return false;
+        }
+        let shared = heard.iter().filter(|w| recent.contains(*w)).count();
+        shared as f32 / heard.len() as f32 >= 0.7
     }
 
     /// Appareil qui reçoit la voix (et les états de conversation).
@@ -122,13 +270,14 @@ struct Conversation {
     session: Box<dyn Session>,
     tools: ToolBox,
     last_activity: Instant,
+    /// Dernière alerte d'Alfred déjà rappelée à cette conversation (rang dans `Engine::recent_alerts`).
+    alerts_seen: u64,
 }
 
 pub struct RemoteHome {
     pub voice: Arc<RemoteVoice>,
     pub hud: mpsc::UnboundedSender<HudCommand>,
     pub open: Opener,
-    pub decide: Decider,
     pub engine: Arc<crate::engine::Engine>,
     pub idle: Duration,
     pub hide_after: Duration,
@@ -138,6 +287,9 @@ enum TurnEnd {
     Done,
     Interrupted,
     Hushed,
+    /// Monsieur a repris la parole pendant le tour : la réponse est abandonnée, ce texte la remplace (sa phrase
+    /// complétée s'il n'avait pas encore parlé, sinon sa nouvelle demande).
+    Superseded(String),
 }
 
 impl RemoteHome {
@@ -154,6 +306,14 @@ impl RemoteHome {
         let mut hide_at: Option<Instant> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         let mut queue: Vec<HomeCommand> = Vec::new();
+        let mut last_alert: Option<Instant> = None;
+        // accusés de réception prêts d'avance (trois courtes synthèses, une seule fois pour une voix donnée), en fond
+        let engine = self.engine.clone();
+        tokio::spawn(async move {
+            for i in 0..ACKS.len() {
+                let _ = ack(&engine, i).await;
+            }
+        });
         loop {
             let cmd = if let Some(c) = (!queue.is_empty()).then(|| queue.remove(0)) {
                 c
@@ -192,14 +352,24 @@ impl RemoteHome {
                         text
                     };
                     let Some(c) = conv.as_mut() else { continue };
-                    c.last_activity = Instant::now();
                     if said.trim().is_empty() {
                         continue;
                     }
+                    if self.voice.echo_of(&said) {
+                        tracing::info!("écho de la voix d'Alfred ignoré");
+                        continue;
+                    }
+                    c.last_activity = Instant::now();
                     // aiguillage : l'heure, la date, un minuteur, sans le cerveau
                     let tz = self.engine.settings.read().await.tz();
                     if let Some(f) = crate::fastpath::answer(&said, chrono::Utc::now(), tz) {
                         let reply = match f {
+                            crate::fastpath::Fast::Farewell(r) => {
+                                // congé : deux mots, et la conversation se ferme (le cerveau n'est pas consulté)
+                                self.say_text(&r).await;
+                                self.end(&mut conv, &mut hide_at).await;
+                                continue;
+                            }
                             crate::fastpath::Fast::Say(r) => r,
                             crate::fastpath::Fast::Timer { minutes, said: r } => {
                                 self.start_timer(minutes, tz).await;
@@ -211,15 +381,25 @@ impl RemoteHome {
                         self.hud(HudCommand::Presence(Presence::Listening));
                         continue;
                     }
-                    if let Some(approve) = decision(&said)
-                        && let Some(reply) = (self.decide)(approve).await {
-                            c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
+                    // accord, refus ou « plus tard » à voix haute : seulement quand une carte de confirmation est
+                    // réellement à l'écran depuis 0,9 s, et seulement pour elle (jamais en arrière-plan)
+                    if let Some(id) = self.engine.armed_confirm() {
+                        let verdict = if akastan_voice::text::later(&said) { Some(None) } else { decision(&said).or_else(|| soft_decision(&said)).map(Some) };
+                        if let Some(v) = verdict {
+                            let reply = self.engine.decide_visible(&id, v).await;
+                            let what = match v { Some(true) => "validé", Some(false) => "refusé", None => "remis à plus tard" };
+                            c.session.note(&format!("Monsieur a {what} l'action proposée. Résultat : {reply}")).await;
                             self.say_text(&reply).await;
                             self.hud(HudCommand::Presence(Presence::Listening));
                             continue;
                         }
+                    }
+                    // alertes récentes d'Alfred : rappelées avant chaque demande (même dans une nouvelle conversation)
+                    self.remind_alerts(c).await;
                     match self.turn(c, &said, &mut rx, &mut queue).await {
                         TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                        // une seule réponse, à la phrase entière (ou à la nouvelle demande)
+                        TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
                         TurnEnd::Done | TurnEnd::Interrupted => {}
                     }
                     if conv.as_ref().is_some_and(|c| c.tools.ended()) {
@@ -238,12 +418,43 @@ impl RemoteHome {
                     hide_at = None;
                 }
                 HomeCommand::Interrupt => self.voice.flush(),
+                HomeCommand::Alert { urgent, summary } => {
+                    // alertes arrivées ensemble : une seule annonce, concrète
+                    let mut alerts = vec![(urgent, summary)];
+                    let mut rest = Vec::new();
+                    for q in queue.drain(..) {
+                        match q {
+                            HomeCommand::Alert { urgent, summary } => alerts.push((urgent, summary)),
+                            other => rest.push(other),
+                        }
+                    }
+                    queue = rest;
+                    let until = tokio::time::Instant::now() + GATHER;
+                    while let Ok(Some(m)) = tokio::time::timeout_at(until, rx.recv()).await {
+                        match m {
+                            HomeCommand::Alert { urgent, summary } => alerts.push((urgent, summary)),
+                            other => queue.push(other),
+                        }
+                    }
+                    let again = last_alert.is_some_and(|t: Instant| t.elapsed() < RECENT) && conv.is_some();
+                    last_alert = Some(Instant::now());
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        // le contenu complet des alertes, avant de les dire (« Lequel ? » trouve sa réponse)
+                        self.remind_alerts(c).await;
+                        self.say_text(&alert_phrase(&alerts, again)).await;
+                        c.last_activity = Instant::now();
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                    }
+                }
                 HomeCommand::Announce { text, context } => {
                     if conv.is_none() {
                         conv = self.start(&mut hide_at).await;
                     }
                     if let Some(c) = conv.as_mut() {
-                        c.tools.taint(); // le contexte d'une alerte vient de l'extérieur
+                        c.tools.taint(); // un compte rendu cite l'extérieur
                         c.session.note(&context).await;
                         self.say_text(&text).await;
                         c.last_activity = Instant::now();
@@ -280,8 +491,10 @@ impl RemoteHome {
                     }
                     if let Some(c) = conv.as_mut() {
                         c.last_activity = Instant::now();
-                        if let TurnEnd::Hushed = self.turn(c, &text, &mut rx, &mut queue).await {
-                            self.end(&mut conv, &mut hide_at).await;
+                        match self.turn(c, &text, &mut rx, &mut queue).await {
+                            TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                            TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
+                            _ => {}
                         }
                     }
                 }
@@ -292,8 +505,10 @@ impl RemoteHome {
                     if let Some(c) = conv.as_mut() {
                         c.tools.taint();
                         let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt}");
-                        if let TurnEnd::Hushed = self.turn(c, &p, &mut rx, &mut queue).await {
-                            self.end(&mut conv, &mut hide_at).await;
+                        match self.turn(c, &p, &mut rx, &mut queue).await {
+                            TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                            TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
+                            _ => {}
                         }
                     }
                 }
@@ -337,10 +552,15 @@ impl RemoteHome {
                 // rappels et alarmes : montrés d'office seulement si l'un tombe dans les 3 heures ; sinon Alfred décide
                 let tz = self.engine.settings.read().await.tz();
                 let soon = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.due_at)).is_some_and(|d| d - chrono::Utc::now() < chrono::Duration::hours(3));
+                // seulement la prochaine (Monsieur demande toutes les autres s'il le veut)
+                if soon {
+                    let next = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.id[..8].to_string()));
+                    crate::engine::show_only(next.map(|i| vec![i]));
+                }
                 if soon && let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
                     self.hud(HudCommand::Show(c));
                 }
-                Some(Conversation { session, tools, last_activity: Instant::now() })
+                Some(Conversation { session, tools, last_activity: Instant::now(), alerts_seen: 0 })
             }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
@@ -349,6 +569,20 @@ impl RemoteHome {
                 None
             }
         }
+    }
+
+    /// Note dans la conversation les alertes récentes d'Alfred qu'elle n'a pas encore vues (émises il y a moins de
+    /// 10 min, ou dont la carte est encore à l'écran). Leur contenu vient de l'extérieur : conversation contaminée.
+    async fn remind_alerts(&self, c: &mut Conversation) {
+        let recent = &self.engine.recent_alerts;
+        let now = chrono::Utc::now();
+        let events = recent.relevant(c.alerts_seen, now).await;
+        c.alerts_seen = recent.last_seq();
+        if events.is_empty() {
+            return;
+        }
+        c.tools.taint();
+        c.session.note(&akastan_core::proactive::context_block(&events, now)).await;
     }
 
     async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
@@ -379,6 +613,7 @@ impl RemoteHome {
         let mut parts = s.push(text);
         parts.extend(s.finish());
         for p in parts {
+            self.voice.remember(&p);
             if let Err(e) = tts.speak(&p, self.voice.as_ref(), &cancel).await {
                 tracing::warn!(erreur = %e, "voix");
             }
@@ -398,9 +633,17 @@ impl RemoteHome {
         let voice = self.voice.clone();
         let hud = self.hud.clone();
         let cancel_v = cancel.clone();
+        // Alfred a commencé à répondre à voix haute (sinon, une phrase qui arrive complète celle de Monsieur)
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_v = started.clone();
+        // minutage du tour (durées seulement, jamais ce qui est dit) : premier mot du cerveau, première phrase dite
+        let t0 = Instant::now();
+        // « montre-moi… » : dès que l'affichage est fait, la voix se tait (Monsieur voit l'écran)
+        let silent_after = crate::fastpath::display_only(said).then(crate::screen::shown_count);
         let speak = async move {
             let mut s = Sentences::default();
             let mut spoke = false;
+            let mut first_text = true;
             // une seule connexion ElevenLabs pour toute la réponse, ouverte pendant que le cerveau réfléchit
             // (repli : une requête par phrase)
             let mut opening = tts.clone().map(|t| {
@@ -410,14 +653,25 @@ impl RemoteHome {
             let mut stream: Option<akastan_voice::tts::TtsStream> = None;
             let mut fallback = false;
             while let Some(chunk) = text_rx.recv().await {
+                if first_text {
+                    first_text = false;
+                    tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : premier mot du cerveau");
+                }
                 for p in s.push(&chunk) {
                     if cancel_v.is_cancelled() {
                         break;
                     }
+                    if silent_after.is_some_and(|n| crate::screen::shown_count() > n) {
+                        tracing::info!("affichage seul demandé : la voix se tait");
+                        continue;
+                    }
                     if !spoke {
                         let _ = hud.send(HudCommand::Presence(Presence::Speaking));
                         spoke = true;
+                        started_v.store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : première phrase envoyée à la voix");
                     }
+                    voice.remember(&p);
                     let Some(t) = &tts else { continue };
                     if stream.is_none() && !fallback {
                         let opened = match opening.take() {
@@ -446,7 +700,9 @@ impl RemoteHome {
             }
             if let Some(p) = s.finish()
                 && !cancel_v.is_cancelled()
+                && !silent_after.is_some_and(|n| crate::screen::shown_count() > n)
                 && let Some(t) = &tts {
+                    voice.remember(&p);
                     match &stream {
                         Some(st) => {
                             st.say(p);
@@ -470,12 +726,41 @@ impl RemoteHome {
             }
         };
         let session = c.session.as_mut();
+        let thought = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thought_t = thought.clone();
         let think = async {
             if let Err(e) = session.say(said, text_tx, cancel.clone()).await {
                 tracing::warn!(erreur = %e, "cerveau");
             }
+            thought_t.store(true, std::sync::atomic::Ordering::Relaxed);
         };
-        let work = async { tokio::join!(think, speak) };
+        // un outil travaille depuis un moment et Alfred n'a rien dit : « Un instant, Monsieur », joué sans réseau
+        // (une fois par tour ; jamais pour un simple affichage, que Monsieur voit)
+        let (tools, voice_a, started_a, cancel_a, engine) = (c.tools.clone(), self.voice.clone(), started.clone(), cancel.clone(), self.engine.clone());
+        let acknowledge = async move {
+            if silent_after.is_some() {
+                return;
+            }
+            while !thought.load(std::sync::atomic::Ordering::Relaxed) && !cancel_a.is_cancelled() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if started_a.load(std::sync::atomic::Ordering::Relaxed) || voice_a.pending_secs() > 0.05 {
+                    return;
+                }
+                if tools.busy_ms().is_some_and(|ms| ms >= ACK_AFTER_MS) {
+                    let i = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if let Some((pcm, rate, text)) = ack(&engine, i).await
+                        && !started_a.load(std::sync::atomic::Ordering::Relaxed)
+                        && !cancel_a.is_cancelled()
+                    {
+                        voice_a.remember(text);
+                        voice_a.push(&pcm, rate);
+                        tracing::info!(ms = t0.elapsed().as_millis() as u64, "minutage : accusé de réception");
+                    }
+                    return;
+                }
+            }
+        };
+        let work = async { tokio::join!(think, speak, acknowledge) };
         tokio::pin!(work);
         let end = loop {
             tokio::select! {
@@ -484,6 +769,20 @@ impl RemoteHome {
                     Some(HomeCommand::Interrupt) => { cancel.cancel(); self.voice.flush(); break TurnEnd::Interrupted }
                     Some(HomeCommand::Hush) => { cancel.cancel(); self.voice.flush(); self.hud(HudCommand::Clear); break TurnEnd::Hushed }
                     Some(HomeCommand::Stop) | None => { cancel.cancel(); self.voice.flush(); break TurnEnd::Hushed }
+                    // Monsieur parle encore : sa phrase n'était pas finie (Alfred n'a rien dit), ou il passe à autre
+                    // chose (Alfred parlait) ; dans les deux cas, une seule réponse, et jamais deux à la suite
+                    Some(HomeCommand::Heard { text, .. }) if !text.trim().is_empty() && !self.voice.echo_of(&text) => {
+                        cancel.cancel();
+                        self.voice.flush();
+                        let next = if started.load(std::sync::atomic::Ordering::Relaxed) {
+                            text
+                        } else {
+                            format!("[Note d'Akastan : Monsieur complétait sa phrase ; ignore ta réponse interrompue et réponds une seule fois à l'ensemble] {said} {text}")
+                        };
+                        tracing::info!(complete = !started.load(std::sync::atomic::Ordering::Relaxed), "réponse remplacée : Monsieur a repris la parole");
+                        break TurnEnd::Superseded(next);
+                    }
+                    Some(HomeCommand::Heard { .. }) => {}
                     Some(other) => queue.push(other),
                 }
             }
@@ -491,8 +790,34 @@ impl RemoteHome {
         if !matches!(end, TurnEnd::Done) {
             let _ = (&mut work).await; // la session se termine proprement (annulée)
         }
+        tracing::info!(ms = t0.elapsed().as_millis() as u64, parle = started.load(std::sync::atomic::Ordering::Relaxed), "minutage : fin du tour");
         c.last_activity = Instant::now();
         self.hud(HudCommand::Presence(Presence::Listening));
         end
+    }
+}
+
+#[cfg(test)]
+mod echo_tests {
+    use super::*;
+
+    #[test]
+    fn alerts_are_announced_concretely() {
+        let one = |u: bool, s: &str| (u, s.to_string());
+        assert_eq!(alert_phrase(&[one(true, "Conflit d'agenda demain à 14 h avec votre dentiste.")], false), "Pardonnez-moi d'interrompre, Monsieur : conflit d'agenda demain à 14 h avec votre dentiste.");
+        assert_eq!(alert_phrase(&[one(false, "Claire attend votre réponse"), one(false, "Facture EDF due ce soir")], false), "Monsieur : Claire attend votre réponse ; et facture EDF due ce soir.");
+        assert_eq!(alert_phrase(&[one(false, "A"), one(false, "B"), one(false, "C"), one(false, "D"), one(false, "E")], true), "Encore une chose, Monsieur : A ; B ; et C, plus deux autres à l'écran.");
+        assert!(!alert_phrase(&[one(false, "x")], false).contains("mérite votre attention"));
+    }
+
+    #[test]
+    fn own_voice_is_recognised_but_monsieur_is_not() {
+        let v = RemoteVoice::new();
+        v.remember("Vous m'avez demandé le prix des Bose QuietComfort, Monsieur.");
+        v.remember("Je l'affiche à droite de l'écran.");
+        assert!(v.echo_of("le prix des Bose QuietComfort"), "sa propre phrase, revenue par le micro");
+        assert!(v.echo_of("je l'affiche à droite de l'écran"));
+        assert!(!v.echo_of("et combien coûtent les Sony ?"), "une vraie question de Monsieur");
+        assert!(!v.echo_of("merci"), "trop court pour juger");
     }
 }

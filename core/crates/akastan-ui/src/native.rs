@@ -16,6 +16,23 @@ pub fn make_floating(window: &Window) {
     apply(window, handle.as_raw(), false);
 }
 
+/// Force l'apparence de la fenêtre (`Some(true)` : sombre, `Some(false)` : claire, `None` : celle du système). Le
+/// flou natif (`NSVisualEffectView`) la suit : sans cela, une fenêtre forcée en sombre garderait un flou clair.
+#[cfg(target_os = "macos")]
+pub fn set_appearance(window: &Window, dark: Option<bool>) {
+    use objc2_app_kit::{NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSView};
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else { return };
+    // SAFETY : fenêtre GPUI vivante, fil principal ; les noms d'apparence sont des constantes d'AppKit.
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let Some(win) = view.window() else { return };
+    let appearance = dark.and_then(|d| NSAppearance::appearanceNamed(unsafe { if d { NSAppearanceNameDarkAqua } else { NSAppearanceNameAqua } }));
+    win.setAppearance(appearance.as_deref());
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_appearance(_: &Window, _: Option<bool>) {}
+
 /// Le HUD ne capte la souris que lorsqu'elle survole une carte (`rects`, en coordonnées de la fenêtre) ou pendant
 /// un glissé (`hold`) ; partout ailleurs les clics vont aux apps dessous. Appelé ~20 fois par seconde, sans
 /// permission : la position de la souris est publique pour toute app.
@@ -44,12 +61,26 @@ pub fn track(_: &Window, _: &[gpui_kit::Bounds<gpui_kit::Pixels>], _: bool) {}
 
 #[cfg(target_os = "macos")]
 fn apply(_: &Window, raw: RawWindowHandle, click_through: bool) {
-    use objc2_app_kit::{NSStatusWindowLevel, NSView, NSWindowCollectionBehavior};
+    use objc2_app_kit::{NSStatusWindowLevel, NSView, NSWindowCollectionBehavior, NSWindowStyleMask};
     let RawWindowHandle::AppKit(h) = raw else { return };
     // SAFETY : la vue appartient à la fenêtre GPUI vivante ; appelé sur le fil principal (rendu GPUI).
     let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
     let Some(win) = view.window() else { return };
     win.setIgnoresMouseEvents(click_through);
+    // sans barre de titre : GPUI crée ses fenêtres « titrées » (barre transparente), et sur macOS 26 cette barre
+    // dessine un bandeau flouté de ~30 px qui masquait la barre de titre des fenêtres des autres apps sous le HUD
+    // (même cadre qu'avant : sans barre de titre, macOS ne la cantonne plus sous la barre des menus)
+    let mut frame = win.frame();
+    // le HUD (plein écran) : sous la barre des menus, comme lorsqu'il avait une barre de titre
+    if click_through && let Some(screen) = win.screen() {
+        let (full, visible) = (screen.frame(), screen.visibleFrame());
+        let top = visible.origin.y + visible.size.height;
+        frame.origin.y = full.origin.y;
+        frame.size.height = top - full.origin.y;
+    }
+    let keep = win.styleMask() & (NSWindowStyleMask::Resizable | NSWindowStyleMask::NonactivatingPanel);
+    win.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::FullSizeContentView | keep);
+    win.setFrame_display(frame, true);
     win.setHasShadow(false);
     win.setLevel(NSStatusWindowLevel + 1);
     win.setCollectionBehavior(

@@ -4,14 +4,18 @@
 //! [`Event`]s au pipeline et déclare ses actions (lecture autonome, écriture soumise à validation).
 
 pub mod calendar;
+pub mod cast;
 pub mod calendar_mac;
+pub mod contacts_mac;
 pub mod fiche;
 pub mod github;
 pub mod gmail;
+pub mod enablebanking;
 pub mod gocardless;
 pub mod ics;
 pub mod imap;
 pub mod markets;
+pub mod petkit;
 pub mod reminders_mac;
 pub mod route;
 pub mod weather;

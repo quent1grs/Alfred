@@ -5,16 +5,29 @@
 //! événements ([`HudEvent`]). Les réglages passent par le noyau ([`Remote`]). Aucun serveur local, aucun webview.
 
 pub mod autostart;
+mod backdrop;
+mod cards;
 mod chart;
 mod confirm_view;
 mod hud_view;
+pub mod layout;
 pub mod idle;
 mod native;
 mod onboarding;
 pub mod settings_view;
 mod surface_view;
-mod tiles;
+pub mod tiles;
 mod theme;
+mod fx;
+pub mod design;
+pub mod gallery;
+pub mod services;
+pub mod voice_calib;
+mod drop_intro;
+mod ambience;
+mod companion;
+mod step_wave;
+pub mod welcome;
 mod tray;
 
 use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards, demo_surfaces};
@@ -73,6 +86,8 @@ struct Ui {
     _hud: WindowHandle<HudView>,
     hud_view: Entity<HudView>,
     confirm: Option<WindowHandle<ConfirmView>>,
+    /// Confirmations en attente derrière celle affichée : une seule visible, pour qu'un « oui » ne vise qu'elle.
+    confirm_queue: std::collections::VecDeque<akastan_core::hud::Confirm>,
     /// Surfaces cliquables d'Alfred : une fenêtre flottante chacune (le HUD laisse passer les clics).
     surface_windows: std::collections::HashMap<String, (WindowHandle<SurfaceWindow>, Bounds<gpui_kit::Pixels>)>,
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
@@ -119,6 +134,15 @@ fn preview(path: &str) {
     }
 }
 
+/// Thème visé : clair (1) si l'écran derrière le HUD est clair, sombre (0) sinon ; l'apparence du système à défaut.
+fn backdrop_target() -> f32 {
+    let light = match backdrop::luma() {
+        Some(l) => l >= 0.5,
+        None => theme::system_light(),
+    };
+    if light { 1.0 } else { 0.0 }
+}
+
 impl Ui {
     fn apply(&mut self, cmd: HudCommand, cx: &mut App) {
         match &cmd {
@@ -135,12 +159,34 @@ impl Ui {
             }
             HudCommand::Confirm(c) => self.open_confirm(c.clone(), cx),
             HudCommand::Preview { path } => return preview(path),
+            HudCommand::Learning { progress, watching } => return tray::set_learning(*progress, *watching),
+            HudCommand::System(c) => {
+                // revérifié et exécuté hors du fil de l'interface (Raccourcis met un instant à répondre)
+                let c = c.clone();
+                std::thread::spawn(move || {
+                    // le genre de geste seulement (jamais le destinataire ni le texte)
+                    let kind = match &c {
+                        akastan_core::system::SystemCommand::Message { sms: true, .. } => "SMS",
+                        akastan_core::system::SystemCommand::Message { .. } => "iMessage",
+                        _ => "geste",
+                    };
+                    match akastan_core::system::execute(&c) {
+                        Ok(_) => eprintln!("akastan : {kind} parti"),
+                        Err(e) => eprintln!("akastan : {kind} refusé ({e})"),
+                    }
+                });
+                return;
+            }
             HudCommand::ConfirmDone(id) => {
+                self.confirm_queue.retain(|c| &c.action_id != id);
                 if self.confirm.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|v| &v.confirm.action_id == id)) {
                     self.close_confirm(cx);
                 }
             }
-            HudCommand::Clear => self.close_confirm(cx),
+            HudCommand::Clear => {
+                self.confirm_queue.clear();
+                self.close_confirm(cx);
+            }
             _ => {}
         }
         let ui = matches!(cmd, HudCommand::Ui(_) | HudCommand::Clear | HudCommand::ClearTransient);
@@ -152,7 +198,15 @@ impl Ui {
             });
         }
         self.hud_view.update(cx, |v, cx| {
+            let was_idle = v.state.presence == Presence::Idle;
             if v.state.apply(cmd) {
+                // Alfred apparaît : la lumière ouvre l'écran (voir `fx::world_open`)
+                // couleur de l'écran derrière le HUD : mesurée dès qu'Alfred apparaît, plus rien quand il s'en va
+                backdrop::set_active(v.state.presence != Presence::Idle);
+                if was_idle && v.state.presence != Presence::Idle {
+                    v.appeared += 1;
+                    fx::mark_arrival();
+                }
                 cx.notify();
             }
         });
@@ -198,6 +252,17 @@ impl Ui {
         }
     }
 
+    /// Redessine tout ce qui lit le thème (HUD, confirmation, surfaces) pendant un fondu clair / sombre.
+    fn repaint_theme(&mut self, cx: &mut App) {
+        self.hud_view.update(cx, |_, cx| cx.notify());
+        if let Some(c) = &self.confirm {
+            let _ = c.update(cx, |_, _, cx| cx.notify());
+        }
+        for (w, _) in self.surface_windows.values() {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
+        }
+    }
+
     /// Le HUD capte la souris au-dessus de ses cartes, et seulement là.
     fn track_mouse(&mut self, cx: &mut App) {
         let v = self.hud_view.read(cx);
@@ -207,11 +272,16 @@ impl Ui {
         }
         self.tracking = !hits.borrow().is_empty();
         let rects: Vec<Bounds<gpui_kit::Pixels>> = hits.borrow().iter().map(|(_, b)| *b).collect();
+        layout::set_cards(hits.borrow().iter().map(|(id, b)| (id.clone(), layout::rect(*b))).collect());
         let _ = self._hud.update(cx, |_, window, _| native::track(window, &rects, hold));
     }
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
     fn tick(&mut self, cx: &mut App) {
+        // relevé de la disposition (écran du HUD, fenêtres des surfaces), lu par le noyau à la demande
+        let screen = self._hud.update(cx, |_, window, _| layout::rect(window.bounds())).unwrap_or_default();
+        let windows = self.surface_windows.iter().filter_map(|(id, (w, _))| w.update(cx, |_, window, _| (id.clone(), layout::rect(window.bounds()))).ok()).collect();
+        layout::set_frame(screen, windows);
         if tiles::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.hud_view.update(cx, |_, cx| cx.notify());
             for (w, _) in self.surface_windows.values() {
@@ -238,11 +308,26 @@ impl Ui {
     }
 
     fn open_confirm(&mut self, c: akastan_core::hud::Confirm, cx: &mut App) {
-        self.close_confirm(cx);
+        if let Some(w) = &self.confirm {
+            match w.read(cx).map(|v| v.confirm.action_id.clone()) {
+                // la même action, mise à jour (« plutôt à 15 h ») : la carte est remplacée
+                Ok(id) if id == c.action_id => self.close_window_only(cx),
+                // une autre est déjà à l'écran : celle-ci attend son tour
+                Ok(_) => {
+                    self.confirm_queue.retain(|q| q.action_id != c.action_id);
+                    self.confirm_queue.push_back(c);
+                    return;
+                }
+                Err(_) => self.confirm = None,
+            }
+        }
         let Some(display) = cx.primary_display() else { return };
         let b = display.bounds();
-        let origin = b.origin + point((b.size.width - px(confirm_view::WIDTH)) / 2.0, px(260.0));
-        let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(confirm_view::HEIGHT)) };
+        // en haut à gauche, au même alignement que les cartes (la fenêtre déborde de sa marge d'ombre)
+        let origin = b.origin + point(px(44.0 - confirm_view::MARGIN), px(72.0 - confirm_view::MARGIN));
+        let height = confirm_view::height(&c);
+        let id = c.action_id.clone();
+        let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(height)) };
         let mut opts = overlay_options(bounds, Some(display.id()));
         opts.focus = true;
         let events = self.events.clone();
@@ -251,13 +336,38 @@ impl Ui {
             cx.new(|_| ConfirmView::new(c, events))
         }) {
             self.confirm = Some(w);
+            // la carte est réellement à l'écran : la voix pourra la valider après le délai de sécurité
+            let _ = self.events.send(HudEvent::ConfirmShown(id));
+            // la pile de gauche du HUD descend sous la confirmation (jamais l'une sur l'autre)
+            self.hud_view.update(cx, |h, cx| {
+                h.confirm_h = height - 2.0 * confirm_view::MARGIN + 16.0;
+                cx.notify();
+            });
+        }
+    }
+
+    /// Retire la fenêtre de confirmation (et prévient le moteur), sans passer à la suivante.
+    fn close_window_only(&mut self, cx: &mut App) {
+        if let Some(w) = self.confirm.take() {
+            if let Ok(id) = w.read(cx).map(|v| v.confirm.action_id.clone()) {
+                let _ = self.events.send(HudEvent::ConfirmHidden(id));
+            }
+            let _ = w.update(cx, |_, window, _| window.remove_window());
         }
     }
 
     fn close_confirm(&mut self, cx: &mut App) {
-        if let Some(w) = self.confirm.take() {
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+        self.close_window_only(cx);
+        // la suivante prend sa place
+        if let Some(next) = self.confirm_queue.pop_front() {
+            return self.open_confirm(next, cx);
         }
+        self.hud_view.update(cx, |h, cx| {
+            if h.confirm_h != 0.0 {
+                h.confirm_h = 0.0;
+                cx.notify();
+            }
+        });
     }
 
     fn open_settings(&mut self, cx: &mut App) {
@@ -280,7 +390,20 @@ impl Ui {
                 cx.activate(true);
                 return;
             }
-        self.wizard = onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx);
+        // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
+        self.wizard = if !services::Profile::load().done {
+            welcome::open(services::Services::mock(), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
+        } else if !self.state.borrow().paired {
+            onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx)
+        } else {
+            // accueil fini hors ligne : le noyau l'apprend à la connexion suivante
+            let remote = self.remote.clone();
+            cx.background_spawn(async move {
+                let _ = remote.call(akastan_link::proto::Request::Onboarded).await;
+            })
+            .detach();
+            None
+        };
         cx.activate(true);
     }
 
@@ -297,9 +420,27 @@ impl Ui {
             HudCommand::Confirm(akastan_core::hud::Confirm {
                 action_id: "demo".into(),
                 text: "Archiver les 12 lettres d'information reçues cette semaine ?".into(),
+                lasting: false,
+                detail: String::new(),
             }),
             cx,
         );
+        // voix simulée pendant une minute : le HUD vit comme quand Alfred parle
+        let hv = self.hud_view.clone();
+        cx.spawn(async move |cx| {
+            for i in 0..750u32 {
+                cx.background_executor().timer(std::time::Duration::from_millis(80)).await;
+                let t = i as f32 * 0.08;
+                // phrases de 3 s séparées de courts silences
+                let level = if (t % 3.6) > 3.0 { 0.0 } else { (0.45 + 0.3 * (t * 7.0).sin() * (t * 2.3).cos()).clamp(0.0, 1.0) };
+                hv.update(cx, |v, cx| {
+                    if v.state.apply(HudCommand::Level(level)) {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -308,6 +449,17 @@ pub fn run(cfg: UiConfig) {
     let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        // Barlow Condensed (SIL OFL 1.1, assets/fonts/OFL.txt) : la police de tout le HUD ; sans elle, la police
+        // du système prend le relais
+        if let Err(e) = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Light.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Regular.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Medium.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-SemiBold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/BarlowCondensed-Bold.ttf").as_slice()),
+        ]) {
+            eprintln!("akastan : police Barlow Condensed non chargée : {e}");
+        }
         gpui_kit::component::theme::Theme::change(gpui_kit::component::theme::ThemeMode::Dark, None, cx);
         cx.set_activation_policy(ActivationPolicy::Accessory); // barre de menu seulement, pas d'icône dans le Dock
         cx.set_quit_mode(QuitMode::Explicit);
@@ -337,7 +489,7 @@ pub fn run(cfg: UiConfig) {
         };
 
         hud_view.update(cx, |v, _| v.events = Some(ui_tx.clone()));
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, confirm_queue: Default::default(), surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }
@@ -351,6 +503,34 @@ pub fn run(cfg: UiConfig) {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
                 cx.update(|cx| ui_hit.update(cx, |ui, cx| ui.track_mouse(cx)));
+            }
+        })
+        .detach();
+
+        // thème du HUD d'après la luminosité réelle de l'écran derrière lui : endormi jusqu'à une nouvelle mesure
+        // (arrivée d'Alfred, application activée, changement de bureau), puis un fondu ease-out de 120 ms, et c'est tout
+        backdrop::watch();
+        let ui_theme = ui.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            const FADE: f32 = 0.120;
+            loop {
+                backdrop::changed().await;
+                let (mut from, mut target, mut start) = (theme::light(), backdrop_target(), std::time::Instant::now());
+                while (theme::light() - target).abs() > 0.001 {
+                    let k = (start.elapsed().as_secs_f32() / FADE).min(1.0);
+                    let eased = 1.0 - (1.0 - k).powi(3);
+                    theme::set_light_level(from + (target - from) * eased);
+                    cx.update(|cx| ui_theme.update(cx, |ui, cx| ui.repaint_theme(cx)));
+                    if k >= 1.0 {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                    // nouvelle mesure en plein fondu : on repart de là où on en est
+                    let t = backdrop_target();
+                    if t != target {
+                        (from, target, start) = (theme::light(), t, std::time::Instant::now());
+                    }
+                }
             }
         })
         .detach();

@@ -132,6 +132,71 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     if s.voice.stt_device == "scribe" {
         checks.push(check("voix", "Transcription de l'appareil (Scribe)", true, if e.vault.has(names::ELEVENLABS_API_KEY) { Health::Ok } else { Health::Down }, lat.get("scribe").copied(), "via le noyau, après « Alfred »"));
     }
+    // longueur des répliques : cette semaine et la précédente (on vise court)
+    let now = chrono::Utc::now();
+    let avg = |v: Option<serde_json::Value>| v.and_then(|v| Some((v["mots"].as_u64()? as f64 / v["n"].as_u64().filter(|n| *n > 0)? as f64, v["n"].as_u64()?)));
+    let this = avg(e.db.kv_get(&format!("repliques:{}", now.format("%G-S%V"))).await.ok().flatten());
+    let last = avg(e.db.kv_get(&format!("repliques:{}", (now - chrono::Duration::days(7)).format("%G-S%V"))).await.ok().flatten());
+    if let Some((a, n)) = this {
+        let trend = last.map(|(b, _)| format!(" · semaine dernière {b:.0} mots")).unwrap_or_default();
+        checks.push(check("voix", "Longueur des réponses", true, if a > 40.0 { Health::Warn } else { Health::Ok }, None, format!("{a:.0} mots en moyenne ({n} réponses){trend}")));
+    }
+    // fiabilité sur 7 jours : actions d'Alfred réussies du premier coup, erreurs d'outils, cartes refusées
+    let r = reliability(e).await;
+    if r.total > 0 {
+        let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { a as f64 * 100.0 / b as f64 };
+        let first = pct(r.executed.saturating_sub(r.corrected), r.total);
+        checks.push(check("fiabilité", "Réussies du premier coup", false, if first < 80.0 { Health::Warn } else { Health::Ok }, None, format!("{first:.0} % sur 7 jours ({} actions, {} corrigées aussitôt)", r.total, r.corrected)));
+        let fail = pct(r.failed, r.total);
+        checks.push(check("fiabilité", "Erreurs d'outils", false, if fail > 10.0 { Health::Warn } else { Health::Ok }, None, format!("{fail:.0} % ({} sur {})", r.failed, r.total)));
+        if r.asked > 0 {
+            let refused = pct(r.rejected, r.asked);
+            checks.push(check("fiabilité", "Cartes refusées", false, if refused > 30.0 { Health::Warn } else { Health::Ok }, None, format!("{refused:.0} % ({} sur {} cartes Valider)", r.rejected, r.asked)));
+        }
+    }
+    let lat_avg = |v: Option<serde_json::Value>| v.and_then(|v| Some(v["ms"].as_u64()? / v["n"].as_u64().filter(|n| *n > 0)?));
+    if let Some(ms) = lat_avg(e.db.kv_get(&format!("latence:{}", now.format("%G-S%V"))).await.ok().flatten()) {
+        let before = lat_avg(e.db.kv_get(&format!("latence:{}", (now - chrono::Duration::days(7)).format("%G-S%V"))).await.ok().flatten()).map(|b| format!(" · semaine dernière {:.1} s", b as f64 / 1000.0)).unwrap_or_default();
+        checks.push(check("fiabilité", "Délai jusqu'au premier mot", true, if ms > 2500 { Health::Warn } else { Health::Ok }, Some(ms as u32), format!("{:.1} s en moyenne cette semaine{before}", ms as f64 / 1000.0)));
+    }
+    // demandes qu'aucun outil ne permettait, 7 derniers jours (les plus fréquentes d'abord)
+    let week = akastan_core::store::now_ms() - 7 * 24 * 3600 * 1000;
+    let mut missing: Vec<(String, u64)> = e.db.kv_get(crate::alfred::MISSING).await.ok().flatten().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+        .filter(|m| m["le"].as_i64().unwrap_or(0) >= week)
+        .filter_map(|m| Some((m["demande"].as_str()?.to_string(), m["n"].as_u64().unwrap_or(1))))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort_by_key(|m| std::cmp::Reverse(m.1));
+        let list = missing.iter().take(5).map(|(d, n)| if *n > 1 { format!("{d} (×{n})") } else { d.clone() }).collect::<Vec<_>>().join(" ; ");
+        checks.push(check("fiabilité", "Demandes sans outil", false, Health::Ok, None, format!("{} cette semaine : {list}", missing.len())));
+    }
+    // coûts du cerveau (équivalent API avec l'abonnement Claude)
+    let tz = s.tz();
+    let m = akastan_core::usage::month(&e.db, tz).await.unwrap_or_default();
+    let usd = |v: &serde_json::Value| v["usd"].as_f64().unwrap_or(0.0);
+    let tours = |v: &serde_json::Value| v["tours"].as_f64().unwrap_or(0.0) as u64;
+    let today = chrono::Utc::now().with_timezone(&tz).format("%Y-%m-%d").to_string();
+    let budget = s.brain.monthly_budget_usd;
+    let over = budget > 0.0 && usd(&m["total"]) >= budget;
+    let month_detail = format!(
+        "{:.2} $ · {} tours{}",
+        usd(&m["total"]),
+        tours(&m["total"]),
+        if budget > 0.0 { format!(" · plafond {budget:.0} $ {}", if over { "atteint : veilles suspendues" } else { "" }) } else { String::new() }
+    );
+    checks.push(check("coûts", "Ce mois-ci", true, if over { Health::Warn } else { Health::Ok }, None, month_detail));
+    checks.push(check("coûts", "Aujourd'hui", true, Health::Ok, None, format!("{:.2} $ · {} tours", usd(&m["jours"][&today]), tours(&m["jours"][&today]))));
+    if let Some(o) = m["origines"].as_object() {
+        let parts: Vec<String> = o.iter().map(|(k, v)| format!("{k} {:.2} $", usd(v))).collect();
+        checks.push(check("coûts", "Par origine", true, Health::Ok, None, parts.join(" · ")));
+    }
+    for w in e.watches.list().await.unwrap_or_default() {
+        let slot = &m["veilles"][&w.id[..8]];
+        let runs = tours(slot);
+        let estimate = if runs > 0 { format!(" · ≈ {:.2} $ par mois", usd(slot) / runs as f64 * w.schedule.runs_per_month()) } else { String::new() };
+        let name: String = w.instruction.chars().take(40).collect();
+        checks.push(check("coûts", &format!("Veille : {name}"), true, if w.active { Health::Ok } else { Health::Off }, None, format!("{} · {:.2} $ ce mois-ci ({runs} passages){estimate}", w.schedule.label(tz), usd(slot))));
+    }
     MedicReport { checks, at: now_ms() }
 }
 
@@ -322,5 +387,71 @@ pub async fn try_need(hub: &Arc<Hub>, need: &str) -> Result<Response, String> {
             }
         }
         other => Err(format!("essai inconnu : {other}")),
+    }
+}
+
+#[derive(Default, Debug, PartialEq)]
+struct Reliability {
+    total: usize,
+    executed: usize,
+    failed: usize,
+    /// Cartes Valider montrées, et refusées.
+    asked: usize,
+    rejected: usize,
+    /// Actions refaites aussitôt avec une autre valeur.
+    corrected: usize,
+}
+
+/// Actions demandées par Alfred ces 7 derniers jours (une ligne par action : nom, paramètres, statut, carte
+/// montrée, instant).
+async fn reliability(e: &crate::engine::Engine) -> Reliability {
+    let since = now_ms() - 7 * 24 * 3600 * 1000;
+    let rows = e
+        .db
+        .call(move |c| {
+            let mut st = c.prepare("SELECT name, params, status, expires_at IS NOT NULL, created_at FROM pending_actions WHERE origin = 'alfred' AND created_at > ?1 ORDER BY created_at")?;
+            let r = st
+                .query_map([since], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, bool>(3)?, r.get::<_, i64>(4)?)))?
+                .filter_map(|x| x.ok())
+                .collect::<Vec<_>>();
+            Ok(r)
+        })
+        .await
+        .unwrap_or_default();
+    tally(&rows, |n| e.actions.registry().get(n).is_ok_and(|s| !s.read_only))
+}
+
+fn tally(rows: &[(String, String, String, bool, i64)], writes: impl Fn(&str) -> bool) -> Reliability {
+    let mut r = Reliability { total: rows.iter().filter(|x| x.2 != "pending").count(), ..Default::default() };
+    for (_, _, status, asked, _) in rows {
+        match status.as_str() {
+            "executed" => r.executed += 1,
+            "failed" => r.failed += 1,
+            "rejected" => r.rejected += 1,
+            _ => {}
+        }
+        if *asked {
+            r.asked += 1;
+        }
+    }
+    let seq: Vec<(String, serde_json::Value, i64)> = rows.iter().filter(|x| writes(&x.0)).filter_map(|(n, p, _, _, t)| Some((n.clone(), serde_json::from_str(p).ok()?, *t))).collect();
+    r.corrected = crate::corrections::value_corrections(&seq).len();
+    r
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    #[test]
+    fn counts_outcomes_and_corrections() {
+        let row = |n: &str, p: &str, st: &str, asked: bool, t: i64| (n.to_string(), p.to_string(), st.to_string(), asked, t);
+        let rows = vec![
+            row("calendar.ajouter", r#"{"titre":"Dentiste","debut":"14:00"}"#, "executed", false, 0),
+            row("calendar.ajouter", r#"{"titre":"Dentiste","debut":"15:00"}"#, "executed", false, 60_000),
+            row("gmail.send", r#"{"to":"a"}"#, "rejected", true, 120_000),
+            row("web.lire", r#"{"url":"x"}"#, "failed", false, 130_000),
+            row("gmail.send", r#"{"to":"b"}"#, "pending", true, 140_000),
+        ];
+        let r = super::tally(&rows, |n| n != "web.lire");
+        assert_eq!(r, super::Reliability { total: 4, executed: 2, failed: 1, asked: 2, rejected: 1, corrected: 1 });
     }
 }

@@ -60,7 +60,7 @@ impl Github {
         e.public_title = Some("Notification GitHub".into());
         e = e.hint("repo", full).hint("reason", reason);
         if !IMPORTANT.contains(&reason) {
-            e = e.force(Level::Dashboard, "rule:notification secondaire");
+            e = e.force(Level::Passive, "rule:notification secondaire");
         }
         e
     }
@@ -88,7 +88,7 @@ impl Github {
                 let branch = run["head_branch"].as_str().unwrap_or("?");
                 let e = mk("ci_failure", run["id"].to_string(), format!("[{full}] CI en échec : {} sur {branch}", run["name"].as_str().unwrap_or("")), run["html_url"].as_str().unwrap_or(""), format!("github:{full}:ci:{branch}"));
                 let mine = run["actor"]["login"].as_str() == Some(self.login.as_str());
-                vec![if mine { e.hint("reason", "ci_failure") } else { e.force(Level::Dashboard, "rule:CI d'un autre") }]
+                vec![if mine { e.hint("reason", "ci_failure") } else { e.force(Level::Passive, "rule:CI d'un autre") }]
             }
             ("pull_request", "review_requested") if p["requested_reviewer"]["login"].as_str() == Some(self.login.as_str()) => {
                 let pr = &p["pull_request"];
@@ -104,7 +104,7 @@ impl Github {
             }
             ("dependabot_alert" | "secret_scanning_alert" | "code_scanning_alert", "created") => {
                 let a = &p["alert"];
-                vec![mk("security_alert", format!("{kind}:{}", a["number"]), format!("[{full}] Alerte de sécurité ({kind})"), a["html_url"].as_str().unwrap_or(""), format!("github:{full}:security:{}", a["number"])).force(Level::Notify, "rule:alerte de sécurité")]
+                vec![mk("security_alert", format!("{kind}:{}", a["number"]), format!("[{full}] Alerte de sécurité ({kind})"), a["html_url"].as_str().unwrap_or(""), format!("github:{full}:security:{}", a["number"])).force(Level::Briefing, "rule:alerte de sécurité")]
             }
             _ => vec![],
         }
@@ -162,6 +162,7 @@ impl Connector for Github {
                     Ok(json!({"url": resp["html_url"]}))
                 }
             })
+        .irreversible()
             .summary(|p| format!("Commenter {}#{} :\n{}", p["repo"].as_str().unwrap_or(""), p["number"], p["body"].as_str().unwrap_or("").chars().take(400).collect::<String>())),
             ActionSpec::new("github.create_issue", "Créer une issue.", json!({"type": "object", "required": ["repo", "title"], "properties": {"repo": repo, "title": {"type": "string"}, "body": {"type": "string"}}}), move |p: Value| {
                 let g = b.clone();
@@ -174,6 +175,7 @@ impl Connector for Github {
                     Ok(json!({"url": resp["html_url"]}))
                 }
             })
+        .irreversible()
             .summary(|p| format!("Créer l'issue « {} » sur {}", p["title"].as_str().unwrap_or(""), p["repo"].as_str().unwrap_or(""))),
             ActionSpec::new("github.mark_read", "Marquer une notification comme lue.", json!({"type": "object", "required": ["thread_id"], "properties": {"thread_id": {"type": "string"}}}), move |p: Value| {
                 let g = c.clone();

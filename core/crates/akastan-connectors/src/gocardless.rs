@@ -25,6 +25,8 @@ pub struct Bank {
     vault: Vault,
     id: Secret,
     key: Secret,
+    /// Enable Banking à la place de GoCardless (comptes lus dans la session du trousseau).
+    eb: Option<crate::enablebanking::EnableBanking>,
     accounts: Vec<String>,
     tz: Tz,
     horizon: i64,
@@ -73,7 +75,40 @@ pub fn parse_transactions(payload: &Value) -> Vec<Transaction> {
 impl Bank {
     #[allow(clippy::too_many_arguments)]
     pub fn new(http: reqwest::Client, vault: Vault, id: Secret, key: Secret, accounts: Vec<String>, tz: Tz, horizon: i64, threshold: f64) -> Arc<Self> {
-        Arc::new(Self { http, vault, id, key, accounts, tz, horizon, threshold, projections: Mutex::new(Vec::new()) })
+        Arc::new(Self { http, vault, id, key, eb: None, accounts, tz, horizon, threshold, projections: Mutex::new(Vec::new()) })
+    }
+
+    /// Banque par Enable Banking : `app_id` et clé privée de l'application.
+    pub fn enable(http: reqwest::Client, vault: Vault, app_id: &str, key: Secret, tz: Tz, horizon: i64, threshold: f64) -> Arc<Self> {
+        let eb = crate::enablebanking::EnableBanking::new(http.clone(), app_id, key);
+        Arc::new(Self { http, vault, id: Secret::new(""), key: Secret::new(""), eb: Some(eb), accounts: Vec::new(), tz, horizon, threshold, projections: Mutex::new(Vec::new()) })
+    }
+
+    /// Comptes à relever : ceux de la session Enable Banking, ou ceux des réglages (GoCardless).
+    fn account_list(&self) -> Vec<String> {
+        if self.eb.is_some() {
+            let stored = self.vault.get(names::ENABLEBANKING_SESSION);
+            return stored
+                .map(|s| crate::enablebanking::sessions(s.expose()))
+                .unwrap_or_default()
+                .iter()
+                .flat_map(|v| v["accounts"].as_array().cloned().unwrap_or_default())
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+        }
+        self.accounts.clone()
+    }
+
+    /// Solde et opérations d'un compte, au format commun.
+    async fn read(&self, acc: &str, from: chrono::NaiveDate) -> Result<(Option<(f64, bool)>, Vec<Transaction>)> {
+        if let Some(eb) = &self.eb {
+            let bal = eb.balances(acc).await?;
+            let txs = eb.transactions(acc, from).await?;
+            return Ok((crate::enablebanking::pick_balance(bal["balances"].as_array().map(Vec::as_slice).unwrap_or(&[])), crate::enablebanking::parse_transactions(&txs)));
+        }
+        let bal = self.get(&format!("/accounts/{acc}/balances/")).await?;
+        let txs = self.get(&format!("/accounts/{acc}/transactions/?date_from={from}")).await?;
+        Ok((pick_balance(bal["balances"].as_array().map(Vec::as_slice).unwrap_or(&[])), parse_transactions(&txs["transactions"])))
     }
 
     async fn token(&self) -> Result<String> {
@@ -125,15 +160,15 @@ impl Connector for Bank {
         let today = Utc::now().with_timezone(&self.tz).date_naive();
         let mut events = Vec::new();
         let mut projections = Vec::new();
-        for acc in &self.accounts {
+        for acc in &self.account_list() {
             if !acc.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
                 continue;
             }
-            let res = async { Ok::<_, Error>((self.get(&format!("/accounts/{acc}/balances/")).await?, self.get(&format!("/accounts/{acc}/transactions/?date_from={}", today - CDuration::days(120))).await?)) }.await;
-            let (bal, txs) = match res {
+            let res = self.read(acc, today - CDuration::days(120)).await;
+            let (balance, transactions) = match res {
                 Ok(v) => v,
                 Err(Error::Denied(m)) => {
-                    let mut e = Event::new("bank", "consent_expired", acc.clone(), "Accès bancaire expiré : reconnectez votre banque").force(Level::Notify, "rule:consentement DSP2");
+                    let mut e = Event::new("bank", "consent_expired", acc.clone(), "Accès bancaire expiré : reconnectez votre banque").force(Level::Briefing, "rule:consentement DSP2");
                     e.revision = today.to_string();
                     e.body = m;
                     e.topic = Some(format!("bank:consent:{acc}"));
@@ -146,8 +181,7 @@ impl Connector for Bank {
                     continue;
                 }
             };
-            let Some((balance, includes_pending)) = pick_balance(bal["balances"].as_array().map(Vec::as_slice).unwrap_or(&[])) else { continue };
-            let transactions = parse_transactions(&txs["transactions"]);
+            let Some((balance, includes_pending)) = balance else { continue };
             projections.push(finance::project(acc, balance, &transactions, today, self.horizon, self.threshold, includes_pending));
             let cutoff = today - CDuration::days(3); // le premier relevé ramène 120 jours d'historique
             for t in transactions.iter().filter(|t| !t.pending && t.booked >= cutoff) {
@@ -157,6 +191,8 @@ impl Connector for Bank {
                 events.push(e.hint("amount", t.amount));
             }
         }
+        // le nombre seulement : jamais un solde ni une opération dans le journal
+        tracing::info!(comptes = projections.len(), source = if self.eb.is_some() { "Enable Banking" } else { "GoCardless" }, "banque relevée");
         *self.projections.lock().await = projections;
         Ok(events)
     }

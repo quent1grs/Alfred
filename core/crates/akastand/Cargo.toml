@@ -13,6 +13,7 @@ akastan-connectors = { version = "0.2.0", path = "../akastan-connectors" }
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 akastan-link = { version = "0.2.0", path = "../akastan-link" }
 akastan-voice = { version = "0.2.0", path = "../akastan-voice" }
+ring = "0.17.14"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
 base64 = "0.23.1"
@@ -33,3 +34,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 rhai = { version = "1.27.0", features = ["serde", "no_custom_syntax"] }
 directories = "6"
+chromiumoxide = { version = "0.9.1", default-features = false, features = ["fetcher", "rustls", "zip8", "bytes"] }
+futures = "0.3.34"
+regex = "1.13.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# micro et caméra en usage par une autre app (conscience de l'attention), sans permission
+block2 = "0.6"

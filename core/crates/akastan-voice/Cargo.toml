@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+libc = "0.2.191"
 akastan-brain = { version = "0.2.0", path = "../akastan-brain" }
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 base64 = "0.23.1"
@@ -21,6 +22,7 @@ rsipstack = { version = "0.8.8", features = ["srv_lookup"] }
 rustfft = "6.4.1"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8.5"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
 strsim = "0.11.1"
@@ -41,3 +43,7 @@ objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = 
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.16.0"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros"] }
