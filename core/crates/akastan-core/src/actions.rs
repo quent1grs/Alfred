@@ -211,6 +211,10 @@ impl Outcome {
 /// Prévenu quand une action attend une validation (HUD, voix au téléphone).
 pub trait ApprovalNotifier: Send + Sync {
     fn ask(&self, id: &str, summary: &str);
+    /// Action préparée par Alfred de lui-même (carte durable avec aperçu).
+    fn ask_prepared(&self, id: &str, summary: &str, _detail: &str) {
+        self.ask(id, summary)
+    }
     fn done(&self, id: &str);
 }
 
@@ -352,6 +356,54 @@ impl ActionService {
         Ok(Outcome { status: Status::Pending, id, summary, data: None, error: None })
     }
 
+    /// Action préparée par Alfred de lui-même (Vigile, corrélation) : toujours soumise à l'accord de Monsieur,
+    /// valable `ttl_ms` ; carte durable avec aperçu. Renvoie l'identifiant de l'action en attente.
+    pub async fn request_prepared(&self, name: &str, params: Value, detail: &str, ttl_ms: i64) -> Result<String> {
+        let spec = self.registry.get(name)?.clone();
+        let summary = spec.describe(&params);
+        let id = new_id();
+        {
+            let (id, name, p, summary) = (id.clone(), name.to_string(), params.to_string(), summary.clone());
+            self.db
+                .call(move |c| {
+                    c.execute(
+                        "INSERT INTO pending_actions (id, name, params, summary, status, origin, created_at, expires_at) VALUES (?1,?2,?3,?4,'pending','prepare',?5,?6)",
+                        params![id, name, p, summary, now_ms(), now_ms() + ttl_ms],
+                    )?;
+                    Ok(())
+                })
+                .await?;
+        }
+        tracing::info!(action = name, id = %id, "action préparée, en attente de validation");
+        if let Some(n) = &self.notifier {
+            n.ask_prepared(&id, &summary, detail);
+        }
+        Ok(id)
+    }
+
+    /// L'action attend-elle encore l'accord de Monsieur ?
+    pub async fn is_pending(&self, id: &str) -> bool {
+        let i = id.to_string();
+        self.db
+            .call(move |c| Ok(c.query_row("SELECT COUNT(*) FROM pending_actions WHERE id=?1 AND status='pending'", params![i], |r| r.get::<_, i64>(0))? > 0))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Mise de côté (« plus tard », carte expirée) : l'action n'est plus en attente, la carte se retire ;
+    /// à l'appelant de la remettre au briefing. Renvoie `false` si elle avait déjà été tranchée.
+    pub async fn set_aside(&self, id: &str, via: &str) -> Result<bool> {
+        let (i, v) = (id.to_string(), via.to_string());
+        let n = self
+            .db
+            .call(move |c| Ok(c.execute("UPDATE pending_actions SET status='deferred', decided_at=?2, decided_via=?3 WHERE id=?1 AND status='pending'", params![i, now_ms(), v])?))
+            .await?;
+        if let Some(nt) = &self.notifier {
+            nt.done(id);
+        }
+        Ok(n == 1)
+    }
+
     pub async fn approve(&self, id: &str, via: &str) -> Result<Outcome> {
         let (i, v) = (id.to_string(), via.to_string());
         let n = self
@@ -463,6 +515,22 @@ mod tests {
         r.register(ActionSpec::new("mail.archive", "Archive", json!({}), |_| async { Ok(json!(null)) })).unwrap();
         r.register(ActionSpec::new("mail.search", "Cherche", json!({}), |_| async { Ok(json!([])) }).read_only()).unwrap();
         ActionService::new(Db::memory().unwrap(), Arc::new(r))
+    }
+
+    #[tokio::test]
+    async fn prepared_actions_wait_and_can_be_set_aside() {
+        let n = Arc::new(AtomicUsize::new(0));
+        let s = service(n.clone());
+        // même une action autonome d'ordinaire attend l'accord quand Alfred l'a préparée de lui-même
+        let id = s.request_prepared("tasks.add", json!({}), "aperçu", 60_000).await.unwrap();
+        assert!(s.is_pending(&id).await);
+        assert_eq!(n.load(Ordering::SeqCst), 0);
+        assert!(s.set_aside(&id, "voix").await.unwrap());
+        assert!(!s.is_pending(&id).await);
+        assert_eq!(s.approve(&id, "voix").await.unwrap().status, Status::Noop); // plus rien à valider
+        let id = s.request_prepared("tasks.add", json!({}), "", 60_000).await.unwrap();
+        assert_eq!(s.approve(&id, "hud").await.unwrap().status, Status::Executed);
+        assert_eq!(n.load(Ordering::SeqCst), 1);
     }
 
     struct Yes;

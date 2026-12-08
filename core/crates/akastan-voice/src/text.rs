@@ -130,7 +130,7 @@ pub fn soft_decision(said: &str) -> Option<bool> {
         "oui", "oui vas y", "vas y", "allez y", "envoie", "envoie le", "envoie la", "envoyez", "d accord", "oui d accord", "c est bon",
         "parfait", "exactement", "fais le", "faites le", "oui envoie", "oui envoie le", "oui envoie la", "oui fais le",
     ];
-    const NO: [&str; 9] = ["non", "non merci", "laisse tomber", "laissez tomber", "n envoie pas", "ne l envoie pas", "surtout pas", "pas maintenant", "non laisse tomber"];
+    const NO: [&str; 12] = ["non", "non merci", "laisse tomber", "laissez tomber", "n envoie pas", "ne l envoie pas", "surtout pas", "non laisse tomber", "ignore", "ignorez", "non annule", "oublie"];
     let n = n.trim_end_matches(" merci").trim_end_matches(" alfred").trim_start_matches("alfred ").to_string();
     if YES.contains(&n.as_str()) {
         return Some(true);
@@ -139,6 +139,17 @@ pub fn soft_decision(said: &str) -> Option<bool> {
         return Some(false);
     }
     None
+}
+
+/// « Plus tard » : l'action en attente repasse au briefing (ni accord ni refus).
+pub fn later(said: &str) -> bool {
+    let n = normalize(said);
+    if n.split(' ').count() > 6 {
+        return false;
+    }
+    let n = n.trim_end_matches(" merci").trim_end_matches(" alfred").trim_start_matches("alfred ");
+    const LATER: [&str; 8] = ["plus tard", "pas maintenant", "tout a l heure", "on verra plus tard", "remets ca a plus tard", "garde ca pour plus tard", "pas tout de suite", "on verra ca plus tard"];
+    LATER.contains(&n) || n.ends_with(" plus tard") && n.split(' ').count() <= 4
 }
 
 // ------------------------------------------------------------------ nombres en lettres
@@ -366,6 +377,13 @@ mod tests {
         assert_eq!(decision("Alfred, je confirme."), Some(true));
         assert_eq!(decision("je confirme que demain il pleut et que j'ai rendez-vous chez le dentiste"), None);
         assert_eq!(decision("quel temps fait-il"), None);
+        assert_eq!(soft_decision("Vas-y."), Some(true));
+        assert_eq!(soft_decision("D'accord"), Some(true));
+        assert_eq!(soft_decision("Laisse tomber"), Some(false));
+        assert!(later("Plus tard."));
+        assert!(later("Pas maintenant, Alfred"));
+        assert!(!later("rappelle-moi plus tard de faire les courses et d'appeler maman ce soir"));
+        assert_eq!(soft_decision("pas maintenant"), None);
     }
 
     #[test]

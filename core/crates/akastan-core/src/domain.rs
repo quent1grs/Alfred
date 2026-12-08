@@ -162,6 +162,20 @@ pub struct Alert {
     /// Note d'interruption du Vigile (0 à 10) ; `None` pour une règle. Pendant un appel, une alerte sous 9 attend.
     #[serde(default)]
     pub score: Option<f64>,
+    /// Action déjà préparée (réponse rédigée, rappel…) : une seule carte « Confirmer » au lieu d'une alerte.
+    #[serde(default)]
+    pub prepared: Option<PreparedAction>,
+}
+
+/// Action prête à valider d'un geste ou d'un « oui » : nom de l'action, paramètres complets, résumé lisible et
+/// aperçu (texte du brouillon). Jamais exécutée sans l'accord de Monsieur.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreparedAction {
+    pub action: String,
+    pub params: Value,
+    pub summary: String,
+    #[serde(default)]
+    pub detail: String,
 }
 
 fn default_origin() -> String {
@@ -183,6 +197,7 @@ impl Alert {
             origin: default_origin(),
             details: Value::Null,
             score: None,
+            prepared: None,
         }
     }
 

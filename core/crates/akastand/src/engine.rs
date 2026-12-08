@@ -41,15 +41,46 @@ struct HudApprovals(mpsc::UnboundedSender<HudCommand>);
 
 impl ApprovalNotifier for HudApprovals {
     fn ask(&self, id: &str, summary: &str) {
-        let _ = self.0.send(HudCommand::Confirm(Confirm { action_id: id.into(), text: summary.into() }));
+        let _ = self.0.send(HudCommand::Confirm(Confirm { action_id: id.into(), text: summary.into(), lasting: false, detail: String::new() }));
+    }
+    fn ask_prepared(&self, id: &str, summary: &str, detail: &str) {
+        let _ = self.0.send(HudCommand::Confirm(Confirm { action_id: id.into(), text: summary.into(), lasting: true, detail: detail.into() }));
     }
     fn done(&self, id: &str) {
         let _ = self.0.send(HudCommand::ConfirmDone(id.into()));
     }
 }
 
+/// Actions préparées en attente, avec l'alerte d'origine (remise au briefing si Monsieur dit « plus tard »).
+type Prepared = Arc<std::sync::Mutex<std::collections::HashMap<String, Alert>>>;
+
+/// Délai de sécurité entre l'apparition de la carte de confirmation et la prise en compte d'un « oui » vocal.
+const CONFIRM_ARM: Duration = Duration::from_millis(900);
+/// Une action préparée reste proposée 30 minutes au plus (moins si son échéance est plus proche).
+const PREPARED_TTL: chrono::Duration = chrono::Duration::minutes(30);
+
+/// Mise de côté d'une action préparée (« plus tard », carte expirée) : la carte se retire, le point repasse au
+/// briefing. Rien n'est perdu, rien n'est exécuté.
+async fn set_aside(actions: &ActionService, db: &Db, prepared: &Prepared, id: &str, via: &str) {
+    if !actions.set_aside(id, via).await.unwrap_or(false) {
+        return;
+    }
+    let Some(mut a) = prepared.lock().unwrap().remove(id) else { return };
+    if let Some(p) = &a.prepared {
+        a.title = format!("À valider : {}", p.summary);
+    }
+    a.level = Level::Briefing;
+    if let Err(e) = akastan_core::pipeline::record_feed(db, &a).await {
+        tracing::warn!(erreur = %e, "remise au briefing");
+    }
+    tracing::info!(via, "action préparée remise au briefing");
+}
+
 /// Escalade selon la présence.
 struct Escalate {
+    actions: ActionService,
+    db: Db,
+    prepared: Prepared,
     hud: mpsc::UnboundedSender<HudCommand>,
     /// Les dernières alertes émises, pour la conversation qui suit (« Lequel ? »).
     recent: akastan_core::proactive::RecentAlerts,
@@ -69,6 +100,30 @@ impl Escalate {
         };
         // une demi-phrase concrète, jamais « un point mérite votre attention »
         let summary = a.spoken();
+        // action déjà prête : une seule carte « Confirmer » (pas d'alerte en plus), une phrase à voix haute
+        if let Some(p) = &a.prepared {
+            let now = Utc::now();
+            let until = a.details["echeance"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.with_timezone(&Utc));
+            let ttl = until.map(|u| (u - now).clamp(chrono::Duration::minutes(2), PREPARED_TTL)).unwrap_or(PREPARED_TTL);
+            match self.actions.request_prepared(&p.action, p.params.clone(), &p.detail, ttl.num_milliseconds()).await {
+                Ok(id) => {
+                    self.prepared.lock().unwrap().insert(id.clone(), a.clone());
+                    self.recent.push(a, &summary, Some(p.summary.clone())).await;
+                    if let Some(h) = self.home.lock().await.as_ref() {
+                        let _ = h.send(HomeCommand::Alert { urgent, summary: format!("{summary} ; {} : c'est prêt", crate::remote_home::lower_first(&p.summary)) });
+                    }
+                    let (actions, db, prepared) = (self.actions.clone(), self.db.clone(), self.prepared.clone());
+                    tokio::spawn(async move {
+                        tokio::time::sleep(ttl.to_std().unwrap_or_default()).await;
+                        if actions.is_pending(&id).await {
+                            set_aside(&actions, &db, &prepared, &id, "expirée").await;
+                        }
+                    });
+                    return;
+                }
+                Err(e) => tracing::warn!(erreur = %e, "action préparée refusée : alerte simple"),
+            }
+        }
         let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(meta).rows(vec![Row::text(summary.clone())])));
         self.recent.push(a, &summary, None).await;
         if let Some(h) = self.home.lock().await.as_ref() {
@@ -138,6 +193,10 @@ pub struct Engine {
     pub profile: String,
     /// Les dernières alertes émises par le Vigile, rappelées à la conversation (`recent_proactive_events`).
     pub recent_alerts: akastan_core::proactive::RecentAlerts,
+    /// Actions préparées par Alfred de lui-même, en attente.
+    prepared: Prepared,
+    /// Carte de confirmation réellement à l'écran, et depuis quand (garde-fou du « oui » vocal).
+    confirm_seen: std::sync::Mutex<Option<(String, std::time::Instant)>>,
     pub settings_path: std::path::PathBuf,
     /// Dernier relevé de chaque connecteur (Alfred Medic).
     pub status: Mutex<std::collections::HashMap<String, Status_>>,
@@ -956,7 +1015,8 @@ impl Engine {
         let presence = Presence::new(home_now);
         let home = Arc::new(Mutex::new(None));
         let recent_alerts = akastan_core::proactive::RecentAlerts::default();
-        let escalation = Arc::new(Escalate { hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone() });
+        let prepared: Prepared = Default::default();
+        let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone() });
         let judge_router = router.clone();
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
         let on_demand = crate::ollama::OnDemand::new(&local.base_url);
@@ -970,6 +1030,8 @@ impl Engine {
         );
 
         let engine = Arc::new(Self {
+            prepared,
+            confirm_seen: Default::default(),
             settings,
             vault,
             db,
@@ -1962,6 +2024,41 @@ impl Engine {
         Ok((Box::new(Journaled { inner, journal: self.journal.clone(), conv: new_id(), channel, engine: self.clone() }), tools))
     }
 
+    /// Action dont la carte de confirmation est à l'écran depuis au moins 0,9 s : seule cible possible d'un « oui »,
+    /// d'un « non » ou d'un « plus tard » à voix haute à la maison. Aucune carte visible : la voix ne valide rien.
+    pub fn armed_confirm(&self) -> Option<String> {
+        match &*self.confirm_seen.lock().unwrap() {
+            Some((id, since)) if since.elapsed() >= CONFIRM_ARM => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Décision à voix haute sur la carte visible : `Some(true)` accord, `Some(false)` refus, `None` plus tard.
+    pub async fn decide_visible(&self, id: &str, verdict: Option<bool>) -> String {
+        let summary = self.actions.pending().await.unwrap_or_default().into_iter().find(|(i, _)| i == id).map(|(_, s)| s).unwrap_or_default();
+        let first = summary.lines().next().unwrap_or_default().to_string();
+        match verdict {
+            None => {
+                set_aside(&self.actions, &self.db, &self.prepared, id, "voix").await;
+                "Entendu, je vous le représenterai au briefing.".into()
+            }
+            Some(false) => {
+                self.remember_refusal(id).await;
+                self.prepared.lock().unwrap().remove(id);
+                let _ = self.actions.reject(id, "voix").await;
+                "Entendu, je laisse cela.".into()
+            }
+            Some(true) => {
+                self.prepared.lock().unwrap().remove(id);
+                match self.actions.approve(id, "voix").await {
+                    Ok(o) if o.status == Status::Executed => format!("C'est fait : {}.", crate::remote_home::lower_first(&first)),
+                    Ok(o) if o.status == Status::Failed => format!("L'action a échoué : {}.", o.error.unwrap_or_default()),
+                    _ => "Cette action n'est plus en attente.".into(),
+                }
+            }
+        }
+    }
+
     /// « Je confirme » / « annulez » : la dernière action en attente.
     pub fn decider(self: &Arc<Self>) -> Decider {
         let me = self.clone();
@@ -1998,7 +2095,15 @@ impl Engine {
     /// Événements de l'interface (barre de menu, HUD).
     pub async fn handle(self: &Arc<Self>, ev: HudEvent) {
         match ev {
+            HudEvent::ConfirmShown(id) => *self.confirm_seen.lock().unwrap() = Some((id, std::time::Instant::now())),
+            HudEvent::ConfirmHidden(id) => {
+                let mut seen = self.confirm_seen.lock().unwrap();
+                if seen.as_ref().is_some_and(|(s, _)| *s == id) {
+                    *seen = None;
+                }
+            }
             HudEvent::Decide { action_id, approve } => {
+                self.prepared.lock().unwrap().remove(&action_id);
                 if !approve {
                     self.remember_refusal(&action_id).await;
                 }

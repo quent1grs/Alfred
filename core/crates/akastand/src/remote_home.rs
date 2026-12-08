@@ -12,7 +12,7 @@ use akastan_brain::tools::ToolBox;
 use akastan_core::hud::{HudCommand, Presence};
 use akastan_link::proto::{ToClient, VOICE_RATE, VoiceFrame};
 use akastan_voice::audio::AudioOut;
-use akastan_voice::home::{Decider, HomeCommand, Opener};
+use akastan_voice::home::{HomeCommand, Opener};
 use akastan_voice::text::{Sentences, decision, soft_decision, wake_request};
 use akastan_voice::tts::ElevenLabs;
 use tokio::sync::mpsc;
@@ -70,7 +70,7 @@ fn alert_phrase(alerts: &[(bool, String)], again: bool) -> String {
 }
 
 /// Première lettre en minuscule, sauf sigle ou nom propre probable (deux majuscules de suite, « Claire »…).
-fn lower_first(s: &str) -> String {
+pub(crate) fn lower_first(s: &str) -> String {
     let mut c = s.chars();
     match (c.next(), c.clone().next()) {
         (Some(f), Some(n)) if f.is_uppercase() && n.is_lowercase() && COMMON_START.iter().any(|w| s.starts_with(w)) => f.to_lowercase().chain(c).collect(),
@@ -278,7 +278,6 @@ pub struct RemoteHome {
     pub voice: Arc<RemoteVoice>,
     pub hud: mpsc::UnboundedSender<HudCommand>,
     pub open: Opener,
-    pub decide: Decider,
     pub engine: Arc<crate::engine::Engine>,
     pub idle: Duration,
     pub hide_after: Duration,
@@ -382,18 +381,19 @@ impl RemoteHome {
                         self.hud(HudCommand::Presence(Presence::Listening));
                         continue;
                     }
-                    // « je confirme » / « annulez » à tout moment ; « oui » / « non » seulement juste après la proposition
-                    let soft = match soft_decision(&said) {
-                        Some(a) if self.engine.actions.pending_recent(120_000).await.unwrap_or(false) => Some(a),
-                        _ => None,
-                    };
-                    if let Some(approve) = decision(&said).or(soft)
-                        && let Some(reply) = (self.decide)(approve).await {
-                            c.session.note(&format!("Monsieur a {} l'action en attente. Résultat : {reply}", if approve { "validé" } else { "refusé" })).await;
+                    // accord, refus ou « plus tard » à voix haute : seulement quand une carte de confirmation est
+                    // réellement à l'écran depuis 0,9 s, et seulement pour elle (jamais en arrière-plan)
+                    if let Some(id) = self.engine.armed_confirm() {
+                        let verdict = if akastan_voice::text::later(&said) { Some(None) } else { decision(&said).or_else(|| soft_decision(&said)).map(Some) };
+                        if let Some(v) = verdict {
+                            let reply = self.engine.decide_visible(&id, v).await;
+                            let what = match v { Some(true) => "validé", Some(false) => "refusé", None => "remis à plus tard" };
+                            c.session.note(&format!("Monsieur a {what} l'action proposée. Résultat : {reply}")).await;
                             self.say_text(&reply).await;
                             self.hud(HudCommand::Presence(Presence::Listening));
                             continue;
                         }
+                    }
                     // alertes récentes d'Alfred : rappelées avant chaque demande (même dans une nouvelle conversation)
                     self.remind_alerts(c).await;
                     match self.turn(c, &said, &mut rx, &mut queue).await {

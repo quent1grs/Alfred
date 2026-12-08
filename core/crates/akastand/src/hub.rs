@@ -58,7 +58,6 @@ impl Hub {
             voice: voice.clone(),
             hud: engine.hud.clone(),
             open: engine.opener(false, String::new()),
-            decide: engine.decider(),
             engine: engine.clone(),
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
             hide_after: Duration::from_secs(s.hud.hide_after_secs as u64),

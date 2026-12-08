@@ -86,6 +86,8 @@ struct Ui {
     _hud: WindowHandle<HudView>,
     hud_view: Entity<HudView>,
     confirm: Option<WindowHandle<ConfirmView>>,
+    /// Confirmations en attente derrière celle affichée : une seule visible, pour qu'un « oui » ne vise qu'elle.
+    confirm_queue: std::collections::VecDeque<akastan_core::hud::Confirm>,
     /// Surfaces cliquables d'Alfred : une fenêtre flottante chacune (le HUD laisse passer les clics).
     surface_windows: std::collections::HashMap<String, (WindowHandle<SurfaceWindow>, Bounds<gpui_kit::Pixels>)>,
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
@@ -176,11 +178,15 @@ impl Ui {
                 return;
             }
             HudCommand::ConfirmDone(id) => {
+                self.confirm_queue.retain(|c| &c.action_id != id);
                 if self.confirm.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|v| &v.confirm.action_id == id)) {
                     self.close_confirm(cx);
                 }
             }
-            HudCommand::Clear => self.close_confirm(cx),
+            HudCommand::Clear => {
+                self.confirm_queue.clear();
+                self.close_confirm(cx);
+            }
             _ => {}
         }
         let ui = matches!(cmd, HudCommand::Ui(_) | HudCommand::Clear | HudCommand::ClearTransient);
@@ -302,12 +308,26 @@ impl Ui {
     }
 
     fn open_confirm(&mut self, c: akastan_core::hud::Confirm, cx: &mut App) {
-        self.close_confirm(cx);
+        if let Some(w) = &self.confirm {
+            match w.read(cx).map(|v| v.confirm.action_id.clone()) {
+                // la même action, mise à jour (« plutôt à 15 h ») : la carte est remplacée
+                Ok(id) if id == c.action_id => self.close_window_only(cx),
+                // une autre est déjà à l'écran : celle-ci attend son tour
+                Ok(_) => {
+                    self.confirm_queue.retain(|q| q.action_id != c.action_id);
+                    self.confirm_queue.push_back(c);
+                    return;
+                }
+                Err(_) => self.confirm = None,
+            }
+        }
         let Some(display) = cx.primary_display() else { return };
         let b = display.bounds();
         // en haut à gauche, au même alignement que les cartes (la fenêtre déborde de sa marge d'ombre)
         let origin = b.origin + point(px(44.0 - confirm_view::MARGIN), px(72.0 - confirm_view::MARGIN));
-        let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(confirm_view::HEIGHT)) };
+        let height = confirm_view::height(&c);
+        let id = c.action_id.clone();
+        let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(height)) };
         let mut opts = overlay_options(bounds, Some(display.id()));
         opts.focus = true;
         let events = self.events.clone();
@@ -316,17 +336,31 @@ impl Ui {
             cx.new(|_| ConfirmView::new(c, events))
         }) {
             self.confirm = Some(w);
+            // la carte est réellement à l'écran : la voix pourra la valider après le délai de sécurité
+            let _ = self.events.send(HudEvent::ConfirmShown(id));
             // la pile de gauche du HUD descend sous la confirmation (jamais l'une sur l'autre)
             self.hud_view.update(cx, |h, cx| {
-                h.confirm_h = confirm_view::HEIGHT - 2.0 * confirm_view::MARGIN + 16.0;
+                h.confirm_h = height - 2.0 * confirm_view::MARGIN + 16.0;
                 cx.notify();
             });
         }
     }
 
-    fn close_confirm(&mut self, cx: &mut App) {
+    /// Retire la fenêtre de confirmation (et prévient le moteur), sans passer à la suivante.
+    fn close_window_only(&mut self, cx: &mut App) {
         if let Some(w) = self.confirm.take() {
+            if let Ok(id) = w.read(cx).map(|v| v.confirm.action_id.clone()) {
+                let _ = self.events.send(HudEvent::ConfirmHidden(id));
+            }
             let _ = w.update(cx, |_, window, _| window.remove_window());
+        }
+    }
+
+    fn close_confirm(&mut self, cx: &mut App) {
+        self.close_window_only(cx);
+        // la suivante prend sa place
+        if let Some(next) = self.confirm_queue.pop_front() {
+            return self.open_confirm(next, cx);
         }
         self.hud_view.update(cx, |h, cx| {
             if h.confirm_h != 0.0 {
@@ -386,6 +420,8 @@ impl Ui {
             HudCommand::Confirm(akastan_core::hud::Confirm {
                 action_id: "demo".into(),
                 text: "Archiver les 12 lettres d'information reçues cette semaine ?".into(),
+                lasting: false,
+                detail: String::new(),
             }),
             cx,
         );
@@ -453,7 +489,7 @@ pub fn run(cfg: UiConfig) {
         };
 
         hud_view.update(cx, |v, _| v.events = Some(ui_tx.clone()));
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, confirm_queue: Default::default(), surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }

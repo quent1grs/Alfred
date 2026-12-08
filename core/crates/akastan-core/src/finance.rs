@@ -218,6 +218,7 @@ pub fn treasury_alert(p: &Projection, today: NaiveDate, currency: &str, critical
         details: serde_json::json!({"compte": p.account_id}),
         // découvert imminent : critique, il passe même pendant un appel
         score: (level == Level::Urgent).then_some(9.5),
+        prepared: None,
     })
 }
 

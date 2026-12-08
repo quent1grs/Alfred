@@ -276,8 +276,8 @@ pub async fn status(d: &Device) -> Result<Value> {
         "muet": r["volume"]["muted"].as_bool(),
         "au_repos": app.is_none_or(|a| a["isIdleScreen"].as_bool().unwrap_or(false)),
     });
-    if let Some((transport, _)) = Conn::media_app(&r) {
-        if let Ok(m) = c.media(&transport).await
+    if let Some((transport, _)) = Conn::media_app(&r)
+        && let Ok(m) = c.media(&transport).await
             && !m.is_null()
         {
             let meta = &m["media"]["metadata"];
@@ -291,7 +291,6 @@ pub async fn status(d: &Device) -> Result<Value> {
                 "image": meta["images"].as_array().and_then(|i| i.first()).and_then(|i| i["url"].as_str()),
             });
         }
-    }
     Ok(out)
 }
 

@@ -1,11 +1,14 @@
 //! Demande de validation : petite fenêtre flottante cliquable en haut à gauche (le reste du HUD laisse passer
 //! les clics), avec 15 secondes pour accepter ; sans réponse, l'action est annulée (rien ne part sans un oui).
-//! Monsieur peut aussi répondre « je confirme » à voix haute.
+//! Une action préparée par Alfred de lui-même (`lasting`) n'a pas de compte à rebours : elle reste jusqu'à la
+//! décision ou l'expiration fixée par le moteur, avec l'aperçu du brouillon.
+//! Monsieur peut aussi répondre « oui », « non » ou « plus tard » à voix haute, une fois la carte à l'écran depuis
+//! 0,9 s (vérifié par le moteur).
 
 use std::time::{Duration, Instant};
 
 use akastan_core::hud::{Confirm, HudEvent};
-use gpui_kit::{Context, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div, px, relative};
+use gpui_kit::{Context, FontWeight, prelude::FluentBuilder as _, InteractiveElement, IntoElement, MouseButton, ParentElement, Render, Styled, Window, div, px, relative};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::{hud_view, theme};
@@ -15,6 +18,13 @@ use crate::{hud_view, theme};
 pub const MARGIN: f32 = 36.0;
 pub const WIDTH: f32 = 440.0 + 2.0 * MARGIN;
 pub const HEIGHT: f32 = 184.0 + 2.0 * MARGIN;
+/// Place réservée à l'aperçu d'une action préparée (6 lignes au plus).
+const DETAIL_H: f32 = 140.0;
+
+/// Hauteur de la fenêtre selon la demande (avec ou sans aperçu).
+pub fn height(c: &Confirm) -> f32 {
+    if c.detail.trim().is_empty() { HEIGHT } else { HEIGHT + DETAIL_H }
+}
 /// Temps laissé pour accepter.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -54,8 +64,9 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui_kit::Sta
 
 impl Render for ConfirmView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // compte à rebours : un rafraîchissement par 100 ms pendant 15 s, puis plus rien
-        if !self.ticking {
+        let lasting = self.confirm.lasting;
+        // compte à rebours : un rafraîchissement par 100 ms pendant 15 s, puis plus rien (aucun pour une action préparée)
+        if !self.ticking && !lasting {
             self.ticking = true;
             cx.spawn(async move |this, cx| {
                 loop {
@@ -72,7 +83,7 @@ impl Render for ConfirmView {
             .detach();
         }
         let left = TIMEOUT.saturating_sub(self.opened.elapsed());
-        if left.is_zero() && !self.expired {
+        if left.is_zero() && !self.expired && !lasting {
             // délai écoulé : refus (jamais d'action sans accord explicite)
             self.expired = true;
             let _ = self.events.send(HudEvent::Decide { action_id: self.confirm.action_id.clone(), approve: false });
@@ -95,12 +106,16 @@ impl Render for ConfirmView {
                 div()
                     .flex()
                     .justify_between()
-                    .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(theme::accent_light(), 0.75)).child("CONFIRMATION"))
-                    .child(div().text_size(px(12.0)).line_height(px(13.0)).text_color(theme::faint()).child(format!("{} s", left.as_secs_f32().ceil() as u32))),
+                    .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::alpha(theme::accent_light(), 0.75)).child(if lasting { "PRÊT À VALIDER" } else { "CONFIRMATION" }))
+                    .when(!lasting, |d| d.child(div().text_size(px(12.0)).line_height(px(13.0)).text_color(theme::faint()).child(format!("{} s", left.as_secs_f32().ceil() as u32)))),
             )
             // barre qui se vide : le temps restant pour accepter
-            .child(div().h(px(2.0)).w_full().rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.15)).child(div().h_full().w(relative(frac)).rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.8))))
-            .child(div().flex_1().text_size(px(15.0)).line_height(px(22.0)).child(self.confirm.text.clone()))
+            .when(!lasting, |d| d.child(div().h(px(2.0)).w_full().rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.15)).child(div().h_full().w(relative(frac)).rounded(px(1.0)).bg(theme::alpha(theme::accent(), 0.8)))))
+            .child(div().flex_1().text_size(px(15.0)).line_height(px(22.0)).child(if lasting { self.confirm.text.lines().next().unwrap_or_default().to_string() } else { self.confirm.text.clone() }))
+            // aperçu du brouillon : ce qui partira, mot pour mot
+            .when(!self.confirm.detail.trim().is_empty(), |d| {
+                d.child(div().max_h(px(DETAIL_H - 14.0)).overflow_hidden().px(px(12.0)).py(px(8.0)).rounded(px(8.0)).bg(theme::inset()).text_size(px(13.0)).line_height(px(19.0)).text_color(theme::muted()).child(self.confirm.detail.clone()))
+            })
             .child(
                 div()
                     .flex()
@@ -109,10 +124,10 @@ impl Render for ConfirmView {
                     .child(button("yes", "Confirmer", true).on_mouse_down(MouseButton::Left, move |_, _, _| {
                         let _ = yes_tx.send(HudEvent::Decide { action_id: yes_id.clone(), approve: true });
                     }))
-                    .child(button("no", "Annuler", false).on_mouse_down(MouseButton::Left, move |_, _, _| {
+                    .child(button("no", if lasting { "Ignorer" } else { "Annuler" }, false).on_mouse_down(MouseButton::Left, move |_, _, _| {
                         let _ = no_tx.send(HudEvent::Decide { action_id: no_id.clone(), approve: false });
                     }))
-                    .child(div().text_size(px(12.0)).text_color(theme::faint()).child("ou dites « je confirme »")),
+                    .child(div().text_size(px(12.0)).text_color(theme::faint()).child(if lasting { "ou dites « oui » ou « plus tard »" } else { "ou dites « oui »" })),
             );
         div().size_full().p(px(MARGIN)).font_family(theme::DISPLAY).text_color(theme::text()).child(hud_view::arrive(&key, card))
     }

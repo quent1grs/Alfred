@@ -21,8 +21,8 @@ Garde-fous de Monsieur :
 | Micro (autre app) et caméra en usage : `akastand/src/attention.rs` (objets processus CoreAudio, CoreMediaIO, écouteurs) | fait 08/12 |
 | Frappe soutenue : compteur de touches du système, relevé toutes les 10 s (30 s au repos) | fait 08/12 |
 | File d'attente : en appel ou en flow, URGENT de note < 9 gardé ; mini-briefing à la fin (`Pipeline::set_busy`) | fait 08/12 |
-| Objet `PreparedAction` porté par l'alerte, carte « Confirmer » unique, « Oui » vocal sous le garde-fou 3 | à faire |
-| Carte retirée dès validation ou refus | à faire |
+| Objet `PreparedAction` porté par l'alerte (réponse à un mail rédigée en local), carte « Confirmer » unique, une seule visible à la fois ; « oui » / « non » / « plus tard » vocal seulement carte à l'écran depuis 0,9 s ; 30 min au plus puis retour au briefing | fait 08/12 |
+| Carte retirée dès validation ou refus | fait 08/12 |
 
 ## Phase 2 : corrélation inter-silos (pilier 4), ~3 j
 

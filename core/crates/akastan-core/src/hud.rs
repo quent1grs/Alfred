@@ -339,6 +339,13 @@ impl Card {
 pub struct Confirm {
     pub action_id: String,
     pub text: String,
+    /// Action préparée par Alfred de lui-même : pas de compte à rebours de 15 s, la carte reste jusqu'à la
+    /// décision ou l'expiration fixée par le moteur (puis l'action repasse au briefing).
+    #[serde(default)]
+    pub lasting: bool,
+    /// Aperçu (texte du brouillon), affiché sous le résumé.
+    #[serde(default)]
+    pub detail: String,
 }
 
 /// Ordres du moteur vers l'interface.
@@ -375,6 +382,11 @@ pub enum HudCommand {
 #[serde(tag = "e", content = "v", rename_all = "snake_case")]
 pub enum HudEvent {
     Decide { action_id: String, approve: bool },
+    /// La carte de confirmation est réellement à l'écran (fenêtre ouverte) : la voix peut valider après un court
+    /// délai de sécurité, jamais avant ni en arrière-plan.
+    ConfirmShown(String),
+    /// La carte de confirmation a quitté l'écran.
+    ConfirmHidden(String),
     Dismiss(String),
     /// Geste sur une carte du HUD : `dismiss` (glissée), `pin` (épinglée), `hover` (regardée) ; noté pour
     /// qu'Alfred apprenne ce qui sert.
@@ -742,7 +754,7 @@ mod tests {
         assert!(s.visible());
         s.apply(HudCommand::Clear);
         assert!(!s.visible());
-        s.apply(HudCommand::Confirm(Confirm { action_id: "1".into(), text: "Archiver ?".into() }));
+        s.apply(HudCommand::Confirm(Confirm { action_id: "1".into(), text: "Archiver ?".into(), lasting: false, detail: String::new() }));
         assert!(s.visible());
         assert!(!s.apply(HudCommand::ConfirmDone("2".into())));
         assert!(s.apply(HudCommand::ConfirmDone("1".into())));

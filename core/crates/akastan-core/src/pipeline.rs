@@ -14,7 +14,7 @@ use chrono::{DateTime, Timelike, Utc};
 use chrono_tz::Tz;
 use rusqlite::params;
 
-use crate::domain::{Alert, Event, Level};
+use crate::domain::{Alert, Event, Level, PreparedAction};
 use crate::error::Result;
 use crate::memory::Memory;
 use crate::store::{Db, new_id, now_ms};
@@ -138,6 +138,15 @@ impl Pipeline {
             details["survenu"] = serde_json::json!(e.occurred_at.to_rfc3339());
             a.details = details;
             a.score = e.forced.is_none().then(|| decisions.get(&e.fingerprint()).map(|d| d.score)).flatten();
+            // mail qui demande une action, assez important pour déranger : la réponse est déjà rédigée
+            if let Some(d) = decisions.get(&e.fingerprint())
+                && e.forced.is_none()
+                && level == Level::Urgent
+                && d.action_now
+                && !d.suspicious
+            {
+                a.prepared = self.prepare_reply(e).await;
+            }
             if e.forced.is_some() {
                 a.origin = "rule".into();
             }
@@ -146,6 +155,23 @@ impl Pipeline {
             }
         }
         Ok(out)
+    }
+
+    /// Réponse à un mail, prête à valider (envoi seulement après l'accord de Monsieur).
+    async fn prepare_reply(&self, e: &Event) -> Option<PreparedAction> {
+        if e.source != "gmail" || e.bulk {
+            return None;
+        }
+        let to = e.hints.get("from")?.as_str()?.to_string();
+        let body = self.vigile.draft_reply(e).await?;
+        let subject = if e.title.to_lowercase().starts_with("re:") { e.title.clone() } else { format!("Re: {}", e.title) };
+        let who = to.split('<').next().unwrap_or(&to).trim().trim_matches('"').to_string();
+        Some(PreparedAction {
+            action: "gmail.send".into(),
+            params: serde_json::json!({"to": to, "subject": subject, "body": body, "reply_to_message_id": e.external_id}),
+            summary: format!("Répondre à {}", if who.is_empty() { &to } else { &who }),
+            detail: body,
+        })
     }
 
     /// Anti-spam, heures calmes, puis escalade selon la présence.
@@ -180,17 +206,7 @@ impl Pipeline {
     }
 
     async fn store_feed(&self, a: &Alert) -> Result<()> {
-        let (topic, level, source, title, body, reason) =
-            (a.topic.clone(), a.level as i64, a.source.clone(), a.title.clone(), a.body.clone(), a.reason.clone());
-        self.db
-            .call(move |c| {
-                c.execute(
-                    "INSERT INTO feed (id, topic, level, source, title, body, reason, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                    params![new_id(), topic, level, source, title, body, reason, now_ms()],
-                )?;
-                Ok(())
-            })
-            .await
+        record_feed(&self.db, a).await
     }
 
     /// Pendant les heures calmes, un URGENT devient BRIEFING : personne n'est réveillé la nuit pour une alerte
@@ -258,6 +274,20 @@ impl Pipeline {
         tracing::info!(sujet = %topic, regle = %rule, "Vigile : règle personnelle retenue");
         Ok(rule)
     }
+}
+
+/// Inscrit une alerte dans le fil (consulté par le briefing et la conversation).
+pub async fn record_feed(db: &Db, a: &Alert) -> Result<()> {
+    let (topic, level, source, title, body, reason) =
+        (a.topic.clone(), a.level as i64, a.source.clone(), a.title.clone(), a.body.clone(), a.reason.clone());
+    db.call(move |c| {
+        c.execute(
+            "INSERT INTO feed (id, topic, level, source, title, body, reason, created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![new_id(), topic, level, source, title, body, reason, now_ms()],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
