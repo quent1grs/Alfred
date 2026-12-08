@@ -240,7 +240,13 @@ mod mac {
     /// Recalcule l'état ; écoute au passage les nouveaux processus et caméras.
     fn refresh() {
         let mut who = None;
-        for p in audio_ids(SYSTEM, PROCESSES) {
+        let processes = audio_ids(SYSTEM, PROCESSES);
+        let cameras = camera_ids();
+        // objets disparus oubliés : un identifiant réutilisé plus tard par macOS sera de nouveau écouté
+        if let Some(set) = WATCHED.lock().unwrap().as_mut() {
+            set.retain(|(kind, id)| *id == SYSTEM || if *kind == 0 { processes.contains(id) } else { cameras.contains(id) });
+        }
+        for p in processes {
             listen(0, p, RUNNING_INPUT);
             if who.is_none() && audio_u32(p, RUNNING_INPUT) == Some(1) {
                 let pid = audio_u32(p, PID).map(|v| v as i32).unwrap_or(-1);
@@ -249,7 +255,7 @@ mod mac {
                 }
             }
         }
-        for c in camera_ids() {
+        for c in cameras {
             listen(1, c, RUNNING_SOMEWHERE);
             if who.is_none() && camera_running(c) {
                 who = Some("caméra".into());

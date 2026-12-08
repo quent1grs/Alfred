@@ -27,7 +27,7 @@ function run() {
   try {
     var f = p.attributes.byName('AXFocusedUIElement').value();
     var s = f.attributes.byName('AXSelectedText').value();
-    if (s) out.selection = s;
+    if (s) out.selection = ObjC.unwrap(s).toString().slice(0, MAX);
   } catch (e) {}
   var a = out.app;
   try {

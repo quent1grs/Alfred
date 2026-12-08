@@ -15,7 +15,7 @@ static PATTERNS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
         ("IBAN", Regex::new(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){2,7}(?:\s?[A-Z0-9]{1,4})?\b").unwrap()),
         ("CARD", Regex::new(r"\b(?:\d[ -]?){13,19}\b").unwrap()),
         ("EMAIL", Regex::new(r"\b[\w.+-]+@[\w-]+\.[\w.-]+\b").unwrap()),
-        ("URL", Regex::new(r"(?i)https?://\S+[?&](?:token|key|sig|code)=\S+").unwrap()),
+        ("URL", Regex::new(r"(?i)https?://\S+[?&](?:token|key|sig|code|secret|auth|api_key|access_token|jwt|password)=\S+").unwrap()),
         ("PHONE", Regex::new(r"(?:\+\d{1,3}[\s.]?|\b0)[1-9](?:[\s.-]?\d{2}){4}\b").unwrap()),
     ]
 });
@@ -48,7 +48,12 @@ impl Tokenizer {
     pub fn regex_pass(&mut self, text: &str) -> String {
         let mut out = text.to_string();
         for (kind, pat) in PATTERNS.iter() {
-            out = pat.replace_all(&out, |c: &regex::Captures| self.token_for(&c[0], kind)).into_owned();
+            out = pat
+                .replace_all(&out, |c: &regex::Captures| {
+                    // une suite de chiffres n'est une carte que si la clé de Luhn est juste (pas un horodatage ni un id)
+                    if *kind == "CARD" && !luhn(&c[0]) { c[0].to_string() } else { self.token_for(&c[0], kind) }
+                })
+                .into_owned();
         }
         out
     }
@@ -84,9 +89,29 @@ pub fn restore(text: &str, mapping: &Mapping) -> String {
     out
 }
 
+/// Clé de Luhn (numéros de carte) ; espaces et tirets ignorés.
+fn luhn(s: &str) -> bool {
+    let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
+    if digits.len() < 13 {
+        return false;
+    }
+    let sum: u32 = digits.iter().rev().enumerate().map(|(i, &d)| if i % 2 == 1 { let x = d * 2; if x > 9 { x - 9 } else { x } } else { d }).sum();
+    sum.is_multiple_of(10)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cards_need_a_valid_luhn_key() {
+        assert!(luhn("4111 1111 1111 1111"));
+        assert!(!luhn("1733673600000")); // horodatage Unix en millisecondes
+        let mut a = Tokenizer::default();
+        let out = a.regex_pass("carte 4111-1111-1111-1111, envoyé à 1733673600000");
+        assert!(out.contains("[CARD_1]") && out.contains("1733673600000"));
+        assert!(a.regex_pass("https://x.fr/cb?access_token=abc").contains("[URL_"));
+    }
 
     #[test]
     fn regex_tokens_are_consistent_and_reversible() {

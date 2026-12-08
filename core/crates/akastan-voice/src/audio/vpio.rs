@@ -79,9 +79,11 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
     let _ = unit.set_property(kAUVoiceIOProperty_OtherAudioDuckingConfiguration, Scope::Global, Element::Output, Some(&duck));
     unit.initialize()?;
     type Args = render_callback::Args<data::NonInterleaved<f32>>;
+    // fil temps réel de CoreAudio : jamais d'attente sur un verrou (un bloc perdu vaut mieux qu'une coupure)
     unit.set_input_callback(move |args: Args| {
         if let Some(ch) = args.data.channels().next()
-            && let Some(tx) = MIC.lock().unwrap().as_ref()
+            && let Ok(mic) = MIC.try_lock()
+            && let Some(tx) = mic.as_ref()
         {
             let _ = tx.send(super::resample(ch, UNIT_RATE, RATE));
         }
@@ -89,7 +91,12 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
     })?;
     unit.set_render_callback(move |args: Args| {
         let mut data = args.data;
-        let mut q = buf.samples.lock().unwrap();
+        let Ok(mut q) = buf.samples.try_lock() else {
+            for ch in data.channels_mut() {
+                ch.fill(0.0);
+            }
+            return Ok(());
+        };
         let mut peak = 0.0f32;
         for ch in data.channels_mut() {
             for s in ch.iter_mut() {
