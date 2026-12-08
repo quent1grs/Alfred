@@ -50,7 +50,7 @@ fn clean(content: &str) -> Result<String> {
         return Err(Error::InvalidParams(format!("bloc trop long (au plus {MAX_BLOCK} caractères) : condense-le")));
     }
     let lower = t.to_lowercase();
-    if ["mot de passe", "password", "code pin", "code secret", "iban", "numéro de carte"].iter().any(|s| lower.contains(s)) {
+    if ["mot de passe", "password", "code pin", "code secret", "iban", "numéro de carte"].iter().any(|s| lower.contains(s)) || crate::anonymizer::has_bank_number(&t) {
         return Err(Error::InvalidParams("jamais de secret dans la mémoire".into()));
     }
     Ok(t)
@@ -177,7 +177,14 @@ pub async fn search(db: &Db, query: &str) -> Result<Value> {
             Ok(out)
         })
         .await?;
-    let mut hits: Vec<(usize, &(String, String, i64))> = rows.iter().map(|r| (words.iter().filter(|w| fold(&r.1).contains(w.as_str())).count(), r)).filter(|(n, _)| *n > 0).collect();
+    let mut hits: Vec<(usize, &(String, String, i64))> = rows
+        .iter()
+        .map(|r| {
+            let folded = fold(&r.1);
+            (words.iter().filter(|w| folded.contains(w.as_str())).count(), r)
+        })
+        .filter(|(n, _)| *n > 0)
+        .collect();
     hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.2.cmp(&a.1.2)));
     Ok(json!(hits.iter().take(15).map(|(_, r)| json!({"type": r.0, "texte": r.1, "date": crate::store::from_ms(r.2).format("%d/%m/%Y").to_string()})).collect::<Vec<_>>()))
 }
@@ -201,10 +208,17 @@ pub const REORGANIZE_SYSTEM: &str = "Tu ranges la mémoire de travail d'un major
 Pour chaque bloc, écris un texte court (700 caractères au plus), factuel, à la troisième personne (« Monsieur… »), sans doublon, en gardant ce qui reste vrai et en retirant ce qui est dépassé. \
 N'invente rien : uniquement ce que disent les notes et les blocs actuels. Jamais de mot de passe, de code ni de numéro bancaire. Bloc sans information : chaîne vide.";
 
+/// Notes envoyées au modèle local à chaque rangement : les plus récentes (les anciennes sont déjà fondues dans
+/// les blocs actuels, qui accompagnent la requête), pour ne pas saturer le contexte de qwen3:8b après des mois.
+const REORGANIZE_NOTES: usize = 50;
+
 /// Réorganise les blocs à partir des notes (consolidation de la nuit) ; `true` si quelque chose a changé.
 pub async fn reorganize(blocks: &Blocks, notes: &crate::notes::Notes, llm: &dyn crate::llm::Backend) -> bool {
     use crate::llm::{Message, Request};
-    let list = notes.list().await.unwrap_or_default();
+    let mut list = notes.list().await.unwrap_or_default();
+    // triées par date de création : on garde la fin
+    let skip = list.len().saturating_sub(REORGANIZE_NOTES);
+    list.drain(..skip);
     if list.is_empty() {
         return false;
     }
@@ -249,6 +263,10 @@ mod tests {
         assert!(b.set("inconnu", "x").await.is_err());
         assert!(b.set("monsieur", &"x".repeat(MAX_BLOCK + 1)).await.is_err());
         assert!(b.set("service", "Son code PIN est 1234").await.is_err());
+        assert!(b.set("service", "Carte 4111 1111 1111 1111").await.is_err());
+        assert!(b.set("service", "Compte FR76 3000 6000 0112 3456 7890 189").await.is_err());
+        assert!(b.set("habitudes", "Réveil le 08/12/2026 vers 7 h, appel au 1733673600000").await.is_ok());
+        b.set("habitudes", "").await.unwrap();
         b.set("proches", "").await.unwrap();
         assert!(b.list().await.unwrap().iter().all(|x| x.content.is_empty()));
         let notes = crate::notes::Notes::new(db.clone());

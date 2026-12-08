@@ -399,11 +399,12 @@ impl Connector for Gmail {
                 }
             })
             .summary(|p| format!("Ranger les pièces jointes dans Documents/{}", p["dossier"].as_str().unwrap_or("?"))),
-            ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail).", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}}}), move |p: Value| {
+            ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail).", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "complet": {"type": "boolean", "description": "corps jusqu'à 1 500 caractères au lieu d'un extrait de 400"}}}), move |p: Value| {
                 let g = a.clone();
                 async move {
                     let msgs = g.search(p["query"].as_str().unwrap_or("in:inbox"), 10).await?;
-                    Ok(json!(msgs.iter().map(|m| json!({"id": m.id, "fil": m.thread_id, "de": m.from, "objet": m.subject, "date": m.date, "facture": m.invoice, "pieces_jointes": m.attachments, "extrait": m.snippet.chars().take(400).collect::<String>()})).collect::<Vec<_>>()))
+                    let cap = if p["complet"].as_bool().unwrap_or(false) { 1500 } else { 400 };
+                    Ok(json!(msgs.iter().map(|m| json!({"id": m.id, "fil": m.thread_id, "de": m.from, "objet": m.subject, "date": m.date, "facture": m.invoice, "pieces_jointes": m.attachments, "extrait": m.snippet.chars().take(cap).collect::<String>()})).collect::<Vec<_>>()))
                 }
             })
             .read_only(),

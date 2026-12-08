@@ -89,6 +89,15 @@ pub fn restore(text: &str, mapping: &Mapping) -> String {
     out
 }
 
+/// Le texte contient-il un IBAN ou un numéro de carte réel (clé de Luhn juste) ?
+pub fn has_bank_number(text: &str) -> bool {
+    PATTERNS.iter().any(|(kind, pat)| match *kind {
+        "IBAN" => pat.is_match(text),
+        "CARD" => pat.find_iter(text).any(|m| luhn(m.as_str())),
+        _ => false,
+    })
+}
+
 /// Clé de Luhn (numéros de carte) ; espaces et tirets ignorés.
 fn luhn(s: &str) -> bool {
     let digits: Vec<u32> = s.chars().filter_map(|c| c.to_digit(10)).collect();
