@@ -8,8 +8,12 @@ publish.workspace = true
 [dependencies]
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 akastan-link = { version = "0.2.0", path = "../akastan-link" }
+akastan-voice = { version = "0.2.0", path = "../akastan-voice" }
 chrono = "0.4.45"
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+# image de la scène déformée par les vagues de l'accueil (déjà tirée par GPUI)
+image = { version = "0.25", default-features = false }
 global-hotkey = "0.8.0"
 gpui-kit = "0.12.0"
 gpui-component = "0.12.0"
@@ -22,7 +26,13 @@ url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSEvent"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSEvent", "NSAppearance", "NSWorkspace", "NSRunningApplication"] }
+# luminosité de l'écran derrière le HUD (une petite capture sans les fenêtres d'Akastan)
+block2 = "0.6"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-foundation = "0.3"
+objc2-screen-capture-kit = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_SystemInformation"] }

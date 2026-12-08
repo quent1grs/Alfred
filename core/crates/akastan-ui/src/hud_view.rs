@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use akastan_core::hud::{Body, Card, CardKind, HudEvent, HudState, Presence, Row};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, PathBuilder, Pixels, Render, Rgba, SharedString,
+    Animation, AnimationExt as _, AnyElement, Bounds, Context, FontWeight, IntoElement, ParentElement, Pixels, Render, SharedString,
     Styled, Window, canvas, div, ease_in_out, linear_color_stop, linear_gradient, point, prelude::*, px, relative,
 };
 
@@ -28,6 +28,8 @@ pub struct HudView {
     pub drag: Option<Drag>,
     /// Cartes que Monsieur a déplacées : leur coin haut-gauche, dans la fenêtre.
     pub moved: std::collections::HashMap<String, gpui_kit::Point<Pixels>>,
+    /// Hauteur occupée en haut à gauche par la fenêtre de confirmation (0 sans elle) : la pile de gauche commence dessous.
+    pub confirm_h: f32,
     /// Après un congé, l'élan du trackpad est ignoré jusqu'à cet instant.
     quiet_until: std::time::Instant,
     /// Dernier mouvement à deux doigts (une pause ramène la carte en place).
@@ -62,6 +64,7 @@ impl HudView {
             hits: Rc::new(RefCell::new(Vec::new())),
             drag: None,
             moved: Default::default(),
+            confirm_h: 0.0,
             appeared: 0,
             quiet_until: std::time::Instant::now(),
             last_swipe: std::time::Instant::now(),
@@ -239,171 +242,37 @@ pub(crate) enum Tone {
     Urgent,
 }
 
-/// Plaque holographique en noir et blanc : verre noir transparent, reflets blancs en diagonale, fines lignes de
-/// balayage, filet de lumière blanche en haut ; un contour violet très fin. Pas d'ombre. Importante : contour plus
-/// marqué ; urgente : contour corail. Tout est fixe : rien ne bouge au repos.
-/// Point du contour arrondi (rectangle `w` × `h`, rayon `r`) à l'abscisse curviligne `s`, en partant du haut à gauche.
-fn rim_point(w: f32, h: f32, r: f32, s: f32) -> (f32, f32) {
-    let (sw, sh) = ((w - 2.0 * r).max(0.0), (h - 2.0 * r).max(0.0));
-    let arc = std::f32::consts::FRAC_PI_2 * r;
-    let total = 2.0 * (sw + sh) + 4.0 * arc;
-    let mut s = s.rem_euclid(total);
-    // côtés et coins dans l'ordre : haut, coin haut droit, droite, coin bas droit, bas, coin bas gauche, gauche, coin haut gauche
-    let corner = |cx: f32, cy: f32, a0: f32, s: f32| {
-        let a = a0 + s / r.max(0.001);
-        (cx + r * a.cos(), cy + r * a.sin())
-    };
-    use std::f32::consts::PI;
-    if s < sw { return (r + s, 0.0) }
-    s -= sw;
-    if s < arc { return corner(w - r, r, -PI / 2.0, s) }
-    s -= arc;
-    if s < sh { return (w, r + s) }
-    s -= sh;
-    if s < arc { return corner(w - r, h - r, 0.0, s) }
-    s -= arc;
-    if s < sw { return (w - r - s, h) }
-    s -= sw;
-    if s < arc { return corner(r, h - r, PI / 2.0, s) }
-    s -= arc;
-    if s < sh { return (0.0, h - r - s) }
-    s -= sh;
-    corner(r, r, PI, s.min(arc))
-}
-
-/// Horloge commune des contours (secondes depuis le lancement).
-fn rim_clock() -> f32 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f32()
-}
-
-/// Images par seconde du contour : assez pour un mouvement lent fluide, quatre fois moins qu'un écran à 120 Hz.
-const RIM_FPS: u64 = 30;
-
-thread_local! {
-    /// Fenêtres dont la prochaine image du contour est déjà demandée (une seule demande par fenêtre).
-    static RIM_PENDING: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
-}
-
-/// Demande l'image suivante de la fenêtre dans 1/30 s (et non à chaque rafraîchissement de l'écran).
-fn rim_schedule(window: &mut Window, cx: &mut gpui_kit::App) {
-    let id = window.window_handle().window_id().as_u64();
-    if !RIM_PENDING.with(|p| p.borrow_mut().insert(id)) {
-        return;
-    }
-    window
-        .spawn(cx, async move |cx| {
-            cx.background_executor().timer(Duration::from_millis(1000 / RIM_FPS)).await;
-            RIM_PENDING.with(|p| p.borrow_mut().remove(&id));
-            let _ = cx.update(|window, _| window.refresh());
-        })
-        .detach();
-}
-
-/// Mélange de deux couleurs (`k` de 0 à 1).
-fn mix(a: Rgba, b: Rgba, k: f32) -> Rgba {
-    let l = |x: f32, y: f32| x + (y - x) * k;
-    Rgba { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), a: l(a.a, b.a) }
-}
-
-/// Fluide sur le contour : trois coulées lentes qui naissent, glissent le long du bord et s'effacent, en dégradé du
-/// lavande vers un jaune paille, en tons pastel (jamais vifs). Redessinées à 30 images par seconde tant qu'une carte est visible.
-fn rim_light(urgent: bool) -> impl IntoElement {
-    canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, cx| {
-        let (x0, y0) = (f32::from(b.origin.x) + 0.25, f32::from(b.origin.y) + 0.25);
-        let (w, h) = (f32::from(b.size.width) - 0.5, f32::from(b.size.height) - 0.5);
-        if w < 20.0 || h < 20.0 {
-            return;
-        }
-        let r = theme::RADIUS.min(w / 2.0).min(h / 2.0);
-        let total = 2.0 * (w + h - 4.0 * r) + 2.0 * std::f32::consts::PI * r;
-        let t = rim_clock();
-        // décalage propre à chaque carte (sa taille) : elles ne coulent pas ensemble
-        let seed = ((w * 7.0 + h * 13.0) % 97.0) / 97.0 * std::f32::consts::TAU;
-        // pastel lumineux : lavande vive et jaune beurre
-        let violet = if urgent { gpui_kit::rgba(0xff7f93ff) } else { gpui_kit::rgba(0xb08cffff) };
-        let gold = if urgent { gpui_kit::rgba(0xffb87aff) } else { gpui_kit::rgba(0xffdf7eff) };
-        const N: usize = 16;
-        // (vitesse en tours par seconde, période d'apparition en s, longueur relative, déphasage)
-        for (k, (speed, breath, len, ph)) in [(0.045_f32, 7.0_f32, 0.42_f32, 0.0_f32), (-0.03, 9.5, 0.32, 2.1), (0.025, 12.0, 0.26, 4.3)].into_iter().enumerate() {
-            // apparition et disparition en douceur (enveloppe sinusoïdale au carré : longs creux, rien de brusque)
-            let life = (0.5 + 0.5 * (t * std::f32::consts::TAU / breath + ph + seed).sin()).powf(1.3);
-            if life < 0.02 {
-                continue;
-            }
-            // la coulée s'étire et se resserre en vivant
-            let tail = total * len * (0.6 + 0.4 * life);
-            // avance visqueuse : la coulée ralentit et repart, comme un liquide qui s'étale
-            let head = (t * speed + k as f32 * 0.33) * total + seed * total / std::f32::consts::TAU + 0.05 * total * (t * 0.35 + ph).sin() + 0.015 * total * (t * 0.9 + 2.0 * ph).sin();
-            for i in 0..N {
-                let (a, z) = (i as f32 / N as f32, (i + 1) as f32 / N as f32);
-                // le tronçon suit le contour point par point (tous les 3 px environ) : arrondis lisses dans les coins
-                let (s0, s1) = (head - tail * (1.0 - a), head - tail * (1.0 - z));
-                let steps = (((s1 - s0) / 3.0).ceil() as usize).clamp(2, 32);
-                let pts: Vec<_> = (0..=steps).map(|j| rim_point(w, h, r, s0 + (s1 - s0) * j as f32 / steps as f32)).map(|(x, y)| point(px(x0 + x), px(y0 + y))).collect();
-                // goutte : transparente et fine aux deux bouts, pleine et plus épaisse au milieu ; violet à l'arrière, doré à l'avant
-                let m = (a + z) * 0.5;
-                let body = (m * std::f32::consts::PI).sin().powf(1.1);
-                let col = mix(violet, gold, m);
-                let thick = 0.55 + 0.75 * body;
-                for (width, alpha) in [(4.5_f32, 0.26_f32), (2.2, 0.55), (1.4, 1.0)] {
-                    let mut pb = PathBuilder::stroke(px(width * thick));
-                    pb.move_to(pts[0]);
-                    for q in &pts[1..] {
-                        pb.line_to(*q);
-                    }
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, theme::alpha(col, alpha * body * life));
-                    }
-                }
-            }
-        }
-        rim_schedule(window, cx);
-    })
-    .absolute()
-    .inset_0()
-}
-
+/// Plaque de verre fumé macOS : fond dense en léger dégradé, bordure neutre de 1 px (blanc 10 %), filet lumineux en
+/// haut, lumière diagonale teintée (6 %) ; double filet macOS et ombre à deux niveaux (voir `frame`). Urgente : bordure rouge discrète. Rien ne bouge au repos.
 pub(crate) fn frame(tone: Tone) -> gpui_kit::Div {
-    let white = gpui_kit::rgba(0xffffffff);
-    let edge = match tone {
-        Tone::Neutral => theme::alpha(theme::violet(), 0.75),
-        Tone::Important => theme::violet(),
-        Tone::Urgent => theme::alpha(theme::danger(), 0.85),
+    // double filet des fenêtres macOS : contour externe sombre (net sur fond clair), contour interne lumineux (net
+    // sur fond sombre), un peu plus clair en haut ; ombre à deux niveaux, serrée puis ample
+    let outer = match tone {
+        Tone::Urgent => theme::alpha(theme::danger(), 0.6),
+        _ => theme::outer_edge(),
     };
-    // filet du haut : blanc, effacé vers les bords
-    let top_l = div().absolute().top_0().left(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(theme::alpha(white, 0.0), 0.0), linear_color_stop(theme::alpha(white, 0.55), 1.0)));
-    let top_r = div().absolute().top_0().right(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(theme::alpha(white, 0.55), 0.0), linear_color_stop(theme::alpha(white, 0.0), 1.0)));
-    let top_glow = div().absolute().top_0().left(px(theme::RADIUS * 2.0)).right(px(theme::RADIUS * 2.0)).h(px(4.0)).bg(linear_gradient(180.0, linear_color_stop(theme::alpha(white, 0.07), 0.0), linear_color_stop(theme::alpha(white, 0.0), 1.0)));
-    // reflets en diagonale : un clair en haut à gauche, un plus discret en bas à droite
-    let sheen = div().absolute().inset_0().rounded(px(theme::RADIUS)).bg(linear_gradient(135.0, linear_color_stop(theme::alpha(white, 0.07), 0.0), linear_color_stop(theme::alpha(white, 0.0), 0.5)));
-    let sheen_back = div().absolute().inset_0().rounded(px(theme::RADIUS)).bg(linear_gradient(135.0, linear_color_stop(theme::alpha(white, 0.0), 0.55), linear_color_stop(theme::alpha(white, 0.04), 1.0)));
-    // lignes de balayage, à l'écart des coins arrondis
-    let scan = canvas(|_, _, _| (), |b: Bounds<Pixels>, _, window, _| {
-        let (x0, y0) = (f32::from(b.origin.x) + theme::RADIUS * 0.6, f32::from(b.origin.y) + theme::RADIUS);
-        let (w, h) = (f32::from(b.size.width) - theme::RADIUS * 1.2, f32::from(b.size.height) - 2.0 * theme::RADIUS);
-        let mut y = 0.0;
-        while y < h {
-            window.paint_quad(gpui_kit::fill(Bounds { origin: point(px(x0), px(y0 + y)), size: gpui_kit::size(px(w), px(1.0)) }, gpui_kit::rgba(0xffffff09)));
-            y += 3.0;
-        }
-    })
-    .absolute()
-    .inset_0();
+    let top = theme::glass_top();
+    let inner = div().absolute().inset_0().rounded(px(theme::RADIUS - 1.0)).border(px(1.0)).border_color(theme::glass_edge());
+    let top_l = div().absolute().top_0().left(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(theme::alpha(top, 0.0), 0.0), linear_color_stop(top, 1.0)));
+    let top_r = div().absolute().top_0().right(px(theme::RADIUS)).w(relative(0.5)).h(px(1.0)).bg(linear_gradient(90.0, linear_color_stop(top, 0.0), linear_color_stop(theme::alpha(top, 0.0), 1.0)));
+    // lumière diagonale en haut à gauche, teintée très subtilement de la couleur d'ambiance (6 %)
+    let sheen = div().absolute().inset_0().rounded(px(theme::RADIUS)).bg(linear_gradient(135.0, linear_color_stop(theme::alpha(theme::ambience(), 0.06), 0.0), linear_color_stop(theme::alpha(theme::ambience(), 0.0), 0.55)));
+    let g = theme::shadow_gain();
+    let shadow = |a: f32, y: f32, blur: f32| gpui_kit::BoxShadow { color: gpui_kit::hsla(0.0, 0.0, 0.0, a * g), offset: point(px(0.0), px(y)), blur_radius: px(blur), spread_radius: px(0.0), inset: false };
     div()
         .relative()
         .rounded(px(theme::RADIUS))
         .bg(theme::card_fill())
-        // contour violet très fin
-        .border(px(0.5))
-        .border_color(edge)
+        .border(px(1.0))
+        .border_color(outer)
+        .shadow(vec![shadow(0.22, 2.0, 6.0), shadow(0.32, 12.0, 28.0)])
         .child(sheen)
-        .child(sheen_back)
-        .child(scan)
-        .child(top_glow)
+        .child(
+            // le contour interne, posé juste à l'intérieur du contour externe
+            div().absolute().inset_0().child(inner),
+        )
         .child(top_l)
         .child(top_r)
-        .child(rim_light(matches!(tone, Tone::Urgent)))
 }
 
 fn arrive_impl(id: &str, el: AnyElement, fill: bool) -> AnyElement {
@@ -442,68 +311,33 @@ pub(crate) fn arrive_fill<E: IntoElement + 'static>(id: &str, el: E) -> AnyEleme
 /// Horloge de l'onde (ses mouvements suivent le temps réel, sans à-coups entre deux images).
 static VOICE_CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
 
-/// Rayon du demi-cercle d'Alfred, accroché en haut de l'écran.
-const DOME_R: f32 = 42.0;
-/// Marge autour, pour les ondes qui s'en détachent.
+/// Marge autour du demi-cercle, pour son halo.
 const DOME_MARGIN: f32 = 60.0;
 
-/// Le demi-cercle d'Alfred, en haut de l'écran : deux ondes concentriques en trait violet très fin, sans fond. Quand Alfred
-/// parle, elles ondulent au rythme de sa voix et respirent ; au repos (ou quand Monsieur parle), lisses et immobiles.
-fn paint_dome(b: Bounds<Pixels>, level: f32, speaking: bool, window: &mut Window) {
+/// Alfred, en haut de l'écran : un cercle fin dans le style de l'onde et, dedans, l'onde officielle d'Alfred
+/// (la même que dans l'accueil), qui respire doucement et suit le niveau de la voix quand il y en a une.
+fn paint_dome(b: Bounds<Pixels>, level: f32, window: &mut Window) {
+    use crate::step_wave::{HUD_WAVE_H, HUD_WAVE_W, HUD_WAVE_Y, Look, paint_wave};
     let c = (f32::from(b.origin.x) + f32::from(b.size.width) / 2.0, f32::from(b.origin.y));
-    let t = if speaking { VOICE_CLOCK.elapsed().as_secs_f32() } else { 0.0 };
-    let level = if speaking { level.clamp(0.0, 1.0).max(0.12) } else { 0.0 };
-    let pi = std::f32::consts::PI;
-    // bord : ondulation nulle aux deux extrémités (là où il touche le haut de l'écran)
-    let edge = move |a: f32, r: f32, amp: f32, ph: f32| {
-        let taper = a.sin().max(0.0).powf(0.7);
-        r + amp * taper * (0.6 * (7.0 * a + t * 4.2 + ph).sin() + 0.4 * (12.0 * a - t * 5.6 + 1.7 * ph).sin())
-    };
-    let arc = |window: &mut Window, r: f32, amp: f32, ph: f32, fill: bool, wd: f32, col: Rgba| {
-        const N: usize = 72;
-        let mut pb = if fill { PathBuilder::fill() } else { PathBuilder::stroke(px(wd)) };
-        for i in 0..=N {
-            let a = pi * i as f32 / N as f32;
-            let rr = edge(a, r, amp, ph);
-            let q = point(px(c.0 + rr * a.cos()), px(c.1 + rr * a.sin()));
-            if i == 0 { pb.move_to(q) } else { pb.line_to(q) }
-        }
-        if fill {
-            pb.close();
-        }
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, col);
-        }
-    };
-    // deux ondes concentriques, chacune avec sa phase ; quand Alfred parle, elles ondulent avec sa voix et leur
-    // rayon respire
-    for (k, &(dr, ph, gain)) in [(0.0_f32, 0.0_f32, 1.0_f32), (12.0, 2.1, 0.7)].iter().enumerate() {
-        let amp = (5.0 + 16.0 * level) * level.min(1.0).max(if speaking { 0.25 } else { 0.0 }) * (1.0 + 0.3 * k as f32);
-        let r = DOME_R + dr + 6.0 * level * (t * 3.0 + ph).sin();
-        // même trait que le contour des cartes : violet, très fin
-        arc(window, r, amp, ph, false, 6.0, Rgba { a: 0.12 * gain, ..theme::violet() });
-        arc(window, r, amp, ph, false, 2.5, Rgba { a: 0.22 * gain, ..theme::violet() });
-        arc(window, r, amp, ph, false, 1.1, Rgba { a: 1.0, ..theme::violet() });
-    }
+    let t = VOICE_CLOCK.elapsed().as_secs_f32();
+    let wave = Bounds { origin: point(px(c.0 - HUD_WAVE_W / 2.0), px(c.1 + HUD_WAVE_Y - HUD_WAVE_H / 2.0)), size: gpui_kit::size(px(HUD_WAVE_W), px(HUD_WAVE_H)) };
+    paint_wave(window, wave, Look { mic: level.clamp(0.0, 1.0), hud: 1.0, ..Look::rest(t, theme::ambience()) });
 }
 
-/// Le demi-cercle d'Alfred, seul à l'écran à sa place, accroché en haut au centre.
+/// L'onde d'Alfred, seule en haut au centre de l'écran (8 px sous le bord), sans fond ni cercle : la même que dans
+/// l'onboarding, en plus grand. Redessinée à chaque image tant qu'Alfred est actif (respiration, voix).
 fn voice_wave(state: &HudState) -> AnyElement {
-    let speaking = state.presence == Presence::Speaking;
+    use crate::step_wave::{HUD_WAVE_H, HUD_WAVE_W, HUD_WAVE_Y};
     let level = state.level;
-    let (w, h) = (2.0 * (DOME_R + DOME_MARGIN), DOME_R + DOME_MARGIN);
-    let dome = if speaking {
-        // seulement pendant qu'il parle : le dôme bouge ; sinon, aucune image n'est redessinée
-        div()
-            .w(px(w))
-            .h(px(h))
-            .with_animation("dome-parle", Animation::new(Duration::from_millis(1000)).repeat(), move |d, _| {
-                d.child(canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, _| paint_dome(b, level, true, window)).size_full())
-            })
-            .into_any_element()
-    } else {
-        canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, _| paint_dome(b, level, false, window)).w(px(w)).h(px(h)).into_any_element()
-    };
+    let (w, h) = (HUD_WAVE_W + 2.0 * DOME_MARGIN, HUD_WAVE_Y + HUD_WAVE_H / 2.0 + DOME_MARGIN);
+    let dome = div()
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .with_animation("dome-onde", Animation::new(Duration::from_millis(1000)).repeat(), move |d, _| {
+            d.child(canvas(|_, _, _| (), move |b: Bounds<Pixels>, _, window, _| paint_dome(b, level, window)).absolute().inset_0())
+        })
+        .into_any_element();
     div().absolute().top_0().left_0().right_0().flex().justify_center().child(dome).into_any_element()
 }
 
@@ -593,7 +427,7 @@ fn header(c: &Card) -> AnyElement {
         .flex()
         .flex_col()
         .gap(px(3.0))
-        .child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(if urgent { theme::danger() } else { theme::muted() }).child(kind_code(c.kind)))
+        .when(urgent, |d| d.child(div().font_family(theme::DISPLAY).text_size(px(11.5)).line_height(px(13.0)).font_weight(FontWeight::MEDIUM).text_color(theme::danger()).child(kind_code(c.kind))))
         .child(
             div()
                 .flex()
@@ -607,7 +441,19 @@ fn header(c: &Card) -> AnyElement {
 
 fn card(c: &Card) -> AnyElement {
     let tone = if c.kind == CardKind::Alert { Tone::Urgent } else { Tone::Neutral };
-    let panel = frame(tone).w_full().flex().flex_col().gap(px(12.0)).p(px(theme::PAD)).child(header(c)).child(rule()).children(c.body.iter().map(|b| body(&c.id, b)));
+    // un seul titre par carte ; l'agenda porte le sien (jour et nombre d'événements)
+    let own_header = c.body.iter().any(|b| matches!(b, Body::Calendar { .. }));
+    let panel = frame(tone)
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .px(px(16.0))
+        .py(px(14.0))
+        .when(!own_header, |d| d.child(header(c)).child(rule()))
+        .children(c.body.iter().map(|b| body(&c.id, b)))
+        // alerte du Vigile : Monsieur peut dire qu'elle ne valait pas le dérangement
+        .when(c.id.starts_with("alerte-"), |d| d.child(crate::cards::not_relevant(&c.id)));
     arrive(&c.id, panel)
 }
 
@@ -673,7 +519,9 @@ impl HudView {
 }
 
 impl Render for HudView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // apparence du système : repli quand la luminosité de l'écran derrière le HUD est inconnue
+        theme::set_system_light(matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight));
         crate::cards::set_events(self.events.clone());
         self.hits.borrow_mut().clear();
         // cartes disparues : on oublie où elles avaient été posées
@@ -707,20 +555,43 @@ impl Render for HudView {
             .when(active, |d| {
                 d.child(voice_wave(s))
             })
-            .child(
+            // colonnes de droite et de gauche : une seule pile du haut en bas de l'écran (haut, puis un espace
+            // élastique, puis bas). Les cartes ne rétrécissent pas et ne se recouvrent jamais ; si la pile déborde,
+            // le surplus sort par le bas de l'écran plutôt que de passer sous une autre carte.
+            .child({
+                let top_right = if s.cards.is_empty() && zone(s, Zone::Right).next().is_none() { self.stack(zone(s, Zone::TopRight), cx) } else { Vec::new() };
+                // les 5 cartes les plus récentes, puis les surfaces de droite
+                let cards: Vec<AnyElement> = s.cards.iter().rev().take(5).rev().filter(|c| !self.moved.contains_key(&c.id)).map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect();
+                let right = self.stack(zone(s, Zone::Right), cx);
+                let bottom = self.stack(zone(s, Zone::BottomRight), cx);
+                // la pile ne sort jamais de l'écran : au-delà, elle défile (marges latérales pour les ombres)
                 col(div())
+                    .id("pile-droite")
+                    .overflow_y_scroll()
                     .top(px(36.0))
-                    .right(px(44.0))
+                    .bottom(px(24.0))
+                    .right(px(4.0))
+                    .px(px(40.0))
+                    .pb(px(36.0))
+                    .gap(px(16.0))
                     .items_end()
-                    .max_h(px(2000.0))
-                    // les 5 cartes les plus récentes, puis les surfaces de droite : la colonne ne sort jamais de l'écran
-                    .children(s.cards.iter().rev().take(5).rev().filter(|c| !self.moved.contains_key(&c.id)).map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect::<Vec<_>>())
-                    .children(self.stack(zone(s, Zone::Right), cx)),
-            )
-            .child(col(div()).top(px(36.0)).left(px(44.0)).children(self.stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)), cx)))
-            .child(col(div()).top(px(36.0)).right(px(44.0)).items_end().when(zone(s, Zone::TopRight).next().is_some() && s.cards.is_empty() && zone(s, Zone::Right).next().is_none(), |d| d.children(self.stack(zone(s, Zone::TopRight), cx))))
-            .child(col(div()).bottom(px(60.0)).left(px(44.0)).children(self.stack(zone(s, Zone::BottomLeft), cx)))
-            .child(col(div()).bottom(px(60.0)).right(px(44.0)).items_end().children(self.stack(zone(s, Zone::BottomRight), cx)))
+                    .children(top_right.into_iter().chain(cards).chain(right).map(|e| div().flex_none().child(e)))
+                    .child(div().flex_1().min_h_0())
+                    .children(bottom.into_iter().map(|e| div().flex_none().child(e)))
+            })
+            .child({
+                let top = self.stack(zone(s, Zone::Left).chain(zone(s, Zone::TopLeft)), cx);
+                let bottom = self.stack(zone(s, Zone::BottomLeft), cx);
+                // 72 px : sous la barre de menu et les boutons des fenêtres macOS
+                col(div())
+                    .top(px(72.0 + self.confirm_h))
+                    .bottom(px(60.0))
+                    .left(px(44.0))
+                    .gap(px(16.0))
+                    .children(top.into_iter().map(|e| div().flex_none().child(e)))
+                    .child(div().flex_1().min_h_0())
+                    .children(bottom.into_iter().map(|e| div().flex_none().child(e)))
+            })
             .child(col(div()).top(px(84.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Top), cx)))
             .child(col(div()).bottom(px(60.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Bottom), cx)))
             .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(16.0)).children(self.stack(zone(s, Zone::Center), cx)))

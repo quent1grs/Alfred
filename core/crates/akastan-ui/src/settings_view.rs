@@ -25,45 +25,59 @@ use gpui_kit::{
 };
 use tokio::sync::mpsc::UnboundedSender;
 
-// ------------------------------------------------------------------ couleurs (macOS, mode sombre)
+// ------------------------------------------------------------------ couleurs : design system « Alfred », sombre
+
+use crate::design::{self as ds, Palette, alpha};
+
+/// Les réglages suivent la palette sombre du design system : encre, fond liquide, verre fumé.
+const P: Palette = Palette::dark();
 
 fn c_window() -> Rgba {
-    rgb(0x1e1e1f)
+    P.window
 }
 fn c_sidebar() -> Rgba {
-    rgb(0x262628)
+    alpha(rgb(0xffffff), 0.025)
 }
 fn c_card() -> Rgba {
-    rgb(0x2b2b2e)
+    P.surface
 }
 fn c_sep() -> Rgba {
-    rgba(0xffffff14)
+    P.line
 }
 fn c_text() -> Rgba {
-    rgb(0xf2f2f4)
+    P.text
 }
 fn c_muted() -> Rgba {
-    rgba(0xebebf599)
+    P.text_secondary
 }
 fn c_faint() -> Rgba {
-    rgba(0xebebf55c)
+    P.text_faint
 }
 fn c_accent() -> Rgba {
-    rgb(0x0a84ff)
+    P.accent
 }
 fn c_danger() -> Rgba {
-    rgb(0xff453a)
+    P.danger
 }
 fn c_control() -> Rgba {
-    rgba(0xffffff1f)
+    P.secondary_fill
+}
+fn c_success() -> Rgba {
+    P.success
+}
+fn c_warning() -> Rgba {
+    P.warning
 }
 
-const FONT: &str = ".SystemUIFont";
+const FONT: &str = ds::FONT;
 
 // ------------------------------------------------------------------ pages
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Page {
+    Account,
+    Mail,
+    Advanced,
     Home,
     General,
     Brain,
@@ -81,21 +95,24 @@ enum Page {
 }
 
 impl Page {
-    const ALL: [Page; 14] = [Page::Home, Page::General, Page::Reminders, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Voice, Page::Phone, Page::Medic, Page::Devices, Page::Privacy];
+    /// Les sept pages visibles, pour tout le monde.
+    const MAIN: [Page; 7] = [Page::General, Page::Account, Page::Voice, Page::Mail, Page::Phone, Page::Privacy, Page::Advanced];
 
-    /// Barre latérale par intention (et non par technique).
-    const SECTIONS: [(&'static str, &'static [Page]); 5] = [
-        ("Alfred", &[Page::Home, Page::General, Page::Reminders, Page::Memory]),
-        ("Intelligence", &[Page::Models, Page::Brain]),
-        ("Connexions", &[Page::Connectors, Page::Mcp, Page::Map]),
-        ("Voix et téléphone", &[Page::Voice, Page::Phone]),
-        ("Système", &[Page::Medic, Page::Devices, Page::Privacy]),
-    ];
+    /// Pages techniques, rangées sous « Avancé » (montrées quand on y est, ou par la recherche).
+    const ADVANCED: [Page; 10] = [Page::Home, Page::Reminders, Page::Memory, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Medic, Page::Devices];
+
+    fn is_advanced(self) -> bool {
+        Self::ADVANCED.contains(&self)
+    }
 
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).
     fn from_key(k: &str) -> Option<Page> {
         Some(match k {
-            "accueil" => Page::Home,
+            "profil" => Page::General,
+            "compte" => Page::Account,
+            "emails" | "agenda" => Page::Mail,
+            "avance" => Page::Advanced,
+            "accueil" | "etat" => Page::Home,
             "general" => Page::General,
             "cerveau" => Page::Brain,
             "mcp" => Page::Mcp,
@@ -115,8 +132,11 @@ impl Page {
 
     fn title(self) -> &'static str {
         match self {
-            Page::Home => "Accueil",
-            Page::General => "Vous",
+            Page::Account => "Compte",
+            Page::Mail => "E-mails et agenda",
+            Page::Advanced => "Avancé",
+            Page::Home => "État d'Alfred",
+            Page::General => "Profil",
             Page::Brain => "Fournisseurs",
             Page::Mcp => "Outils MCP",
             Page::Connectors => "Services",
@@ -133,6 +153,9 @@ impl Page {
     }
     fn glyph(self) -> &'static str {
         match self {
+            Page::Account => "◐",
+            Page::Mail => "✉",
+            Page::Advanced => "⚙",
             Page::Home => "⌂",
             Page::General => "☺",
             Page::Brain => "✦",
@@ -152,24 +175,30 @@ impl Page {
     /// Couleur de la pastille, comme les icônes de Réglages Système.
     fn tint(self) -> Rgba {
         match self {
-            Page::Home => rgb(0x0a84ff),
-            Page::General => rgb(0x8e8e93),
+            Page::Account => c_accent(),
+            Page::Mail => c_danger(),
+            Page::Advanced => rgb(0x8e8e93),
+            Page::Home => c_accent(),
+            Page::General => c_accent(),
             Page::Brain => rgb(0xbf5af2),
             Page::Mcp => rgb(0x5e5ce6),
-            Page::Connectors => rgb(0x0a84ff),
-            Page::Voice => rgb(0xff9f0a),
-            Page::Phone => rgb(0x30d158),
+            Page::Connectors => c_accent(),
+            Page::Voice => c_warning(),
+            Page::Phone => c_success(),
             Page::Memory => rgb(0xff375f),
-            Page::Reminders => rgb(0xff9f0a),
+            Page::Reminders => c_warning(),
             Page::Privacy => rgb(0x64d2ff),
             Page::Models => rgb(0xac8e68),
-            Page::Map => rgb(0x0a84ff),
+            Page::Map => c_accent(),
             Page::Devices => rgb(0x8e8e93),
-            Page::Medic => rgb(0xff453a),
+            Page::Medic => c_danger(),
         }
     }
     fn keywords(self) -> &'static str {
         match self {
+            Page::Account => "compte akastan sauvegarde apple google e-mail connexion",
+            Page::Mail => "e-mails mails agenda calendrier google outlook microsoft icloud gmail",
+            Page::Advanced => "avancé technique clés cerveau mcp modèles appareils medic appairage",
             Page::Home => "accueil état résumé santé actions",
             Page::General => "nom surnom ville fuseau briefing heures calmes hud présence absent session mise à jour",
             Page::Brain => "fournisseur modèle claude openai ollama vigile clé api",
@@ -189,6 +218,9 @@ impl Page {
 }
 
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
+
+#[path = "settings_pages.rs"]
+mod pages;
 
 /// Fenêtre de configuration d'une connexion.
 #[derive(Debug, Clone, PartialEq)]
@@ -276,6 +308,22 @@ pub struct SettingsWindow {
     /// Dernier enregistrement (« ✓ Enregistré » dans l'en-tête).
     saved_at: Option<std::time::Instant>,
     saved_timer: bool,
+    /// Profil de l'accueil (formule, âge, compte, voix, e-mails, téléphone), gardé sur ce Mac.
+    profile: crate::services::Profile,
+    services: crate::services::Services,
+    /// Opérations de service en cours (clé → libellé) et dernier message d'un service.
+    svc_busy: std::collections::HashSet<String>,
+    svc_msg: Option<(String, bool)>,
+    /// Compte par e-mail : adresse à laquelle le code a été envoyé.
+    code_sent_to: Option<String>,
+    account_email: String,
+    account_code: String,
+    phone_input: String,
+    /// Calibrage de la voix ouvert par « Recommencer ».
+    calib: Option<Entity<crate::voice_calib::VoiceCalibration>>,
+    _calib_sub: Option<Subscription>,
+    aurora: Entity<crate::design::aurora::Aurora>,
+    dark_applied: bool,
     _search_sub: Subscription,
     _pump: gpui_kit::Task<()>,
 }
@@ -312,7 +360,7 @@ impl SettingsWindow {
         let sub = cx.subscribe_in(&search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let q = s.read(cx).value().to_lowercase();
-                if let Some(p) = Page::ALL.into_iter().find(|p| matches_query(*p, &q)) {
+                if let Some(p) = Page::MAIN.into_iter().chain(Page::ADVANCED).find(|p| matches_query(*p, &q)) {
                     this.page = p;
                 }
                 cx.notify();
@@ -356,6 +404,18 @@ impl SettingsWindow {
             open: Default::default(),
             saved_at: None,
             saved_timer: false,
+            profile: crate::services::Profile::load(),
+            services: crate::services::Services::mock(),
+            svc_busy: Default::default(),
+            svc_msg: None,
+            code_sent_to: None,
+            account_email: String::new(),
+            account_code: String::new(),
+            phone_input: String::new(),
+            calib: None,
+            _calib_sub: None,
+            aurora: cx.new(crate::design::aurora::Aurora::new),
+            dark_applied: false,
             _search_sub: sub,
             _pump: pump,
         }
@@ -716,7 +776,7 @@ impl SettingsWindow {
         let control: AnyElement = match &m.auth {
             McpAuth::Oauth => {
                 let n = name.clone();
-                div().flex().items_center().gap(px(8.0)).child(pill("✓ Connecté (compte)", rgb(0x30d158))).child(small_button(b("mcp-out"), "Se déconnecter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("✓ Connecté (compte)", c_success())).child(small_button(b("mcp-out"), "Se déconnecter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     signout(this, &n);
                     cx.notify();
                 }))).into_any_element()
@@ -740,12 +800,12 @@ impl SettingsWindow {
             }
             McpAuth::Key { .. } => {
                 let n = name.clone();
-                div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", rgb(0x30d158))).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", c_success())).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     signout(this, &n);
                     cx.notify();
                 }))).into_any_element()
             }
-            McpAuth::None => pill("Aucune nécessaire", rgb(0x30d158)),
+            McpAuth::None => pill("Aucune nécessaire", c_success()),
             McpAuth::Auto if busy => pill("Vérification…", rgb(0x8e8e93)),
             McpAuth::Auto => match self.mcp_detect.get(&name).map(|d| d.0.clone()).as_deref() {
                 Some("oauth") => {
@@ -1091,7 +1151,7 @@ impl SettingsWindow {
                 })))
             })
             .child(div().flex_1().min_w_0().text_size(px(12.0)).truncate().when_some(result, |d, (ok, ms, detail)| {
-                let color = if detail.ends_with('…') { c_muted() } else if ok { rgb(0x30d158) } else { c_danger() };
+                let color = if detail.ends_with('…') { c_muted() } else if ok { c_success() } else { c_danger() };
                 d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
             }))
             .when(dialog_dirty, |d| {
@@ -1190,7 +1250,7 @@ impl SettingsWindow {
             return row(
                 title,
                 "Sera retirée à l'enregistrement.",
-                div().flex().items_center().gap(px(8.0)).child(pill("À retirer", rgb(0xff9f0a))).child(small_button(SharedString::from(format!("undo-{name}")), "Garder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                div().flex().items_center().gap(px(8.0)).child(pill("À retirer", c_warning())).child(small_button(SharedString::from(format!("undo-{name}")), "Garder", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.pending_deletes.remove(&undo);
                     cx.notify();
                 }))),
@@ -1205,7 +1265,7 @@ impl SettingsWindow {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(pill("✓ Enregistrée", rgb(0x30d158)))
+                    .child(pill("✓ Enregistrée", c_success()))
                     .child(small_button(SharedString::from(format!("rep-{name}")), "Remplacer", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.open.insert(format!("replace:{r}"));
                         cx.notify();
@@ -1274,9 +1334,9 @@ impl SettingsWindow {
         if let Some(c) = self.medic.as_ref().and_then(|m| m.checks.iter().find(|c| c.group == "connecteurs" && c.name == medic_name)) {
             return match c.health {
                 Health::Ok if c.latency_ms.is_none() => ("Prêt", rgb(0x64d2ff), c.detail.clone()),
-                Health::Ok => ("Connecté", rgb(0x30d158), c.detail.clone()),
-                Health::Warn => ("À vérifier", rgb(0xff9f0a), c.detail.clone()),
-                Health::Down => ("Erreur", rgb(0xff453a), c.detail.clone()),
+                Health::Ok => ("Connecté", c_success(), c.detail.clone()),
+                Health::Warn => ("À vérifier", c_warning(), c.detail.clone()),
+                Health::Down => ("Erreur", c_danger(), c.detail.clone()),
                 Health::Off => ("Désactivé", rgb(0x8e8e93), c.detail.clone()),
             };
         }
@@ -1357,7 +1417,7 @@ impl SettingsWindow {
                         cx.notify();
                     })).into_any_element()
                 } else {
-                    pill("✓ Enregistré", rgb(0x30d158))
+                    pill("✓ Enregistré", c_success())
                 })
                 .child({
                     let id = eid.clone();
@@ -1508,7 +1568,7 @@ impl SettingsWindow {
         row(
             title,
             caption,
-            toggle(SharedString::from(id.to_string()), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            toggle(SharedString::from(id.to_string()), on).aria_label(title.to_string()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let _ = this.edit(|s| write(s, !on));
                 cx.notify();
             })),
@@ -1533,9 +1593,11 @@ impl SettingsWindow {
             div()
                 .flex()
                 .items_center()
-                .h(px(24.0))
-                .rounded(px(6.0))
+                .h(px(32.0))
+                .rounded(px(8.0))
                 .bg(c_control())
+                .border(px(ds::BORDER))
+                .border_color(P.secondary_border)
                 .child(step_button(SharedString::from(format!("{id}-m")), "−").on_click(minus))
                 .child(div().min_w(px(56.0)).flex().justify_center().text_size(px(13.0)).child(format!("{shown}{unit}")))
                 .child(step_button(SharedString::from(format!("{id}-p")), "+").on_click(plus)),
@@ -1544,18 +1606,18 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_arguments)]
     fn segmented_row(&self, id: &str, title: &str, caption: &str, options: &[(&'static str, &'static str)], selected: &str, write: fn(&mut Settings, &str), cx: &mut Context<Self>) -> AnyElement {
-        let seg = div().flex().p(px(2.0)).gap(px(2.0)).rounded(px(7.0)).bg(c_control()).children(options.iter().map(|(value, label)| {
+        let seg = div().flex().p(px(2.0)).gap(px(2.0)).rounded(px(9.0)).bg(P.sunken).border(px(ds::BORDER)).border_color(P.line).children(options.iter().map(|(value, label)| {
             let on = *value == selected;
             let v = *value;
             div()
                 .id(SharedString::from(format!("{id}-{value}")))
-                .px(px(12.0))
-                .h(px(22.0))
+                .px(px(ds::S3))
+                .h(px(28.0))
                 .flex()
                 .items_center()
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .when(on, |d| d.bg(rgba(0xffffff33)).font_weight(FontWeight::MEDIUM))
+                .rounded(px(7.0))
+                .text_size(px(ds::CAPTION.size))
+                .when(on, |d| d.bg(P.secondary_hover).border(px(ds::BORDER)).border_color(P.line_strong).font_weight(FontWeight::MEDIUM))
                 .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
                 .cursor_pointer()
                 .child(*label)
@@ -1571,9 +1633,10 @@ impl SettingsWindow {
 
     fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
-        vec![
-            group(Some("Identité"), vec![
-                self.text_row("name", "Surnom", "Comment Alfred s'adresse à vous, avec parcimonie.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
+        let mut out = self.profile_groups(window, cx);
+        out.extend(vec![
+            group(Some("Où vous êtes"), vec![
+                self.text_row("name", "Alfred vous appelle", "Suit votre formule ; modifiable à la main.", s.general.user_name.clone(), |s, v| s.general.user_name = v, window, cx),
                 self.text_row("city", "Ville", "Pour la météo : seule la ville est envoyée.", s.general.home_city.clone(), |s, v| s.general.home_city = v, window, cx),
                 self.text_row("address", "Adresse", "Départ des trajets : envoyée à OpenStreetMap seulement quand vous demandez un trajet.", s.general.home_address.clone(), |s, v| s.general.home_address = v, window, cx),
                 self.text_row("tz", "Fuseau horaire", "Exemple : Europe/Paris.", s.general.timezone.clone(), |s, v| s.general.timezone = v, window, cx),
@@ -1592,7 +1655,8 @@ impl SettingsWindow {
                 self.stepper_row("ncool", "Entre deux rappels", "Pour un même sujet.", s.antispam.notify_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.notify_cooldown_min = v as u32, cx),
                 self.stepper_row("ccool", "Entre deux appels", "Pour un même sujet.", s.antispam.call_cooldown_min as f64, 5.0, 1440.0, 5.0, " min", |s, v| s.antispam.call_cooldown_min = v as u32, cx),
             ], Some("Alfred ne revient sur un même sujet qu'après ce délai, sauf si la situation s'aggrave.")),
-        ]
+        ]);
+        out
     }
 
     fn brain(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1657,7 +1721,7 @@ impl SettingsWindow {
                 ProviderKind::OpenAi if !p.local => self.secrets.contains(&secrets::provider_key(&p.id)) || self.pending_secrets.contains_key(&secrets::provider_key(&p.id)),
                 _ => true,
             };
-            let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", rgb(0x30d158), String::new()) } else { ("Clé manquante", rgb(0xff9f0a), String::new()) };
+            let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", c_success(), String::new()) } else { ("Clé manquante", c_warning(), String::new()) };
             cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), cx));
         }
         out.extend(tiles(cards));
@@ -1951,15 +2015,31 @@ impl SettingsWindow {
             .id(SharedString::from(format!("nav-{}", p.title())))
             .flex()
             .items_center()
-            .gap(px(9.0))
-            .h(px(30.0))
-            .px(px(8.0))
-            .rounded(px(6.0))
-            .when(on, |d| d.bg(c_accent()))
-            .when(!on, |d| d.hover(|s| s.bg(rgba(0xffffff0d))))
+            .gap(px(ds::S3 - 2.0))
+            .h(px(36.0))
+            .px(px(ds::S2))
+            .rounded(px(9.0))
+            .border(px(ds::BORDER))
+            .when(on, |d| d.bg(P.accent_soft).border_color(alpha(P.accent, 0.55)))
+            .when(!on, |d| d.border_color(alpha(P.line, 0.0)).hover(|s| s.bg(P.tertiary_hover)))
             .cursor_pointer()
-            .child(div().size(px(20.0)).rounded(px(5.0)).bg(p.tint()).flex().items_center().justify_center().text_size(px(11.0)).text_color(rgb(0xffffff)).child(p.glyph()))
-            .child(div().text_size(px(13.0)).child(p.title()))
+            // pastille de verre, glyphe monochrome : un seul accent dans toute la fenêtre
+            .child(
+                div()
+                    .size(px(24.0))
+                    .flex_none()
+                    .rounded(px(7.0))
+                    .bg(if on { alpha(P.accent, 0.22) } else { P.surface_hover })
+                    .border(px(ds::BORDER))
+                    .border_color(if on { alpha(P.accent, 0.5) } else { P.line })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(if on { P.text } else { P.text_secondary })
+                    .child(p.glyph()),
+            )
+            .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(p.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.page = p;
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
@@ -2005,7 +2085,7 @@ impl SettingsWindow {
                     .child(div().text_size(px(12.0)).text_color(c_muted()).child(if presence.is_empty() { "Connexion au noyau…".to_string() } else { presence }))
                     .when(!version.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_faint()).child(format!("Noyau {version}")))),
             )
-            .child(pill(if self.loaded { "Connecté" } else { "Hors ligne" }, if self.loaded { rgb(0x30d158) } else { rgb(0xff453a) }));
+            .child(pill(if self.loaded { "Connecté" } else { "Hors ligne" }, if self.loaded { c_success() } else { c_danger() }));
         let health = div()
             .id("home-health")
             .flex()
@@ -2017,9 +2097,9 @@ impl SettingsWindow {
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff0a)))
             .child(div().flex_1().text_size(px(13.0)).child(if down > 0 { format!("{down} service(s) en erreur") } else if warn > 0 { format!("{warn} point(s) à vérifier") } else { "Tout fonctionne".to_string() }))
-            .child(pill(&format!("{ok} ok"), rgb(0x30d158)))
-            .when(warn > 0, |d| d.child(pill(&format!("{warn} à vérifier"), rgb(0xff9f0a))))
-            .when(down > 0, |d| d.child(pill(&format!("{down} en erreur"), rgb(0xff453a))))
+            .child(pill(&format!("{ok} ok"), c_success()))
+            .when(warn > 0, |d| d.child(pill(&format!("{warn} à vérifier"), c_warning())))
+            .when(down > 0, |d| d.child(pill(&format!("{down} en erreur"), c_danger())))
             .child(div().text_size(px(12.0)).text_color(c_muted()).child("Alfred Medic ›"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Medic;
@@ -2072,7 +2152,9 @@ impl SettingsWindow {
         let s = self.draft.clone();
         let adv = vec![self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx)];
         let adv = self.advanced("voice", adv, cx);
+        let print = self.voice_print_group(cx);
         vec![
+            print,
             group(Some("Voix d'Alfred"), vec![
                 self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé ElevenLabs", window, cx),
                 self.text_row("voice", "Voix", "Identifiant de la voix ElevenLabs.", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
@@ -2090,7 +2172,9 @@ impl SettingsWindow {
 
     fn phone(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
+        let number = self.phone_number_group(window, cx);
         vec![
+            number,
             group(Some("Linphone"), vec![
                 self.text_row("lin", "Compte appelé", "Exemple : pseudo@sip.linphone.org.", s.phone.linphone_to.clone(), |s, v| s.phone.linphone_to = v, window, cx),
                 self.stepper_row("ring", "Sonnerie", "Avant de passer à la ligne OVH.", s.phone.ring_seconds as f64, 10.0, 120.0, 5.0, " s", |s, v| s.phone.ring_seconds = v as u32, cx),
@@ -2762,9 +2846,9 @@ fn pill(text: &str, color: Rgba) -> AnyElement {
 /// Ligne d'Alfred Medic : pastille d'état, nom, lieu, latence, détail.
 fn health_row(name: &str, place: &str, health: Health, latency: Option<u32>, detail: &str, cloud: Option<bool>) -> AnyElement {
     let color = match health {
-        Health::Ok => rgb(0x30d158),
-        Health::Warn => rgb(0xff9f0a),
-        Health::Down => rgb(0xff453a),
+        Health::Ok => c_success(),
+        Health::Warn => c_warning(),
+        Health::Down => c_danger(),
         Health::Off => rgb(0x8e8e93),
     };
     let mut caption = String::new();
@@ -2811,10 +2895,10 @@ fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
         .w_full()
         .flex()
         .items_center()
-        .gap(px(16.0))
-        .px(px(14.0))
-        .min_h(px(44.0))
-        .py(px(10.0))
+        .gap(px(ds::S4))
+        .px(px(ds::S4))
+        .min_h(px(52.0))
+        .py(px(ds::S3))
         .child(
             div()
                 .flex_1()
@@ -2822,8 +2906,8 @@ fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .child(div().text_size(px(13.0)).child(title.to_string()))
-                .when(!caption.is_empty(), |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child(caption.to_string()))),
+                .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
+                .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string()))),
         )
         .child(div().flex_none().max_w(px(320.0)).child(control))
         .into_any_element()
@@ -2834,78 +2918,78 @@ fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&str>) -> An
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
-        .when_some(title, |d, t| d.child(div().px(px(4.0)).text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(t.to_string())))
+        .gap(px(ds::S2))
+        .when_some(title, |d, t| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_uppercase())))
         .child(
-            div()
+            ds::components::panel(ds::RADIUS_CARD, &P)
                 .flex()
                 .flex_col()
-                .rounded(px(10.0))
-                .bg(c_card())
-                .border(px(0.5))
-                .border_color(rgba(0xffffff0f))
+                .overflow_hidden()
                 .children(rows.into_iter().enumerate().map(move |(i, r)| {
-                    div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r)
+                    div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)
                 })),
         )
-        .when_some(footer, |d, f| d.child(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(f.to_string())))
+        .when_some(footer, |d, f| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
 }
 
-/// Interrupteur macOS.
+/// Interrupteur du design system.
 fn toggle(id: impl Into<ElementId>, on: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .w(px(38.0))
-        .h(px(22.0))
-        .p(px(2.0))
-        .rounded_full()
-        .bg(if on { c_accent() } else { rgba(0xffffff29) })
-        .flex()
-        .when(on, |d| d.justify_end())
-        .cursor_pointer()
-        .child(div().size(px(18.0)).rounded_full().bg(rgb(0xffffff)).shadow_sm())
+    ds::components::toggle(id, if on { 1.0 } else { 0.0 }, &P)
 }
 
 fn radio(on: bool) -> impl IntoElement {
-    div()
-        .size(px(16.0))
-        .rounded_full()
+    ds::components::radio_dot(on, &P).size(px(18.0))
+}
+
+/// Petit bouton des lignes de réglage : même matière que les boutons du design system, en plus compact (32 px).
+fn small_button(id: impl Into<ElementId>, label: &str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let base = div()
+        .id(id)
+        .relative()
+        .h(px(32.0))
+        .px(px(ds::S4 - 2.0))
         .flex()
         .items_center()
         .justify_center()
-        .when(on, |d| d.bg(c_accent()).child(div().size(px(6.0)).rounded_full().bg(rgb(0xffffff))))
-        .when(!on, |d| d.border(px(1.0)).border_color(rgba(0xffffff40)))
-}
-
-fn small_button(id: impl Into<ElementId>, label: &str, primary: bool) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .h(px(24.0))
-        .px(px(12.0))
-        .flex()
-        .items_center()
-        .rounded(px(6.0))
-        .text_size(px(12.0))
+        .rounded(px(8.0))
+        .border(px(ds::BORDER))
+        .text_size(px(ds::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
-        .bg(if primary { c_accent() } else { c_control() })
-        .hover(move |s| s.bg(if primary { rgb(0x3395ff) } else { rgba(0xffffff2e) }))
         .cursor_pointer()
-        .child(label.to_string())
+        .child(label.to_string());
+    if primary {
+        let (hover, hover_border, pressed) = (P.button_fill(true), P.button_border_hover, P.button_fill_pressed());
+        base.bg(P.button_fill(false))
+            .border_color(P.button_border)
+            .shadow(vec![ds::components::inner_highlight(P.button_bevel)])
+            .text_color(P.on_accent)
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(move |s| s.bg(hover).border_color(hover_border))
+            .active(move |s| s.top(px(1.0)).bg(pressed))
+    } else {
+        let (hover, hover_border) = (P.secondary_hover, P.line_strong);
+        base.bg(P.secondary_fill)
+            .border_color(P.secondary_border)
+            .shadow(vec![ds::components::inner_highlight(P.secondary_bevel)])
+            .text_color(P.secondary_text)
+            .hover(move |s| s.bg(hover).border_color(hover_border))
+            .active(|s| s.top(px(1.0)).opacity(0.85))
+    }
 }
 
 fn step_button(id: impl Into<ElementId>, label: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
         .id(id)
-        .w(px(26.0))
+        .w(px(30.0))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(14.0))
+        .text_size(px(15.0))
         .text_color(c_muted())
-        .rounded(px(6.0))
-        .hover(|s| s.bg(rgba(0xffffff1a)).text_color(c_text()))
+        .rounded(px(7.0))
+        .hover(|s| s.bg(P.secondary_hover).text_color(c_text()))
         .cursor_pointer()
         .child(label)
 }
@@ -2915,27 +2999,30 @@ impl Render for SettingsWindow {
         let query = self.search.read(cx).value().to_lowercase();
         let page = self.page;
         let sidebar = div()
-            .w(px(220.0))
+            .w(px(236.0))
             .h_full()
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .pt(px(48.0))
-            .px(px(10.0))
+            .pt(px(52.0))
+            .px(px(ds::S3))
             .bg(c_sidebar())
-            .border_r(px(0.5))
-            .border_color(rgba(0x00000066))
+            .border_r(px(ds::HAIRLINE))
+            .border_color(P.line)
             .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
-            .children(Page::SECTIONS.iter().filter_map(|(title, pages)| {
-                let shown: Vec<Page> = pages.iter().copied().filter(|p| matches_query(*p, &query)).collect();
-                (!shown.is_empty()).then_some((title, shown))
-            }).flat_map(|(title, shown)| {
-                std::iter::once(div().pt(px(10.0)).pb(px(3.0)).px(px(8.0)).text_size(px(11.0)).font_weight(FontWeight::SEMIBOLD).text_color(c_faint()).child(title.to_string()).into_any_element())
-                    .chain(shown.into_iter().map(|p| self.nav_item(p, page, cx)))
-                    .collect::<Vec<_>>()
+            .children(Page::MAIN.into_iter().filter(|p| matches_query(*p, &query) || (*p == Page::Advanced && !query.is_empty() && Page::ADVANCED.iter().any(|a| matches_query(*a, &query)))).flat_map(|p| {
+                let mut items = vec![self.nav_item(p, page, cx)];
+                // pages techniques : sous « Avancé », seulement quand on y est ou qu'une recherche les vise
+                if p == Page::Advanced && (page == Page::Advanced || page.is_advanced() || !query.is_empty()) {
+                    items.extend(Page::ADVANCED.into_iter().filter(|a| matches_query(*a, &query)).map(|a| div().pl(px(ds::S4)).child(self.nav_item(a, page, cx)).into_any_element()));
+                }
+                items
             }));
 
         let groups = match page {
+            Page::Account => self.account_page(window, cx),
+            Page::Mail => self.mail_page(cx),
+            Page::Advanced => self.advanced_page(cx),
             Page::Home => self.home(cx),
             Page::General => self.general(window, cx),
             Page::Brain => self.brain(window, cx),
@@ -2951,7 +3038,7 @@ impl Render for SettingsWindow {
             Page::Devices => self.devices_page(window, cx),
             Page::Medic => self.medic_page(cx),
         };
-        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home) { groups } else { vec![loading("Connexion au noyau…")] };
+        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home | Page::Account | Page::Mail | Page::Advanced) { groups } else { vec![loading("Connexion au noyau…")] };
         // « ✓ Enregistré » quelques secondes après chaque modification
         let saved = self.saved_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         if saved && !self.saved_timer {
@@ -2974,21 +3061,20 @@ impl Render for SettingsWindow {
             .flex_col()
             .child(
                 div()
-                    .h(px(52.0))
+                    .h(px(76.0))
                     .flex()
-                    .items_center()
-                    .px(px(28.0))
-                    .border_b(px(0.5))
-                    .border_color(c_sep())
-                    .child(div().flex_1().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
-                    .when(saved, |d| d.child(div().text_size(px(12.0)).text_color(rgb(0x30d158)).child("✓ Enregistré"))),
+                    .items_end()
+                    .pb(px(ds::S3))
+                    .px(px(ds::S8))
+                    .child(div().flex_1().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
+                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
             )
             .child(
                 div()
                     .id("content")
                     .flex_1()
                     .overflow_y_scroll()
-                    .child(div().w_full().flex().flex_col().gap(px(22.0)).px(px(28.0)).pt(px(22.0)).pb(px(90.0)).max_w(px(700.0)).children(groups)),
+                    .child(div().w_full().flex().flex_col().gap(px(ds::S6)).px(px(ds::S8)).pt(px(ds::S4)).pb(px(90.0)).max_w(px(760.0)).children(groups)),
             )
             .when_some(toast, |d, (msg, err)| {
                 d.child(
@@ -3012,9 +3098,9 @@ impl Render for SettingsWindow {
                         .py(px(12.0))
                         .border_t(px(0.5))
                         .border_color(c_sep())
-                        .bg(rgb(0x252527))
+                        .bg(alpha(rgb(0x14141a), 0.92))
                         .when(dirty, |d| {
-                            d.child(div().size(px(8.0)).rounded_full().bg(rgb(0xff9f0a)))
+                            d.child(div().size(px(8.0)).rounded_full().bg(c_warning()))
                                 .child(div().flex_1().text_size(px(13.0)).child("Modifications non enregistrées"))
                                 .child(small_button("discard", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.discard();
@@ -3041,7 +3127,22 @@ impl Render for SettingsWindow {
         if self.dialog.is_some() && dialog.is_none() {
             self.close_dialog(true); // l'élément a été retiré
         }
-        div().relative().size_full().flex().font_family(FONT).text_color(c_text()).bg(c_window()).child(sidebar).child(content).when_some(dialog, |d, dl| d.child(dl))
+        if !self.dark_applied {
+            // la matière du design system est pensée en sombre : la fenêtre (et son flou natif) le suit
+            crate::native::set_appearance(window, Some(true));
+            self.dark_applied = true;
+        }
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .font_family(FONT)
+            .text_color(c_text())
+            .bg(c_window())
+            .child(self.aurora.clone())
+            .child(sidebar)
+            .child(content)
+            .when_some(dialog, |d, dl| d.child(dl))
     }
 }
 

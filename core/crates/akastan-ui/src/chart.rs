@@ -45,6 +45,20 @@ pub fn sparkline(points: Vec<f64>, threshold: Option<f64>, height: f32) -> impl 
                 }
             }
 
+            // relief : un voile indigo sous la courbe, de 18 % à 0 vers le bas
+            let floor = px(y0 + h + pad);
+            let mut area = PathBuilder::fill();
+            area.move_to(point(at(0, points[0]).x, floor));
+            for (i, &v) in points.iter().enumerate() {
+                area.line_to(at(i, v));
+            }
+            area.line_to(point(at(points.len() - 1, points[points.len() - 1]).x, floor));
+            area.close();
+            if let Ok(p) = area.build() {
+                let tint = theme::accent();
+                window.paint_path(p, gpui_kit::linear_gradient(180.0, gpui_kit::linear_color_stop(theme::alpha(tint, 0.18), 0.0), gpui_kit::linear_color_stop(theme::alpha(tint, 0.0), 1.0)));
+            }
+
             let mut b = PathBuilder::stroke(px(1.5));
             b.move_to(at(0, points[0]));
             for (i, &v) in points.iter().enumerate().skip(1) {

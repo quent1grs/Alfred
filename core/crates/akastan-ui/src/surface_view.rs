@@ -145,10 +145,10 @@ impl R<'_> {
                     .cursor_pointer()
                     .text_size(px(13.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    // boutons fins, comme les cartes : un contour, pas d'aplat
+                    // action principale : aplat blanc, encre presque noire ; les autres, fins
                     .map(|d| {
                         if primary {
-                            d.border(px(1.0)).border_color(theme::alpha(theme::accent(), 0.70)).text_color(theme::accent_light()).hover(|s| s.bg(theme::alpha(theme::accent(), 0.12)))
+                            d.bg(theme::primary()).text_color(theme::on_primary()).hover(|s| s.bg(theme::alpha(theme::primary(), 0.88)))
                         } else if borderless {
                             d.text_color(theme::accent_light()).hover(|s| s.bg(theme::inset()))
                         } else {
@@ -778,7 +778,8 @@ pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyEleme
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .p(px(theme::PAD))
+        .px(px(theme::PAD))
+        .py(px(14.0))
         .child(content);
     hud_view::arrive(&s.id, frame)
 }
@@ -839,7 +840,7 @@ pub fn estimate_height(s: &Surface) -> f32 {
     }
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let mut n = 0;
-    (est(s, root, "", 0, width, &mut n) + 2.0 * theme::PAD + 4.0).clamp(60.0, 860.0)
+    (est(s, root, "", 0, width, &mut n) + 2.0 * 14.0 + 2.0).clamp(56.0, 860.0)
 }
 
 /// Marge autour d'une carte cliquable dans sa fenêtre (son arête reste nette).
@@ -961,7 +962,8 @@ fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElem
         .flex()
         .flex_col()
         .gap(px(10.0))
-        .p(px(theme::PAD))
+        .px(px(theme::PAD))
+        .py(px(14.0))
         // contenu plus haut que la fenêtre (vue lecture) : il défile
         .child(div().id("contenu").flex_1().min_h_0().overflow_y_scroll().child(r.node(root, "", 0)));
     // la plaque entière se pose avec la vague, châssis compris

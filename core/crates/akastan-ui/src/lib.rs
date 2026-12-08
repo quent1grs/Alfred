@@ -5,6 +5,7 @@
 //! événements ([`HudEvent`]). Les réglages passent par le noyau ([`Remote`]). Aucun serveur local, aucun webview.
 
 pub mod autostart;
+mod backdrop;
 mod cards;
 mod chart;
 mod confirm_view;
@@ -18,6 +19,15 @@ mod surface_view;
 pub mod tiles;
 mod theme;
 mod fx;
+pub mod design;
+pub mod gallery;
+pub mod services;
+pub mod voice_calib;
+mod drop_intro;
+mod ambience;
+mod companion;
+mod step_wave;
+pub mod welcome;
 mod tray;
 
 use akastan_core::hud::{HudCommand, HudEvent, Presence, demo_cards, demo_surfaces};
@@ -122,6 +132,15 @@ fn preview(path: &str) {
     }
 }
 
+/// Thème visé : clair (1) si l'écran derrière le HUD est clair, sombre (0) sinon ; l'apparence du système à défaut.
+fn backdrop_target() -> f32 {
+    let light = match backdrop::luma() {
+        Some(l) => l >= 0.5,
+        None => theme::system_light(),
+    };
+    if light { 1.0 } else { 0.0 }
+}
+
 impl Ui {
     fn apply(&mut self, cmd: HudCommand, cx: &mut App) {
         match &cmd {
@@ -176,6 +195,8 @@ impl Ui {
             let was_idle = v.state.presence == Presence::Idle;
             if v.state.apply(cmd) {
                 // Alfred apparaît : la lumière ouvre l'écran (voir `fx::world_open`)
+                // couleur de l'écran derrière le HUD : mesurée dès qu'Alfred apparaît, plus rien quand il s'en va
+                backdrop::set_active(v.state.presence != Presence::Idle);
                 if was_idle && v.state.presence != Presence::Idle {
                     v.appeared += 1;
                     fx::mark_arrival();
@@ -222,6 +243,17 @@ impl Ui {
             }) {
                 self.surface_windows.insert(id, (w, b));
             }
+        }
+    }
+
+    /// Redessine tout ce qui lit le thème (HUD, confirmation, surfaces) pendant un fondu clair / sombre.
+    fn repaint_theme(&mut self, cx: &mut App) {
+        self.hud_view.update(cx, |_, cx| cx.notify());
+        if let Some(c) = &self.confirm {
+            let _ = c.update(cx, |_, _, cx| cx.notify());
+        }
+        for (w, _) in self.surface_windows.values() {
+            let _ = w.update(cx, |_, _, cx| cx.notify());
         }
     }
 
@@ -273,8 +305,8 @@ impl Ui {
         self.close_confirm(cx);
         let Some(display) = cx.primary_display() else { return };
         let b = display.bounds();
-        // en haut à gauche, au même alignement que les cartes
-        let origin = b.origin + point(px(44.0), px(36.0));
+        // en haut à gauche, au même alignement que les cartes (la fenêtre déborde de sa marge d'ombre)
+        let origin = b.origin + point(px(44.0 - confirm_view::MARGIN), px(72.0 - confirm_view::MARGIN));
         let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(confirm_view::HEIGHT)) };
         let mut opts = overlay_options(bounds, Some(display.id()));
         opts.focus = true;
@@ -284,6 +316,11 @@ impl Ui {
             cx.new(|_| ConfirmView::new(c, events))
         }) {
             self.confirm = Some(w);
+            // la pile de gauche du HUD descend sous la confirmation (jamais l'une sur l'autre)
+            self.hud_view.update(cx, |h, cx| {
+                h.confirm_h = confirm_view::HEIGHT - 2.0 * confirm_view::MARGIN + 16.0;
+                cx.notify();
+            });
         }
     }
 
@@ -291,6 +328,12 @@ impl Ui {
         if let Some(w) = self.confirm.take() {
             let _ = w.update(cx, |_, window, _| window.remove_window());
         }
+        self.hud_view.update(cx, |h, cx| {
+            if h.confirm_h != 0.0 {
+                h.confirm_h = 0.0;
+                cx.notify();
+            }
+        });
     }
 
     fn open_settings(&mut self, cx: &mut App) {
@@ -313,7 +356,20 @@ impl Ui {
                 cx.activate(true);
                 return;
             }
-        self.wizard = onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx);
+        // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
+        self.wizard = if !services::Profile::load().done {
+            welcome::open(services::Services::mock(), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
+        } else if !self.state.borrow().paired {
+            onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx)
+        } else {
+            // accueil fini hors ligne : le noyau l'apprend à la connexion suivante
+            let remote = self.remote.clone();
+            cx.background_spawn(async move {
+                let _ = remote.call(akastan_link::proto::Request::Onboarded).await;
+            })
+            .detach();
+            None
+        };
         cx.activate(true);
     }
 
@@ -411,6 +467,34 @@ pub fn run(cfg: UiConfig) {
             loop {
                 cx.background_executor().timer(std::time::Duration::from_millis(50)).await;
                 cx.update(|cx| ui_hit.update(cx, |ui, cx| ui.track_mouse(cx)));
+            }
+        })
+        .detach();
+
+        // thème du HUD d'après la luminosité réelle de l'écran derrière lui : endormi jusqu'à une nouvelle mesure
+        // (arrivée d'Alfred, application activée, changement de bureau), puis un fondu ease-out de 120 ms, et c'est tout
+        backdrop::watch();
+        let ui_theme = ui.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            const FADE: f32 = 0.120;
+            loop {
+                backdrop::changed().await;
+                let (mut from, mut target, mut start) = (theme::light(), backdrop_target(), std::time::Instant::now());
+                while (theme::light() - target).abs() > 0.001 {
+                    let k = (start.elapsed().as_secs_f32() / FADE).min(1.0);
+                    let eased = 1.0 - (1.0 - k).powi(3);
+                    theme::set_light_level(from + (target - from) * eased);
+                    cx.update(|cx| ui_theme.update(cx, |ui, cx| ui.repaint_theme(cx)));
+                    if k >= 1.0 {
+                        break;
+                    }
+                    cx.background_executor().timer(std::time::Duration::from_millis(8)).await;
+                    // nouvelle mesure en plein fondu : on repart de là où on en est
+                    let t = backdrop_target();
+                    if t != target {
+                        (from, target, start) = (theme::light(), t, std::time::Instant::now());
+                    }
+                }
             }
         })
         .detach();

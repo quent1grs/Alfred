@@ -11,7 +11,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::{hud_view, theme};
 
 /// Marge autour de la carte dans sa fenêtre (son arête reste nette).
-pub const MARGIN: f32 = 2.0;
+/// Marge transparente autour de la carte, pour que son ombre ne soit pas coupée par la fenêtre.
+pub const MARGIN: f32 = 36.0;
 pub const WIDTH: f32 = 440.0 + 2.0 * MARGIN;
 pub const HEIGHT: f32 = 184.0 + 2.0 * MARGIN;
 /// Temps laissé pour accepter.
@@ -38,17 +39,16 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui_kit::Sta
         .px(px(14.0))
         .flex()
         .items_center()
-        .rounded(px(theme::RADIUS_XS))
-        .border(px(1.0))
+        .rounded(px(8.0))
         .cursor_pointer()
         .font_family(theme::DISPLAY)
         .text_size(px(14.0))
         .font_weight(FontWeight::SEMIBOLD);
-    // boutons fins, comme les cartes : un contour, pas d'aplat
+    // comme les surfaces (Courses) : action principale pleine et contrastée, secondaire discrète sans bordure
     if primary {
-        b.border_color(theme::alpha(theme::accent(), 0.70)).text_color(theme::accent_light()).hover(|s| s.bg(theme::alpha(theme::accent(), 0.12))).child(label)
+        b.bg(theme::primary()).text_color(theme::on_primary()).hover(|s| s.bg(theme::alpha(theme::primary(), 0.88))).child(label)
     } else {
-        b.border_color(theme::alpha(theme::accent(), 0.22)).text_color(theme::muted()).hover(|s| s.border_color(theme::alpha(theme::accent(), 0.5))).child(label)
+        b.text_color(theme::muted()).hover(|s| s.bg(theme::inset())).child(label)
     }
 }
 
@@ -83,9 +83,11 @@ impl Render for ConfirmView {
         let (yes_id, no_id) = (id.clone(), id.clone());
         let key = format!("confirm-{id}");
         // même langage que les cartes du HUD
+        // compacte : la hauteur suit le contenu (la fenêtre, transparente, peut être plus haute)
         let card = hud_view::frame(hud_view::Tone::Neutral)
-            .size_full()
-            .p(px(theme::PAD))
+            .w_full()
+            .px(px(theme::PAD))
+            .py(px(14.0))
             .flex()
             .flex_col()
             .gap(px(10.0))

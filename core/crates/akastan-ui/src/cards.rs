@@ -3,16 +3,12 @@
 //! l'en-tête des cartes ne changent pas (voir `hud_view`). Police du système ; une couleur n'a qu'un sens.
 
 use akastan_core::hud::{CalItem, Movement, Rain, WeatherDay};
-use chrono::{Datelike, NaiveDate};
+use chrono::{Datelike, NaiveDate, Timelike};
 use gpui_kit::{AnyElement, FontWeight, InteractiveElement, IntoElement, ParentElement, Rgba, SharedString, Styled, div, linear_color_stop, linear_gradient, prelude::*, px, relative, rgba};
 
 use crate::theme;
 
 // — briques —
-
-fn tile() -> gpui_kit::Div {
-    div().min_w_0().rounded(px(8.0)).bg(rgba(0xffffff0a)).border(px(1.0)).border_color(rgba(0xffffff12)).p(px(10.0)).flex().flex_col()
-}
 
 fn small(t: impl Into<SharedString>) -> gpui_kit::Div {
     div().text_size(px(11.5)).line_height(px(15.0)).text_color(theme::faint()).child(t.into())
@@ -49,8 +45,12 @@ fn icon_color(icon: &str) -> Rgba {
 
 /// Maintenant (température, picto, ciel) · pluie à venir · jours suivants avec l'écart de température en barres.
 pub fn weather(now: Option<f64>, condition: &str, icon: &str, rain: Option<&Rain>, days: &[WeatherDay]) -> AnyElement {
-    let now_tile = tile()
+    // blocs séparés par l'espace et la typographie, sans cadre
+    let now_tile = div()
         .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
         .child(small("Maintenant"))
         .child(
             div()
@@ -61,7 +61,7 @@ pub fn weather(now: Option<f64>, condition: &str, icon: &str, rain: Option<&Rain
                 .child(text(26.0, FontWeight::NORMAL, icon_color(icon), icon.to_string())),
         )
         .child(text(12.5, FontWeight::NORMAL, theme::muted(), condition.to_string()));
-    let rain_tile = tile().flex_1().child(small("Pluie")).child(match rain {
+    let rain_tile = div().flex_1().min_w_0().flex().flex_col().child(small("Pluie")).child(match rain {
         Some(r) => div()
             .flex()
             .flex_col()
@@ -86,7 +86,7 @@ pub fn weather(now: Option<f64>, condition: &str, icon: &str, rain: Option<&Rain
                     .flex_1()
                     .h(px(5.0))
                     .rounded(px(3.0))
-                    .bg(rgba(0xffffff1a))
+                    .bg(theme::ink(0.102))
                     .relative()
                     .child(div().absolute().top_0().bottom_0().left(relative(l)).w(relative((r - l).max(0.04))).rounded(px(3.0)).bg(linear_gradient(90.0, linear_color_stop(rgba(0x5ac8faff), 0.0), linear_color_stop(rgba(0xff9f0aff), 1.0)))),
             )
@@ -95,27 +95,17 @@ pub fn weather(now: Option<f64>, condition: &str, icon: &str, rain: Option<&Rain
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .child(div().flex().gap(px(8.0)).child(now_tile).child(rain_tile))
-        .when(!days.is_empty(), |d| d.child(tile().children(rows)))
+        .gap(px(14.0))
+        .child(div().flex().gap(px(20.0)).child(now_tile).child(rain_tile))
+        .when(!days.is_empty(), |d| d.child(div().flex().flex_col().children(rows)))
         .into_any_element()
 }
 
-// — calendrier du mois, cliquable —
+// — agenda de la semaine, cliquable —
 
-/// Vue d'un calendrier : semaine (par défaut), mois ou jour ; décalage depuis la période courante ; jour choisi.
-#[derive(Clone, Copy, Default, PartialEq)]
-enum Mode {
-    #[default]
-    Week,
-    Month,
-    Day,
-}
-
+/// Jour choisi dans l'agenda (par défaut : aujourd'hui).
 #[derive(Clone, Copy, Default)]
 struct CalView {
-    mode: Mode,
-    offset: i32,
     day: Option<NaiveDate>,
 }
 
@@ -133,113 +123,41 @@ fn cal_update(id: &str, f: impl FnOnce(&mut CalView)) {
     f(g.entry(id.to_string()).or_default());
 }
 
-const MONTHS: [&str; 12] = ["Janvier", "Février", "Mars", "Avril", "Mai", "Juin", "Juillet", "Août", "Septembre", "Octobre", "Novembre", "Décembre"];
 const MONTHS_SHORT: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
 const DAYS: [&str; 7] = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"];
 const LETTERS: [&str; 7] = ["L", "M", "M", "J", "V", "S", "D"];
-/// Couleurs des rendez-vous, attribuées par titre (le même rendez-vous garde sa couleur).
-const DOTS: [u32; 5] = [0x29e0ffff, 0x30d158ff, 0xff9f0aff, 0xbf5af2ff, 0x0a84ffff];
-
-fn dot_color(title: &str) -> Rgba {
-    let h = title.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
-    rgba(DOTS[(h % DOTS.len() as u32) as usize])
-}
-
-fn month_start(today: NaiveDate, offset: i32) -> NaiveDate {
-    let m0 = today.year() * 12 + today.month0() as i32 + offset;
-    NaiveDate::from_ymd_opt(m0.div_euclid(12), m0.rem_euclid(12) as u32 + 1, 1).unwrap_or(today)
-}
 
 fn week_start(today: NaiveDate, offset: i32) -> NaiveDate {
     today - chrono::Duration::days(today.weekday().num_days_from_monday() as i64) + chrono::Duration::weeks(offset as i64)
 }
 
-fn arrow(id: String, label: &'static str, step: i32) -> AnyElement {
-    div()
-        .size(px(26.0))
-        .rounded(px(7.0))
-        .bg(rgba(0xffffff0d))
-        .border(px(1.0))
-        .border_color(rgba(0xffffff1a))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(14.0))
-        .text_color(theme::text())
-        .cursor_pointer()
-        .child(label)
-        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
-            cal_update(&id, |v| {
-                v.offset += step;
-                v.day = None;
-            });
-            cx.stop_propagation();
-            window.refresh();
-        })
-        .into_any_element()
-}
-
-/// Petit sélecteur M / S / J (mois, semaine, jour), à côté des flèches.
-fn modes(id: &str, current: Mode) -> AnyElement {
-    div()
-        .flex()
-        .p(px(1.0))
-        .rounded(px(6.0))
-        .bg(rgba(0xffffff0d))
-        .border(px(1.0))
-        .border_color(rgba(0xffffff1a))
-        .children([("M", Mode::Month), ("S", Mode::Week), ("J", Mode::Day)].into_iter().map(|(label, m)| {
-            let on = m == current;
-            let id = id.to_string();
-            div()
-                .w(px(20.0))
-                .h(px(20.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.0))
-                .cursor_pointer()
-                .text_size(px(11.0))
-                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                .text_color(if on { theme::accent_light() } else { theme::muted() })
-                .when(on, |d| d.bg(rgba(0x29e0ff26)))
-                .child(label)
-                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
-                    cal_update(&id, |v| {
-                        if v.mode != m {
-                            v.mode = m;
-                            v.offset = 0;
-                        }
-                    });
-                    cx.stop_propagation();
-                    window.refresh();
-                })
-        }))
-        .into_any_element()
-}
-
-/// Case d'un jour (semaine ou mois) : numéro, points des rendez-vous ; un clic la choisit.
-fn day_cell(id: &str, d: NaiveDate, _evs: usize, colors: Vec<Rgba>, selected: bool, today: bool, letter: Option<&'static str>) -> AnyElement {
+/// Case d'un jour de la semaine : lettre au-dessus (gris léger), chiffre ; le jour choisi est cerclé finement ; un
+/// seul petit point de la couleur d'ambiance s'il y a des rendez-vous. Un clic choisit le jour.
+fn day_cell(id: &str, d: NaiveDate, evs: usize, _colors: Vec<Rgba>, selected: bool, today: bool, letter: Option<&'static str>) -> AnyElement {
     let id = id.to_string();
     div()
         .flex_1()
         .flex()
         .flex_col()
         .items_center()
-        .py(px(5.0))
-        .rounded(px(7.0))
+        .gap(px(4.0))
         .cursor_pointer()
-        .when(selected, |c| c.bg(theme::accent()))
-        .when(!selected, |c| c.hover(|s| s.bg(rgba(0xffffff14))))
-        .when_some(letter, |c, l| c.child(div().text_size(px(11.0)).text_color(if selected { rgba(0x03141aff) } else { theme::faint() }).child(l)))
+        .when_some(letter, |c, l| c.child(div().text_size(px(11.0)).text_color(theme::ink(0.349)).child(l)))
         .child(
             div()
-                .text_size(px(if letter.is_some() { 15.0 } else { 12.5 }))
-                .font_weight(if selected || today { FontWeight::BOLD } else { FontWeight::NORMAL })
-                .text_color(if selected { rgba(0x03141aff) } else if today { theme::accent_light() } else { theme::text() })
+                .size(px(28.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .when(selected, |c| c.border(px(1.0)).border_color(theme::ink(0.702)).bg(theme::ink(0.059)))
+                .when(!selected, |c| c.hover(|s| s.bg(theme::ink(0.051))))
+                .text_size(px(13.5))
+                .font_weight(if selected || today { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                .text_color(if selected { theme::ink(1.000) } else if today { theme::accent_light() } else { theme::muted() })
                 .child(d.day().to_string()),
         )
-        .child(div().h(px(4.0)).mt(px(2.0)).flex().gap(px(2.0)).children(colors.into_iter().take(3).map(|c| div().size(px(4.0)).rounded_full().bg(if selected { rgba(0x03141aff) } else { c }))))
+        .child(div().size(px(4.0)).rounded_full().when(evs > 0, |c| c.bg(theme::accent())))
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             cal_update(&id, |v| v.day = Some(d));
             cx.stop_propagation();
@@ -248,7 +166,6 @@ fn day_cell(id: &str, d: NaiveDate, _evs: usize, colors: Vec<Rgba>, selected: bo
         .into_any_element()
 }
 
-/// Le calendrier : une semaine par défaut ; Mois / Semaine / Jour au choix ; un jour cliqué montre ses rendez-vous.
 pub fn calendar(card_id: &str, today: &str, events: &[CalItem]) -> AnyElement {
     let Ok(today) = NaiveDate::parse_from_str(today, "%Y-%m-%d") else { return div().into_any_element() };
     let view = cal_view(card_id);
@@ -258,94 +175,87 @@ pub fn calendar(card_id: &str, today: &str, events: &[CalItem]) -> AnyElement {
         v.sort_by(|a, b| a.time.cmp(&b.time));
         v
     };
-    let colors = |d: NaiveDate| on(d).iter().map(|e| dot_color(&e.title)).collect::<Vec<_>>();
-    // période affichée et jour choisi (par défaut : aujourd'hui s'il est dedans, sinon le premier jour)
-    let (title, selected, grid): (String, NaiveDate, Option<AnyElement>) = match view.mode {
-        Mode::Day => {
-            let d = today + chrono::Duration::days(view.offset as i64);
-            (format!("{} {} {}", DAYS[d.weekday().num_days_from_monday() as usize], d.day(), MONTHS[d.month0() as usize].to_lowercase()), d, None)
-        }
-        Mode::Week => {
-            let first = week_start(today, view.offset);
-            let last = first + chrono::Duration::days(6);
-            let sel = view.day.unwrap_or(if view.offset == 0 { today } else { first });
-            let row = div().flex().gap(px(3.0)).children((0..7).map(|i| {
-                let d = first + chrono::Duration::days(i);
-                day_cell(card_id, d, on(d).len(), colors(d), d == sel, d == today, Some(LETTERS[i as usize]))
-            }));
-            let title = if first.month() == last.month() {
-                format!("{} – {} {}", first.day(), last.day(), MONTHS_SHORT[last.month0() as usize])
-            } else {
-                format!("{} {} – {} {}", first.day(), MONTHS_SHORT[first.month0() as usize], last.day(), MONTHS_SHORT[last.month0() as usize])
-            };
-            (title, sel, Some(row.into_any_element()))
-        }
-        Mode::Month => {
-            let first = month_start(today, view.offset);
-            let sel = view.day.unwrap_or(if view.offset == 0 { today } else { first });
-            let days_in = (month_start(today, view.offset + 1) - first).num_days();
-            let lead = first.weekday().num_days_from_monday() as i64;
-            let mut cells: Vec<AnyElement> = (0..lead).map(|_| div().flex_1().into_any_element()).collect();
-            for n in 0..days_in {
-                let d = first + chrono::Duration::days(n);
-                cells.push(day_cell(card_id, d, on(d).len(), colors(d), d == sel, d == today, None));
-            }
-            let mut rows: Vec<AnyElement> = vec![div().flex().gap(px(3.0)).children(LETTERS.iter().map(|l| div().flex_1().flex().justify_center().child(small(*l)))).into_any_element()];
-            let mut it = cells.into_iter().peekable();
-            while it.peek().is_some() {
-                let row: Vec<AnyElement> = it.by_ref().take(7).collect();
-                let pad = 7 - row.len();
-                rows.push(div().flex().gap(px(3.0)).children(row).children((0..pad).map(|_| div().flex_1())).into_any_element());
-            }
-            (format!("{} {}", MONTHS[first.month0() as usize], first.year()), sel, Some(div().flex().flex_col().gap(px(2.0)).children(rows).into_any_element()))
-        }
-    };
+    // la semaine en cours ; un clic sur un jour le choisit
+    let first = week_start(today, 0);
+    let selected = view.day.filter(|d| (*d - first).num_days() >= 0 && (*d - first).num_days() < 7).unwrap_or(today);
+    let week = div().flex().gap(px(2.0)).children((0..7).map(|i| {
+        let d = first + chrono::Duration::days(i);
+        day_cell(card_id, d, on(d).len(), Vec::new(), d == selected, d == today, Some(LETTERS[i as usize]))
+    }));
     let day_events = on(selected);
-    let label = format!("{}{} {} {}", if selected == today { "AUJOURD'HUI · " } else { "" }, DAYS[selected.weekday().num_days_from_monday() as usize].to_uppercase(), selected.day(), MONTHS[selected.month0() as usize].to_uppercase());
-    let list = day_events.iter().map(|e| {
+    let n = day_events.len();
+    let title = format!("{} {} {}", DAYS[selected.weekday().num_days_from_monday() as usize], selected.day(), MONTHS_SHORT[selected.month0() as usize]);
+    let count = match n {
+        0 => "Rien de prévu".to_string(),
+        1 => "1 événement".to_string(),
+        n => format!("{n} événements"),
+    };
+    // passé / prochain : seulement pour aujourd'hui, à l'heure locale
+    let now = chrono::Local::now();
+    let is_today = selected == today && now.date_naive() == today;
+    let minutes = |t: &str| -> Option<i64> {
+        let (h, m) = t.split_once(':')?;
+        Some(h.trim().parse::<i64>().ok()? * 60 + m.trim().parse::<i64>().ok()?)
+    };
+    let now_min = (now.hour() * 60 + now.minute()) as i64;
+    let next = if is_today { day_events.iter().position(|e| minutes(&e.time).is_some_and(|m| m >= now_min)) } else { None };
+    let tnum = gpui_kit::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
+    let list = day_events.iter().enumerate().map(|(i, e)| {
+        let at = minutes(&e.time);
+        let past = is_today && at.is_some_and(|m| m < now_min);
+        let is_next = next == Some(i);
+        let delay = at.filter(|_| is_next).map(|m| {
+            let d = m - now_min;
+            if d < 60 { format!("Dans {d} min") } else if d % 60 == 0 || d >= 180 { format!("Dans {}h", (d + 30) / 60) } else { format!("Dans {}h{:02}", d / 60, d % 60) }
+        });
         div()
             .flex()
             .items_center()
-            .gap(px(10.0))
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(7.0))
-            .child(div().w(px(3.0)).h(px(28.0)).rounded(px(2.0)).bg(dot_color(&e.title)))
-            .child(div().w(px(46.0)).flex_none().text_size(px(13.5)).text_color(theme::muted()).child(if e.time.is_empty() { "journée".to_string() } else { e.time.clone() }))
+            .gap(px(12.0))
+            .px(px(12.0))
+            .py(px(if is_next { 10.0 } else { 7.0 }))
+            .rounded(px(10.0))
+            .when(is_next, |d| d.bg(theme::ink(0.059)))
+            .when(past, |d| d.opacity(0.45))
+            .child(
+                div()
+                    .w(px(40.0))
+                    .flex_none()
+                    .font_features(tnum.clone())
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::muted())
+                    .child(if e.time.is_empty() { "Jour".to_string() } else { e.time.clone() }),
+            )
+            .child(div().w(px(2.0)).h(px(24.0)).flex_none().rounded(px(1.0)).bg(if is_next { theme::accent() } else { theme::ink(0.200) }))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(div().truncate().text_size(px(13.5)).text_color(theme::text()).child(e.title.clone()))
-                    .when(!e.place.is_empty(), |d| d.child(div().truncate().child(small(e.place.clone())))),
+                    .child(div().truncate().text_size(px(13.5)).line_height(px(18.0)).font_weight(FontWeight::MEDIUM).text_color(theme::text()).child(e.title.clone()))
+                    .when(!e.place.is_empty(), |d| d.child(div().truncate().text_size(px(12.0)).line_height(px(16.0)).text_color(theme::faint()).child(e.place.clone()))),
             )
+            .when_some(delay, |d, t| {
+                d.child(div().flex_none().px(px(8.0)).py(px(2.0)).rounded_full().bg(theme::alpha(theme::accent(), 0.16)).text_size(px(11.5)).font_weight(FontWeight::MEDIUM).text_color(theme::accent_light()).child(t))
+            })
     });
-    let id = card_id.to_string();
     div()
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(14.0))
+        // une seule ligne d'en-tête : le jour, et le nombre d'événements
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_baseline()
                 .justify_between()
-                .child(text(15.0, FontWeight::SEMIBOLD, theme::text(), title))
-                .child(div().flex().items_center().gap(px(6.0)).child(modes(card_id, view.mode)).child(arrow(id.clone(), "‹", -1)).child(arrow(id, "›", 1))),
+                .child(text(15.0, FontWeight::SEMIBOLD, theme::ink(1.000), title))
+                .child(div().text_size(px(12.0)).text_color(theme::faint()).child(count)),
         )
-        .children(grid)
-        .child(
-            div()
-                .when(view.mode != Mode::Day, |d| d.pt(px(10.0)).border_t(px(1.0)).border_color(rgba(0xffffff12)))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .when(view.mode != Mode::Day, |d| d.child(small(label)))
-                .when(day_events.is_empty(), |d| d.child(div().py(px(6.0)).child(small("Rien de prévu"))))
-                .children(list),
-        )
+        .child(week)
+        .child(div().flex().flex_col().gap(px(2.0)).children(list))
         .into_any_element()
 }
 
@@ -357,7 +267,7 @@ pub fn movements(balance: f64, projected: f64, until: &str, threshold: Option<f6
     let below = threshold.is_some_and(|t| projected < t);
     let rows = items.iter().map(|m| {
         let out = m.amount < 0.0;
-        let color = if out { rgba(0xff6b6bff) } else { theme::ok() };
+        let color = if out { rgba(0xe5484dff) } else { theme::ok() };
         div()
             .flex()
             .items_center()
@@ -385,7 +295,7 @@ pub fn movements(balance: f64, projected: f64, until: &str, threshold: Option<f6
                 .justify_between()
                 .items_end()
                 .child(div().flex().flex_col().child(small("Aujourd'hui")).child(text(20.0, FontWeight::SEMIBOLD, theme::text(), fmt_amount(balance))))
-                .child(div().flex().flex_col().items_end().child(small(if until.is_empty() { "Après".to_string() } else { until.to_string() })).child(text(20.0, FontWeight::SEMIBOLD, if below { rgba(0xff6b6bff) } else { theme::text() }, fmt_amount(projected)))),
+                .child(div().flex().flex_col().items_end().child(small(if until.is_empty() { "Après".to_string() } else { until.to_string() })).child(text(20.0, FontWeight::SEMIBOLD, if below { rgba(0xe5484dff) } else { theme::text() }, fmt_amount(projected)))),
         )
         .when(items.is_empty(), |d| d.child(small("Aucun mouvement prévu")))
         .children(rows)
@@ -415,8 +325,8 @@ fn switch(card_id: &str, id: &str, on: bool) -> AnyElement {
         .rounded_full()
         .relative()
         .cursor_pointer()
-        .bg(if on { rgba(0x29e0ffaa) } else { rgba(0xffffff22) })
-        .child(div().absolute().top(px(2.0)).left(px(if on { 18.0 } else { 2.0 })).size(px(18.0)).rounded_full().bg(if on { rgba(0xffffffff) } else { rgba(0xcfd6e0ff) }))
+        .bg(if on { theme::accent() } else { theme::ink(0.133) })
+        .child(div().absolute().top(px(2.0)).left(px(if on { 18.0 } else { 2.0 })).size(px(18.0)).rounded_full().bg(rgba(0xffffffff)))
         .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
             PENDING.with(|p| p.borrow_mut().insert(id.clone(), !on));
             EVENTS.with(|e| {
@@ -458,7 +368,7 @@ pub fn alarms(card_id: &str, items: &[akastan_core::hud::AlarmItem]) -> AnyEleme
             .gap(px(10.0))
             .py(px(8.0))
             .border_b(px(1.0))
-            .border_color(rgba(0xffffff0d))
+            .border_color(theme::ink(0.051))
             .child(
                 div()
                     .flex_1()
@@ -480,7 +390,7 @@ pub fn alarms(card_id: &str, items: &[akastan_core::hud::AlarmItem]) -> AnyEleme
             .items_center()
             .gap(px(10.0))
             .py(px(5.0))
-            .child(div().w(px(70.0)).flex_none().flex().justify_center().px(px(6.0)).py(px(2.0)).rounded_full().bg(rgba(0xffffff12)).text_size(px(13.0)).text_color(theme::muted()).child(if r.when.is_empty() { r.time.clone() } else { format!("{} {}", r.when, r.time) }))
+            .child(div().w(px(70.0)).flex_none().flex().justify_center().px(px(6.0)).py(px(2.0)).rounded_full().bg(theme::ink(0.071)).text_size(px(13.0)).text_color(theme::muted()).child(if r.when.is_empty() { r.time.clone() } else { format!("{} {}", r.when, r.time) }))
             .child(div().flex_1().min_w_0().truncate().text_size(px(15.0)).text_color(theme::text()).child(r.label.clone()))
     });
     div()
@@ -503,7 +413,7 @@ pub fn answer(answer: &str, detail: &str, source: &str) -> AnyElement {
         .child(text(24.0, FontWeight::SEMIBOLD, theme::text(), answer.to_string()))
         .when(!detail.is_empty(), |d| d.child(text(14.0, FontWeight::NORMAL, theme::muted(), detail.to_string())))
         .when(!source.is_empty(), |d| {
-            d.child(div().mt(px(4.0)).flex().child(div().px(px(8.0)).py(px(3.0)).rounded_full().border(px(1.0)).border_color(rgba(0xffffff1f)).bg(rgba(0xffffff0d)).text_size(px(12.0)).text_color(theme::muted()).child(format!("◎ {source}"))))
+            d.child(div().mt(px(4.0)).flex().child(div().px(px(8.0)).py(px(3.0)).rounded_full().border(px(1.0)).border_color(theme::ink(0.122)).bg(theme::ink(0.051)).text_size(px(12.0)).text_color(theme::muted()).child(format!("◎ {source}"))))
         })
         .into_any_element()
 }
@@ -513,14 +423,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn month_navigation_and_amounts() {
+    fn week_and_amounts() {
         let d = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-        assert_eq!(month_start(d, 0), NaiveDate::from_ymd_opt(2026, 11, 1).unwrap());
-        assert_eq!(month_start(d, 2), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
-        assert_eq!(month_start(d, -11), NaiveDate::from_ymd_opt(2025, 12, 1).unwrap());
         assert_eq!(week_start(d, 0), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), "le lundi de la semaine");
         assert_eq!(week_start(d, 1), NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
         assert_eq!(fmt_amount(-1240.4), "−1\u{202f}240 €");
-        assert_eq!(dot_color("Dentiste"), dot_color("Dentiste"));
     }
+}
+
+/// « Pas pertinent » au pied d'une carte d'alerte : discret, sans bordure ; Alfred retient la leçon (règle
+/// personnelle du Vigile) et retire la carte.
+pub fn not_relevant(card_id: &str) -> AnyElement {
+    let card = card_id.to_string();
+    div()
+        .id(SharedString::from(format!("pas-pertinent-{card_id}")))
+        .flex()
+        .justify_end()
+        .child(
+            div()
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .text_size(px(12.0))
+                .text_color(theme::faint())
+                .cursor_pointer()
+                .hover(|s| s.bg(theme::inset()).text_color(theme::muted()))
+                .child("Pas pertinent"),
+        )
+        .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+            EVENTS.with(|e| {
+                if let Some(tx) = e.borrow().as_ref() {
+                    let _ = tx.send(akastan_core::hud::HudEvent::Action {
+                        surface: card.clone(),
+                        component: "pas-pertinent".into(),
+                        name: "akastan.alerte.pas_pertinent".into(),
+                        context: serde_json::json!({"carte": card}),
+                    });
+                }
+            });
+            cx.stop_propagation();
+            window.refresh();
+        })
+        .into_any_element()
 }
