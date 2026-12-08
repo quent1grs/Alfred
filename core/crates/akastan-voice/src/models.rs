@@ -76,7 +76,7 @@ pub async fn kws_features() -> Result<crate::kws::Features> {
 pub async fn kws() -> Option<std::sync::Arc<crate::kws::Detector>> {
     let voice = crate::kws::Voiceprint::load_saved()?;
     match kws_features().await {
-        Ok(features) => Some(std::sync::Arc::new(crate::kws::Detector { features, voice })),
+        Ok(features) => Some(std::sync::Arc::new(crate::kws::Detector::new(features, voice))),
         Err(e) => {
             tracing::warn!(erreur = %e, "détecteur « Alfred » indisponible : le mot est cherché par Whisper");
             None

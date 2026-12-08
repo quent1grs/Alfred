@@ -142,7 +142,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
         let Seg::Done(rec) = seg.push(&block) else { continue };
         last_voice = Instant::now();
         let w = whisper.clone();
-        let heard = tokio::task::spawn_blocking(move || w.transcribe(&rec, "").unwrap_or_default()).await.unwrap_or_default();
+        let heard = akastan_voice::home::whisper(w, rec, "").await.unwrap_or_default();
         match check.hear(&heard, secret.expose()) {
             Unlock::Ok => unlocked = true,
             Unlock::Ignore => {}
@@ -233,7 +233,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
             Some(t) if !t.is_empty() => t,
             _ => {
                 let w = whisper.clone();
-                tokio::task::spawn_blocking(move || w.transcribe(&rec, akastan_voice::home::STT_PROMPT).unwrap_or_default()).await.unwrap_or_default()
+                akastan_voice::home::whisper(w, rec, akastan_voice::home::STT_PROMPT).await.unwrap_or_default()
             }
         };
         if said.trim().is_empty() {

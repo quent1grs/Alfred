@@ -442,10 +442,23 @@ impl ActionService {
         Ok(Outcome { status: if n == 1 { Status::Rejected } else { Status::Noop }, id: id.into(), summary: String::new(), data: None, error: None })
     }
 
+    /// Actions en attente dont le délai est passé : expirées, et leur carte retirée du HUD (jamais de carte périmée
+    /// restée figée à l'écran).
     pub async fn expire_stale(&self) -> Result<usize> {
-        self.db
-            .call(|c| Ok(c.execute("UPDATE pending_actions SET status='expired' WHERE status='pending' AND expires_at < ?1", params![now_ms()])?))
-            .await
+        let ids: Vec<String> = self
+            .db
+            .call(|c| {
+                let mut st = c.prepare("UPDATE pending_actions SET status='expired' WHERE status='pending' AND expires_at < ?1 RETURNING id")?;
+                let ids = st.query_map(params![now_ms()], |r| r.get::<_, String>(0))?.collect::<std::result::Result<Vec<_>, _>>()?;
+                Ok(ids)
+            })
+            .await?;
+        if let Some(n) = &self.notifier {
+            for id in &ids {
+                n.done(id);
+            }
+        }
+        Ok(ids.len())
     }
 
     /// Actions en attente (id, résumé), les plus récentes d'abord.
@@ -531,6 +544,26 @@ mod tests {
         let id = s.request_prepared("tasks.add", json!({}), "", 60_000).await.unwrap();
         assert_eq!(s.approve(&id, "hud").await.unwrap().status, Status::Executed);
         assert_eq!(n.load(Ordering::SeqCst), 1);
+    }
+
+    struct Seen(std::sync::Mutex<Vec<String>>);
+    impl ApprovalNotifier for Seen {
+        fn ask(&self, _: &str, _: &str) {}
+        fn done(&self, id: &str) {
+            self.0.lock().unwrap().push(id.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_actions_leave_the_hud() {
+        let seen = Arc::new(Seen(Default::default()));
+        let s = service(Arc::new(AtomicUsize::new(0))).with_notifier(seen.clone());
+        let old = s.request_prepared("tasks.add", json!({}), "", 1).await.unwrap();
+        let fresh = s.request_prepared("tasks.add", json!({}), "", 60_000).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        assert_eq!(s.expire_stale().await.unwrap(), 1);
+        assert_eq!(*seen.0.lock().unwrap(), vec![old.clone()]);
+        assert!(!s.is_pending(&old).await && s.is_pending(&fresh).await);
     }
 
     struct Yes;

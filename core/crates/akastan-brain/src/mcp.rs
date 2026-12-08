@@ -338,6 +338,13 @@ impl McpClient {
     }
 }
 
+/// Erreur de liaison (pas de l'outil) : processus arrêté, tuyau cassé, session expirée ou inconnue du serveur
+/// (HTTP 404, voir la spécification MCP).
+fn broken(msg: &str) -> bool {
+    let m = msg.to_lowercase();
+    ["serveur arrêté", "session expirée", "http 404", "broken pipe", "connection reset"].iter().any(|k| m.contains(k))
+}
+
 async fn write_line(stdin: &mut ChildStdin, v: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(v).map_err(|e| Error::Mcp(e.to_string()))?;
     line.push(b'\n');
@@ -394,14 +401,48 @@ impl McpHub {
         self.status.lock().await.get(server).cloned()
     }
 
+    /// Client du serveur, connecté au besoin. Le verrou du cache n'est jamais tenu pendant la connexion (lancement
+    /// d'un processus, poignée de main HTTP) : un serveur lent ne bloque pas les autres. Deux connexions
+    /// simultanées au même serveur : la première insérée gagne, l'autre est abandonnée.
     pub async fn client(&self, server: &McpServer, vault: &Vault) -> Result<std::sync::Arc<McpClient>> {
-        let mut c = self.clients.lock().await;
-        if let Some(cl) = c.get(&server.name) {
+        if let Some(cl) = self.clients.lock().await.get(&server.name) {
             return Ok(cl.clone());
         }
         let cl = std::sync::Arc::new(McpClient::connect(server, vault).await?);
-        c.insert(server.name.clone(), cl.clone());
-        Ok(cl)
+        Ok(self.clients.lock().await.entry(server.name.clone()).or_insert(cl).clone())
+    }
+
+    /// Appel d'un outil ; sur une rupture (processus arrêté, session expirée), le client est retiré du cache pour
+    /// que l'appel suivant se reconnecte proprement.
+    pub async fn call(&self, server: &McpServer, vault: &Vault, tool: &str, args: Value) -> Result<String> {
+        let cl = self.client(server, vault).await?;
+        let r = cl.call(tool, args).await;
+        if let Err(e) = &r {
+            self.evict_if_broken(&server.name, &cl, e).await;
+        }
+        r
+    }
+
+    /// Liste des outils, avec la même éviction sur rupture.
+    pub async fn list_tools(&self, server: &McpServer, vault: &Vault) -> Result<Vec<RemoteTool>> {
+        let cl = self.client(server, vault).await?;
+        let r = cl.list_tools().await;
+        if let Err(e) = &r {
+            self.evict_if_broken(&server.name, &cl, e).await;
+        }
+        r
+    }
+
+    async fn evict_if_broken(&self, name: &str, cl: &std::sync::Arc<McpClient>, e: &Error) {
+        if !broken(&e.to_string()) {
+            return;
+        }
+        let mut c = self.clients.lock().await;
+        // seulement ce client-là : une reconnexion déjà faite par un autre appel reste
+        if c.get(name).is_some_and(|x| std::sync::Arc::ptr_eq(x, cl)) {
+            c.remove(name);
+            tracing::info!(serveur = %name, "MCP : liaison rompue, reconnexion au prochain appel");
+        }
     }
 
     /// Arrête tous les serveurs (fin de conversation).
@@ -413,6 +454,14 @@ impl McpHub {
 #[cfg(test)]
 mod live {
     use super::*;
+
+    #[test]
+    fn broken_links_are_told_from_tool_errors() {
+        assert!(broken("MCP : serveur arrêté"));
+        assert!(broken("HTTP 404 Not Found"));
+        assert!(broken("github : session expirée, reconnectez-vous"));
+        assert!(!broken("outil inconnu : chercher"));
+    }
 
     #[tokio::test]
     #[ignore]

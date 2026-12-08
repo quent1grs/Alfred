@@ -875,8 +875,7 @@ fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, a
             let Some(cfg) = settings.read().await.mcp.iter().find(|m| m.name == server && m.enabled).cloned() else {
                 return Err(akastan_core::error::Error::InvalidParams(format!("serveur MCP inconnu : {server}")));
             };
-            let client = hub.client(&cfg, &vault).await.map_err(|e| akastan_core::error::Error::Other(e.to_string()))?;
-            let text = client.call(p["tool"].as_str().unwrap_or_default(), p["args"].clone()).await.map_err(|e| akastan_core::error::Error::Other(e.to_string()))?;
+            let text = hub.call(&cfg, &vault, p["tool"].as_str().unwrap_or_default(), p["args"].clone()).await.map_err(|e| akastan_core::error::Error::Other(e.to_string()))?;
             Ok(json!({"resultat": text}))
         }
     })
@@ -1297,10 +1296,7 @@ impl Engine {
         let mut read_only = std::collections::HashSet::new();
         for s in servers {
             let t0 = std::time::Instant::now();
-            let r = match self.mcp.client(&s, &self.vault).await {
-                Ok(c) => c.list_tools().await,
-                Err(e) => Err(e),
-            };
+            let r = self.mcp.list_tools(&s, &self.vault).await;
             let ms = t0.elapsed().as_millis() as u32;
             match r {
                 Ok(tools) => {

@@ -140,7 +140,7 @@ local, sur le processeur, sans cloud.
 | Voice Processing IO d'Apple (annulation d'écho, réduction de bruit, baisse minimale du son des autres apps) | `akastan-voice/src/audio/vpio.rs` | actif pendant la conversation seulement (≈ 20 % d'un cœur) |
 | Mot « Alfred » appris sur la voix de Monsieur (empreintes openWakeWord + DTW, `tract`) | `akastan-voice/src/kws.rs` (`Voiceprint`) | en place ; reconnaît le **mot**, pas la **personne** |
 | Étape « Votre voix » de l'accueil | `akastan-ui/src/voice_calib.rs`, `welcome.rs` | enregistre des « Alfred » |
-| Interruption (barge-in) | `akastan-voice/src/home.rs` (`turn`) | sur simple début de parole (VAD) : à remplacer |
+| Interruption (barge-in) | `akastan-voice/src/home.rs` (`BargeGate`) | 500 ms de parole continue à +12 dB du bruit de fond (08/12) ; empreinte vocale à ajouter |
 | Raccourci ⌥ Espace (appui et relâchement déjà reçus) | `akastan-ui/src/tray.rs` (`global-hotkey`) | ouvre la conversation, sans maintien |
 
 ### 6.1 Isolation vocale (Voice Processing IO)

@@ -36,7 +36,50 @@ const SEMANTIC_PAUSE: Duration = Duration::from_millis(400);
 const COMPLETE_PROB: f32 = 0.7;
 /// Pendant qu'Alfred parle, il faut au moins cela de parole continue pour l'interrompre (un bruit, un reste
 /// d'écho ne suffisent pas).
-const BARGE_IN_SPEECH: f32 = 0.6;
+const BARGE_IN_SPEECH: f32 = 0.5;
+/// Interruption : la voix doit dépasser le bruit de fond mesuré de 12 dB (proche du micro, pas la télé ni l'écho).
+const BARGE_IN_DB: f32 = 12.0;
+
+/// Garde de l'interruption (phase 6.3) : jamais sur un simple début de parole ; il faut `BARGE_IN_SPEECH` de
+/// parole continue (VAD) dont l'essentiel dépasse de 12 dB le bruit de fond mesuré hors parole. L'empreinte de
+/// la voix de Monsieur s'ajoutera avec l'enrôlement (phase 6.2).
+#[derive(Debug, Default)]
+pub struct BargeGate {
+    /// Bruit de fond (RMS, moyenne glissante hors parole).
+    floor: f32,
+    speech: usize,
+    loud: usize,
+}
+
+impl BargeGate {
+    /// Un bloc du micro ; `speaking` : une phrase est en cours (VAD). `true` : il faut interrompre.
+    pub fn feed(&mut self, block: &[f32], speaking: bool) -> bool {
+        let rms = (block.iter().map(|x| x * x).sum::<f32>() / block.len().max(1) as f32).sqrt();
+        if !speaking {
+            self.floor = if self.floor == 0.0 { rms } else { self.floor * 0.95 + rms * 0.05 };
+            self.speech = 0;
+            self.loud = 0;
+            return false;
+        }
+        self.speech += block.len();
+        if rms >= self.floor.max(1e-4) * 10f32.powf(BARGE_IN_DB / 20.0) {
+            self.loud += block.len();
+        }
+        let need = (BARGE_IN_SPEECH * RATE as f32) as usize;
+        self.speech >= need && self.loud * 3 >= need * 2
+    }
+
+    /// La parole en cours dépasse-t-elle le bruit de fond (au moins 2/3 de ses blocs) ?
+    pub fn loud(&self) -> bool {
+        self.speech > 0 && self.loud * 3 >= self.speech * 2
+    }
+
+    pub fn reset(&mut self) {
+        self.speech = 0;
+        self.loud = 0;
+    }
+}
+
 /// Avec Smart Turn, en conversation : attente maximale quand Monsieur hésite (phrase jugée inachevée).
 pub const PATIENCE: Duration = Duration::from_millis(1800);
 const MAX_SEGMENT: f32 = 15.0;
@@ -258,14 +301,19 @@ pub async fn turn(tts: &ElevenLabs, speaker: &dyn AudioOut, hud: Option<&mpsc::U
     };
     // pendant la réponse : niveau de l'onde, et interruption si Monsieur reprend la parole
     let watch = async {
+        let mut gate = BargeGate::default();
         loop {
             tokio::select! {
                 Some(block) = audio.recv() => {
-                    if barge_in && matches!(seg.push(&block), Seg::Started) && speaker.pending_secs() > 0.0 {
-                        speaker.flush();
-                        cancel.cancel();
-                        seg.reset();
-                        return;
+                    // jamais sur un simple début de parole : parole continue, au-dessus du bruit de fond
+                    if barge_in {
+                        let _ = seg.push(&block);
+                        if gate.feed(&block, !seg.current().is_empty()) && speaker.pending_secs() > 0.0 {
+                            speaker.flush();
+                            cancel.cancel();
+                            seg.reset();
+                            return;
+                        }
                     }
                     let _ = level(&block);
                 }
@@ -289,6 +337,23 @@ pub async fn turn(tts: &ElevenLabs, speaker: &dyn AudioOut, hud: Option<&mpsc::U
         seg.reset(); // Alfred s'est peut-être entendu : on repart d'une écoute propre
         while audio.try_recv().is_ok() {}
     }
+}
+
+/// Un seul passage Whisper à la fois sur la carte graphique : une transcription abandonnée (anticipée puis
+/// rendue inutile) va quand même au bout de son `spawn_blocking`, la suivante attend qu'elle ait fini.
+static GPU: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLock::new(Default::default);
+
+/// Transcription Whisper en fond, sérialisée derrière [`GPU`].
+pub fn whisper(w: Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let guard = GPU.clone().lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            let _gpu = guard; // tenu jusqu'à la fin de l'inférence, même si plus personne n'attend le texte
+            w.transcribe(&audio, prompt).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    })
 }
 
 /// Transcription lancée au début d'une pause : `len` échantillons de la phrase.
@@ -335,7 +400,7 @@ pub struct Ears {
 impl Ears {
     async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
         let w = w.clone();
-        tokio::task::spawn_blocking(move || w.transcribe(&audio, prompt).unwrap_or_default()).await.unwrap_or_default()
+        whisper(w, audio, prompt).await.unwrap_or_default()
     }
 
     /// Le grand modèle, rechargé s'il avait été libéré.
@@ -353,7 +418,7 @@ impl Ears {
     async fn start_early(&self, audio: Vec<f32>) -> Option<Early> {
         let w = self.stt().await?;
         let len = audio.len();
-        let task = tokio::task::spawn_blocking(move || w.transcribe(&audio, STT_PROMPT).unwrap_or_default());
+        let task = whisper(w, audio, STT_PROMPT);
         Some(Early { len, task })
     }
 
@@ -401,6 +466,7 @@ impl Ears {
         let mut last_use = std::time::Instant::now();
         // parole commencée pendant qu'Alfred parlait : elle ne l'interrompt qu'une fois confirmée
         let mut barging = false;
+        let mut gate = BargeGate::default();
         let confirm = ((PRE_ROLL + BARGE_IN_SPEECH) * RATE as f32) as usize;
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
@@ -422,7 +488,9 @@ impl Ears {
             }
             let active = *conversation.borrow();
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
-            match seg.push(&block) {
+            let pushed = seg.push(&block);
+            gate.feed(&block, !seg.current().is_empty());
+            match pushed {
                 Seg::Started => {
                     early = None;
                     barging = talking;
@@ -528,7 +596,8 @@ impl Ears {
                 }
                 Seg::None => {}
             }
-            if barging && seg.current().len() >= confirm {
+            // interruption : assez de parole continue, et proche du micro (12 dB au-dessus du bruit de fond)
+            if barging && seg.current().len() >= confirm && gate.loud() {
                 barging = false;
                 if self.speaker.pending_secs() > 0.05 {
                     self.speaker.flush();
@@ -537,5 +606,34 @@ impl Ears {
             }
         }
         Err(Error::Audio("micro fermé".into()))
+    }
+}
+
+#[cfg(test)]
+mod barge_tests {
+    use super::*;
+
+    #[test]
+    fn barge_in_needs_sustained_close_speech() {
+        let block = |amp: f32| vec![amp; 1600]; // 100 ms à 16 kHz
+        let mut g = BargeGate::default();
+        for _ in 0..10 {
+            assert!(!g.feed(&block(0.01), false)); // bruit de fond
+        }
+        // un début de parole ne suffit jamais
+        assert!(!g.feed(&block(0.2), true));
+        for _ in 0..3 {
+            assert!(!g.feed(&block(0.2), true));
+        }
+        assert!(g.feed(&block(0.2), true), "500 ms de voix proche : interruption");
+        // voix lointaine (télé, écho) : à peine au-dessus du fond, jamais d'interruption
+        let mut g = BargeGate::default();
+        for _ in 0..10 {
+            g.feed(&block(0.01), false);
+        }
+        for _ in 0..20 {
+            assert!(!g.feed(&block(0.02), true));
+        }
+        assert!(!g.loud());
     }
 }

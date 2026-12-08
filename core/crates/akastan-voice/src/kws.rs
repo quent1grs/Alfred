@@ -197,6 +197,7 @@ impl Voiceprint {
         Ok(Self { templates: samples.into_iter().map(|s| s.into_iter().map(|e| e.to_vec()).collect()).collect(), threshold })
     }
 
+    /// Les exemples en tableaux de taille fixe (convertis une fois par le [`Detector`], pas à chaque écoute).
     fn templates(&self) -> Vec<Vec<[f32; DIM]>> {
         self.templates
             .iter()
@@ -215,7 +216,7 @@ impl Voiceprint {
 
     /// Meilleure distance entre les exemples et ce qui a été dit.
     pub fn score(&self, seq: &[[f32; DIM]]) -> f32 {
-        self.templates().iter().map(|t| subseq_dtw(t, seq)).fold(f32::INFINITY, f32::min)
+        best(&self.templates(), seq)
     }
 
     pub fn matches(&self, seq: &[[f32; DIM]]) -> bool {
@@ -237,18 +238,29 @@ impl Voiceprint {
     }
 }
 
-/// Le détecteur prêt à servir : modèles et empreintes de Monsieur.
+/// Meilleure distance entre des exemples et ce qui a été dit.
+fn best(templates: &[Vec<[f32; DIM]>], seq: &[[f32; DIM]]) -> f32 {
+    templates.iter().map(|t| subseq_dtw(t, seq)).fold(f32::INFINITY, f32::min)
+}
+
+/// Le détecteur prêt à servir : modèles et empreintes de Monsieur (exemples convertis une fois pour toutes).
 pub struct Detector {
     pub features: Features,
     pub voice: Voiceprint,
+    templates: Vec<Vec<[f32; DIM]>>,
 }
 
 impl Detector {
+    pub fn new(features: Features, voice: Voiceprint) -> Self {
+        let templates = voice.templates();
+        Self { features, voice, templates }
+    }
+
     /// Distance entre le début de `pcm` (au plus 2,5 s) et les « Alfred » de Monsieur (plus petit = plus proche).
     pub fn score(&self, pcm: &[f32]) -> f32 {
         let head = &pcm[..pcm.len().min(40_000)];
         match self.features.embeddings(head) {
-            Ok(seq) => self.voice.score(&seq),
+            Ok(seq) => best(&self.templates, &seq),
             Err(e) => {
                 tracing::warn!(erreur = %e, "détecteur « Alfred »");
                 f32::INFINITY
