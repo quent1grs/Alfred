@@ -1029,6 +1029,14 @@ impl Engine {
                 })),
         );
 
+        // corrélation inter-silos (agenda × trajets × réservations), au rythme de l'agenda
+        if let Some(c) = &calendar {
+            let me = settings.read().await.mail.gmail_address.clone();
+            let corr = crate::correlation::Correlation::new(c.clone(), maps.clone(), db.clone(), tz, &me, gmail.is_some());
+            corr.attach(pipeline.clone());
+            connectors.push(corr);
+        }
+
         let engine = Arc::new(Self {
             prepared,
             confirm_seen: Default::default(),

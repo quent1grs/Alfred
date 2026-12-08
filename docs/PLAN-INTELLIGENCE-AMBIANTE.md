@@ -26,6 +26,12 @@ Garde-fous de Monsieur :
 
 ## Phase 2 : corrélation inter-silos (pilier 4), ~3 j
 
+État au 08/12 : fait, sauf facture ↔ prélèvement (reporté en phase 5, il faut rapprocher les mouvements bancaires).
+`akastan-core/src/correlate.rs` (règles, réservations) et `akastand/src/correlation.rs` (capteur, 15 min) :
+trajet trop serré (à pied < 1 km, sinon transports en commun, voiture sans clé Navitia), réservation qui chevauche
+un rendez-vous, mail d'une personne vue aujourd'hui (+1 au plus pour le Vigile). Mail « je préviens » prêt quand
+un invité est connu. 3 propositions spontanées par jour au plus.
+
 1. Événements normalisés : entités (personnes, lieux, horaires, montants, références) produites par chaque capteur.
 2. Extraction locale des confirmations (train, vol, hôtel, restaurant, livraison) au tri du mail.
 3. Corrélateur déterministe en Rust sur 48 h : trajet ↔ rendez-vous, rendez-vous sans temps de trajet,

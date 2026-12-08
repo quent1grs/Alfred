@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS alert_state (
     count            INTEGER NOT NULL DEFAULT 0,
     title            TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS reservations (
+    mail_id TEXT PRIMARY KEY,
+    start_at INTEGER NOT NULL,
+    data TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS triage_rules (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     text       TEXT NOT NULL UNIQUE,

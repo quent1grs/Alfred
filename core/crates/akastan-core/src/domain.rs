@@ -95,6 +95,8 @@ pub struct Event {
     pub bulk: bool,
     /// Marqué critique par une règle : autorise un appel même sans échéance proche.
     pub critical: bool,
+    /// Action déjà préparée par le capteur (corrélation) : reprise telle quelle par l'alerte.
+    pub prepared: Option<PreparedAction>,
 }
 
 impl Event {
@@ -116,6 +118,7 @@ impl Event {
             hints: Map::new(),
             bulk: false,
             critical: false,
+            prepared: None,
         }
     }
 

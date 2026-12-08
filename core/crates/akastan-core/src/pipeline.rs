@@ -80,13 +80,15 @@ pub struct Pipeline {
     busy: Busy,
     /// Alertes mises en attente pendant un appel.
     held: std::sync::Mutex<Vec<Alert>>,
+    /// Invités des réunions du jour (corrélation) : un mail de l'un d'eux pèse plus.
+    met: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
     pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, tz: Tz, quiet: (u8, u8)) -> Self {
-        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default() }
+        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default() }
     }
 
     pub fn with_wake(mut self, wake: Wake) -> Self {
@@ -103,7 +105,26 @@ impl Pipeline {
         // pré-filtre déterministe : le bruit évident (rendez-vous lointain ou récurrent sans préparation) ne va pas
         // jusqu'au modèle ; les niveaux imposés par une règle ne lui coûtent rien non plus
         let now = Utc::now();
+        // confirmations de réservation : extraites par le modèle local et gardées pour la corrélation
+        for e in new.iter().filter(|e| e.source == "gmail" && crate::correlate::looks_like_booking(&e.title, &e.body)) {
+            if let Some(w) = &self.wake {
+                w().await;
+            }
+            if let Some(r) = self.vigile.extract_reservation(e).await
+                && let Err(err) = crate::correlate::save(&self.db, &r).await
+            {
+                tracing::warn!(erreur = %err, "réservation non gardée");
+            }
+        }
+        let met = self.met.lock().unwrap().clone();
         let new = new.into_iter().map(|mut e| {
+            // mail d'une personne vue aujourd'hui en réunion
+            if e.source == "gmail"
+                && let Some(from) = e.hints.get("from").and_then(|v| v.as_str())
+                && met.contains(&crate::correlate::address(from))
+            {
+                e.hints.insert("vu_aujourdhui".into(), serde_json::json!(true));
+            }
             if e.forced.is_none() {
                 e.forced = prefilter(&e, now);
             }
@@ -138,6 +159,7 @@ impl Pipeline {
             details["survenu"] = serde_json::json!(e.occurred_at.to_rfc3339());
             a.details = details;
             a.score = e.forced.is_none().then(|| decisions.get(&e.fingerprint()).map(|d| d.score)).flatten();
+            a.prepared = e.prepared.clone();
             // mail qui demande une action, assez important pour déranger : la réponse est déjà rédigée
             if let Some(d) = decisions.get(&e.fingerprint())
                 && e.forced.is_none()
@@ -155,6 +177,11 @@ impl Pipeline {
             }
         }
         Ok(out)
+    }
+
+    /// Invités des réunions du jour (tenu à jour par la corrélation).
+    pub fn set_met_today(&self, met: std::collections::HashSet<String>) {
+        *self.met.lock().unwrap() = met;
     }
 
     /// Réponse à un mail, prête à valider (envoi seulement après l'accord de Monsieur).

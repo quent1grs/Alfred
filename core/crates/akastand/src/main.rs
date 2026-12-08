@@ -10,6 +10,7 @@
 
 mod alarms;
 mod attention;
+mod correlation;
 mod appareils;
 mod alfred;
 mod browser;
