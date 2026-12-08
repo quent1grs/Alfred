@@ -709,6 +709,7 @@ pub struct Hud {
     /// Écran du HUD (0 = écran principal).
     pub display: u32,
     /// Délai avant que le HUD disparaisse une fois la conversation finie.
+    /// Plus utilisé (phase 4 : le HUD part avec Alfred, persistance apprise) ; gardé pour relire les anciens réglages.
     pub hide_after_secs: u32,
 }
 

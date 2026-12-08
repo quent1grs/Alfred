@@ -5,6 +5,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use std::time::{Duration, Instant};
+
+use crate::linger::{self, Linger};
 use crate::ui::{MAX_SURFACES, MAX_TRANSIENT, Surface, UiMessage, Zone};
 
 /// État d'Alfred, affiché par la pastille en haut de l'écran.
@@ -375,6 +378,8 @@ pub enum HudCommand {
     System(crate::system::SystemCommand),
     /// Période d'apprentissage du début : avancement (0 à 1), et si Alfred regarde en ce moment.
     Learning { progress: f32, watching: bool },
+    /// Persistance apprise des cartes (relue au démarrage, voir [`crate::linger`]).
+    Linger(Linger),
 }
 
 /// Retours de l'interface vers le moteur.
@@ -404,6 +409,8 @@ pub enum HudEvent {
     /// Ouvrir la fenêtre de réglages (géré par l'interface).
     OpenSettings,
     SettingsSaved,
+    /// La persistance apprise des cartes a changé : à garder dans les préférences locales.
+    Linger(Linger),
     Quit,
 }
 
@@ -420,6 +427,42 @@ pub struct HudState {
     pub expires: Vec<(String, std::time::Instant)>,
     /// Carte sous la souris : elle ne disparaît pas tant qu'on la regarde.
     pub hovered: Option<String>,
+    /// Persistance apprise après le départ d'Alfred.
+    pub linger: Linger,
+    /// La persistance a changé depuis le dernier envoi au moteur.
+    pub linger_dirty: bool,
+    /// Arrivée de chaque carte et surface affichée.
+    shown_at: Vec<(String, Instant)>,
+    /// Cartes restées après le départ d'Alfred, pas encore regardées.
+    lingering: Vec<String>,
+    /// Départ d'Alfred (fin de la conversation), tant que des cartes restent.
+    left_at: Option<Instant>,
+    /// Types de cartes disparues après le départ d'Alfred, et quand (redemandées sous 2 min : parties trop tôt).
+    gone: Vec<(String, Instant)>,
+}
+
+fn local_moment() -> &'static str {
+    use chrono::Timelike;
+    linger::moment(chrono::Local::now().hour())
+}
+
+/// Contenu dense, long à lire : agenda, trésorerie, longue liste.
+fn dense_card(c: &Card) -> bool {
+    c.body.iter().any(|b| match b {
+        Body::Calendar { events, .. } => !events.is_empty(),
+        Body::Movements { items, .. } => items.len() >= 3,
+        Body::Alarms { items } => items.len() >= 3,
+        Body::Rows { rows } => rows.len() >= 5,
+        _ => false,
+    })
+}
+
+fn dense_surface(s: &Surface) -> bool {
+    s.components.len() >= 12
+}
+
+fn has_timer(s: &Surface) -> bool {
+    s.components.iter().any(|c| matches!(c.kind, crate::ui::Kind::Countdown { .. }))
 }
 
 impl HudState {
@@ -428,6 +471,11 @@ impl HudState {
         match cmd {
             HudCommand::Presence(p) => {
                 let changed = self.presence != p;
+                if p != Presence::Idle && self.left_at.take().is_some() {
+                    // Alfred revient : les cartes restées repartiront avec lui
+                    let back = std::mem::take(&mut self.lingering);
+                    self.expires.retain(|(i, _)| !back.contains(i) || self.surfaces.iter().any(|s| &s.id == i && s.place.ttl.is_some()));
+                }
                 self.presence = p;
                 if p != Presence::Speaking {
                     self.level = 0.0;
@@ -445,6 +493,7 @@ impl HudState {
                 if let Some(c) = self.cards.iter_mut().find(|c| c.id == card.id) {
                     *c = card; // mise à jour en place, sans clignoter
                 } else {
+                    self.arrived(&card.id);
                     self.cards.push(card);
                     if self.cards.len() > MAX_CARDS {
                         self.cards.remove(0);
@@ -455,6 +504,7 @@ impl HudState {
             HudCommand::Remove(id) => {
                 let n = self.cards.len();
                 self.cards.retain(|c| c.id != id);
+                self.forget(&id);
                 n != self.cards.len()
             }
             HudCommand::Confirm(c) => {
@@ -471,14 +521,18 @@ impl HudState {
             }
             HudCommand::Ui(msg) => self.apply_ui(msg),
             HudCommand::Clear => {
-                *self = Self::default();
+                // la persistance apprise survit à tout effacement
+                let (linger, linger_dirty) = (std::mem::take(&mut self.linger), self.linger_dirty);
+                *self = Self { linger, linger_dirty, ..Self::default() };
                 true
             }
             HudCommand::ClearTransient => {
-                let kept: Vec<Surface> = self.surfaces.drain(..).filter(|s| s.place.keep).collect();
-                let expires = std::mem::take(&mut self.expires).into_iter().filter(|(id, _)| kept.iter().any(|s| &s.id == id)).collect();
-                *self = Self { surfaces: kept, expires, ..Self::default() };
+                self.alfred_left(Instant::now(), local_moment());
                 true
+            }
+            HudCommand::Linger(l) => {
+                self.linger = l;
+                false
             }
             HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } => false,
         }
@@ -493,6 +547,7 @@ impl HudState {
                 if let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) {
                     *s = surface;
                 } else {
+                    self.arrived(&id);
                     self.surfaces.push(surface);
                     if self.surfaces.len() > MAX_SURFACES {
                         let old = self.surfaces.remove(0);
@@ -534,6 +589,7 @@ impl HudState {
                 let n = self.surfaces.len();
                 self.surfaces.retain(|s| s.id != id);
                 self.expires.retain(|(i, _)| *i != id);
+                self.forget(&id);
                 n != self.surfaces.len()
             }
         }
@@ -546,8 +602,99 @@ impl HudState {
         }
     }
 
-    /// Carte congédiée d'un geste (surface ou carte d'information).
+    /// Une carte arrive : notée ; si son type a disparu il y a moins de 2 min, elle était partie trop tôt.
+    fn arrived(&mut self, id: &str) {
+        let now = Instant::now();
+        self.shown_at.retain(|(i, _)| i != id);
+        self.shown_at.push((id.to_string(), now));
+        let kind = linger::kind_of(id);
+        self.gone.retain(|(_, t)| now.duration_since(*t).as_millis() < linger::REASK_MS);
+        if let Some(i) = self.gone.iter().position(|(k, _)| *k == kind) {
+            self.gone.remove(i);
+            self.linger_dirty |= self.linger.longer(&kind, local_moment());
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.shown_at.retain(|(i, _)| i != id);
+        self.lingering.retain(|i| i != id);
+    }
+
+    /// Départ d'Alfred : par défaut tout part avec lui, sauf les surfaces à garder, la confirmation en attente, le
+    /// minuteur actif, la carte survolée, le contenu dense (20 s de lecture au moins) et ce que la persistance
+    /// apprise retient ; chaque carte reste au moins 4 s après son arrivée.
+    pub fn alfred_left(&mut self, now: Instant, moment: &str) {
+        self.presence = Presence::Idle;
+        self.level = 0.0;
+        self.lingering.clear();
+        let mut stay: Vec<(String, Option<Instant>)> = Vec::new();
+        let mut gone_kinds = Vec::new();
+        let ids: Vec<(String, bool, bool, bool, Option<Instant>)> = self
+            .cards
+            .iter()
+            .map(|c| (c.id.clone(), false, dense_card(c), false, None))
+            .chain(self.surfaces.iter().map(|s| {
+                let own = self.expires.iter().find(|(i, _)| *i == s.id).map(|(_, t)| *t);
+                (s.id.clone(), s.place.keep, dense_surface(s), has_timer(s), own)
+            }))
+            .collect();
+        for (id, keep, dense, timer, own) in ids {
+            if keep {
+                stay.push((id, own)); // gardée par Alfred : son échéance éventuelle ne change pas
+                continue;
+            }
+            let kind = linger::kind_of(&id);
+            let shown = self.shown_at.iter().find(|(i, _)| *i == id).map_or(now, |(_, t)| *t);
+            let min = shown + Duration::from_millis(linger::MIN_SHOWN_MS);
+            let mut secs = self.linger.get(&kind, moment);
+            if dense {
+                secs = secs.max(linger::DENSE_SECS);
+            }
+            let mut until = (now + Duration::from_secs(secs as u64)).max(min);
+            if self.hovered.as_deref() == Some(id.as_str()) {
+                until = until.max(now + Duration::from_secs(5));
+            }
+            if timer {
+                // minuteur actif : il reste jusqu'à sa propre échéance (5 min au plus sans échéance)
+                until = until.max(own.unwrap_or(now + Duration::from_secs(linger::MAX_SECS as u64)));
+            }
+            if until > now {
+                self.lingering.push(id.clone());
+                stay.push((id, Some(until)));
+            } else {
+                gone_kinds.push(kind);
+            }
+        }
+        self.cards.retain(|c| stay.iter().any(|(i, _)| *i == c.id));
+        self.surfaces.retain(|s| stay.iter().any(|(i, _)| *i == s.id));
+        self.expires = stay.iter().filter_map(|(i, t)| t.map(|t| (i.clone(), t))).collect();
+        self.shown_at.retain(|(i, _)| stay.iter().any(|(s, _)| s == i));
+        self.gone.extend(gone_kinds.into_iter().map(|k| (k, now)));
+        self.left_at = if self.lingering.is_empty() { None } else { Some(now) };
+    }
+
+    /// La souris passe sur une carte (ou la quitte) : une carte restée après Alfred et regardée restera plus
+    /// longtemps la prochaine fois.
+    pub fn hover(&mut self, id: Option<String>) {
+        if let Some(i) = &id
+            && let Some(p) = self.lingering.iter().position(|x| x == i)
+        {
+            self.lingering.remove(p);
+            self.linger_dirty |= self.linger.longer(&linger::kind_of(i), local_moment());
+        }
+        self.hovered = id;
+    }
+
+    /// Carte congédiée d'un geste (surface ou carte d'information). Fermée aussitôt (moins de 3 s après son arrivée
+    /// ou après le départ d'Alfred) : elle partira plus tôt la prochaine fois.
     pub fn dismiss(&mut self, id: &str) -> bool {
+        let now = Instant::now();
+        let quick_shown = self.shown_at.iter().find(|(i, _)| i == id).is_some_and(|(_, t)| now.duration_since(*t).as_millis() < linger::QUICK_MS);
+        let quick_left = self.lingering.iter().any(|i| i == id) && self.left_at.is_some_and(|t| now.duration_since(t).as_millis() < linger::QUICK_MS);
+        if quick_shown || quick_left {
+            self.linger_dirty |= self.linger.shorter(&linger::kind_of(id), local_moment());
+        }
+        self.forget(id);
         let n = self.surfaces.len() + self.cards.len();
         self.surfaces.retain(|s| s.id != id);
         self.cards.retain(|c| c.id != id);
@@ -560,6 +707,10 @@ impl HudState {
 
     /// Carte épinglée : elle reste jusqu'à ce qu'on la congédie.
     pub fn pin(&mut self, id: &str) -> bool {
+        if let Some(p) = self.lingering.iter().position(|x| x == id) {
+            self.lingering.remove(p);
+            self.linger_dirty |= self.linger.longer(&linger::kind_of(id), local_moment());
+        }
         let Some(s) = self.surfaces.iter_mut().find(|s| s.id == id) else { return false };
         s.place.keep = true;
         s.place.ttl = None;
@@ -581,8 +732,16 @@ impl HudState {
         let gone: Vec<String> = self.expires.iter().filter(|(_, t)| *t <= now).map(|(i, _)| i.clone()).collect();
         for id in &gone {
             self.surfaces.retain(|s| &s.id != id);
+            self.cards.retain(|c| &c.id != id);
+            if self.left_at.is_some() {
+                self.gone.push((linger::kind_of(id), now));
+            }
+            self.forget(id);
         }
         self.expires.retain(|(_, t)| *t > now);
+        if self.lingering.is_empty() && self.left_at.is_some() && self.expires.is_empty() {
+            self.left_at = None;
+        }
         !gone.is_empty() || self.surfaces.iter().any(|s| s.components.iter().any(|c| matches!(c.kind, crate::ui::Kind::Countdown { .. })))
     }
 
@@ -761,6 +920,33 @@ mod tests {
     }
 
     #[test]
+    fn cards_leave_with_alfred_unless_learned_or_dense() {
+        let mut s = HudState::default();
+        let t0 = Instant::now();
+        s.apply(HudCommand::Show(Card::new("meteo", CardKind::Weather, "Lyon")));
+        s.apply(HudCommand::Show(Card::new("agenda", CardKind::Agenda, "Agenda").with(Body::Calendar { today: "2026-12-08".into(), events: vec![CalItem { date: "2026-12-08".into(), time: "09:00".into(), title: "x".into(), place: String::new() }] })));
+        // cartes arrivées il y a 10 s ; Alfred part
+        for (_, t) in s.shown_at.iter_mut() {
+            *t = t0 - Duration::from_secs(10);
+        }
+        s.alfred_left(t0, "matin");
+        assert_eq!(s.cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["agenda"], "météo partie avec Alfred, agenda dense resté");
+        // redemandée dans les 2 min : la météo restera 8 s le matin
+        s.apply(HudCommand::Show(Card::new("meteo", CardKind::Weather, "Lyon")));
+        assert!(s.linger_dirty);
+        assert_eq!(s.linger.get("meteo", local_moment()), linger::FIRST_SECS);
+        // fermée aussitôt : plus court
+        s.linger = Linger::default();
+        s.linger.longer("meteo", local_moment());
+        s.linger.longer("meteo", local_moment()); // 10 s
+        assert!(s.dismiss("meteo"));
+        assert_eq!(s.linger.get("meteo", local_moment()), 7);
+        // l'effacement complet garde la persistance
+        s.apply(HudCommand::Clear);
+        assert_eq!(s.linger.get("meteo", local_moment()), 7);
+    }
+
+    #[test]
     fn demo_surfaces_parse() {
         let d = demo_surfaces();
         assert_eq!(d.len(), 5);
@@ -782,7 +968,10 @@ mod tests {
         assert_eq!(s.surfaces.len(), 1);
         s.apply(HudCommand::Show(Card::new("c", CardKind::Info, "x")));
         s.apply(HudCommand::ClearTransient);
-        assert!(s.cards.is_empty() && s.surfaces.len() == 1 && s.surfaces[0].id == "b");
+        // arrivée à l'instant : elle reste ses 4 s, puis part
+        assert!(s.cards.len() == 1 && s.surfaces.len() == 1 && s.surfaces[0].id == "b");
+        s.tick(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        assert!(s.cards.is_empty() && s.surfaces.len() == 1);
         assert!(s.apply(HudCommand::Ui(UiMessage::Delete { surface_id: "b".into() })));
         assert!(!s.visible());
         // 3 cartes passagères au plus ; les épinglées restent, dans la limite totale

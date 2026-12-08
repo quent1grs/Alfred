@@ -280,7 +280,6 @@ pub struct RemoteHome {
     pub open: Opener,
     pub engine: Arc<crate::engine::Engine>,
     pub idle: Duration,
-    pub hide_after: Duration,
 }
 
 enum TurnEnd {
@@ -593,7 +592,10 @@ impl RemoteHome {
         }
         self.conversation(false);
         self.hud(HudCommand::Presence(Presence::Idle));
-        *hide_at = Some(Instant::now() + self.hide_after);
+        // le HUD part avec Alfred ; seules restent les exceptions (garde, minuteur, survol, contenu dense) et ce
+        // que la persistance apprise retient (voir `akastan_core::linger`)
+        self.hud(HudCommand::ClearTransient);
+        *hide_at = None;
     }
 
     /// Voix du profil ; carte d'explication dans le HUD si elle n'est pas configurée.

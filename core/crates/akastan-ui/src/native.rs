@@ -10,12 +10,6 @@ pub fn make_overlay(window: &Window) {
     apply(window, handle.as_raw(), true);
 }
 
-/// Fenêtre cliquable mais flottante (demande de confirmation).
-pub fn make_floating(window: &Window) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    apply(window, handle.as_raw(), false);
-}
-
 /// Force l'apparence de la fenêtre (`Some(true)` : sombre, `Some(false)` : claire, `None` : celle du système). Le
 /// flou natif (`NSVisualEffectView`) la suit : sans cela, une fenêtre forcée en sombre garderait un flou clair.
 #[cfg(target_os = "macos")]

@@ -326,6 +326,14 @@ fn when(p: &Value, tz: chrono_tz::Tz) -> akastan_core::error::Result<chrono::Dat
     Err(akastan_core::error::Error::InvalidParams("indiquez minutes, ou quand (2026-11-28T09:00:00+01:00 ou 09:00)".into()))
 }
 
+/// Clé de la persistance apprise des cartes du HUD (voir `akastan_core::linger`).
+pub const LINGER_KEY: &str = "persistance_cartes";
+
+/// Persistance apprise des cartes, pour un HUD qui se connecte.
+pub async fn linger(db: &Db) -> akastan_core::linger::Linger {
+    db.kv_get(LINGER_KEY).await.ok().flatten().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default()
+}
+
 /// Carte « Rappels et alarmes » du HUD (les 5 prochains), ou son retrait s'il n'y en a plus.
 async fn push_reminders_card(r: &Reminders, hud: &mpsc::UnboundedSender<HudCommand>, tz: chrono_tz::Tz) {
     let _ = hud.send(match reminders_card(r, tz).await {
@@ -2279,6 +2287,12 @@ impl Engine {
                         Ok(())
                     })
                     .await;
+            }
+            HudEvent::Linger(l) => {
+                // persistance apprise des cartes : préférences structurées locales, relues au démarrage du HUD
+                if let Ok(v) = serde_json::to_value(&l) {
+                    let _ = self.db.kv_set(LINGER_KEY, &v).await;
+                }
             }
             HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
         }

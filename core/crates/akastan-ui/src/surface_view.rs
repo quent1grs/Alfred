@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use akastan_core::hud::HudEvent;
-use akastan_core::ui::{self, Importance, Kind, MAX_DEPTH, Scope, Shape, Surface, Zone};
+use akastan_core::ui::{self, Importance, Kind, MAX_DEPTH, Scope, Shape, Surface};
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Bounds, BorderStyle, Context, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, PathBuilder, Pixels, Render, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
+    Animation, AnimationExt as _, AnyElement, Bounds, BorderStyle, FontWeight, InteractiveElement, IntoElement,
+    ParentElement, PathBuilder, Pixels, Rgba, SharedString, StatefulInteractiveElement, Styled, Window, canvas,
     div, ease_in_out, point, prelude::*, px, quad, relative, rgba, size,
 };
 use tokio::sync::mpsc::UnboundedSender;
@@ -764,6 +764,15 @@ fn tone(s: &Surface) -> hud_view::Tone {
 
 /// Une surface dans son cadre (verre, liseré selon l'importance).
 pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
+    hud_view::arrive(&s.id, plate(s, events))
+}
+
+/// La même, sans l'animation d'entrée (carte qui sort).
+pub fn panel_still(s: &Surface) -> AnyElement {
+    plate(s, None).into_any_element()
+}
+
+fn plate(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> gpui_kit::Div {
     let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD, map_extra: Cell::new(map_extra(s, s.place.height)) };
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let content = r.node(root, "", 0);
@@ -772,7 +781,7 @@ pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyEleme
         Some(h) => div().id(SharedString::from(format!("defile-{}", s.id))).h(px(h - 30.0)).overflow_y_scroll().child(content).into_any_element(),
         None => content,
     };
-    let frame = hud_view::frame(tone(s))
+    hud_view::frame(tone(s))
         .w(px(s.place.width_or_default()))
         .max_w_full()
         .flex()
@@ -780,8 +789,7 @@ pub fn panel(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyEleme
         .gap(px(10.0))
         .px(px(theme::PAD))
         .py(px(14.0))
-        .child(content);
-    hud_view::arrive(&s.id, frame)
+        .child(content)
 }
 
 /// Hauteur estimée d'une surface (pour la fenêtre d'une surface cliquable ; le contenu en trop est coupé).
@@ -841,131 +849,4 @@ pub fn estimate_height(s: &Surface) -> f32 {
     let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
     let mut n = 0;
     (est(s, root, "", 0, width, &mut n) + 2.0 * 14.0 + 2.0).clamp(56.0, 860.0)
-}
-
-/// Marge autour d'une carte cliquable dans sa fenêtre (son arête reste nette).
-pub const WINDOW_MARGIN: f32 = 2.0;
-
-/// Position d'une surface cliquable (sa propre fenêtre), dans l'écran `screen`.
-pub fn window_bounds(s: &Surface, screen: Bounds<Pixels>) -> Bounds<Pixels> {
-    let (sw, sh) = (f32::from(screen.size.width), f32::from(screen.size.height));
-    let w = (s.place.width_or_default() + 2.0 * WINDOW_MARGIN).min(sw - 40.0);
-    let h = (s.place.height.unwrap_or_else(|| estimate_height(s)) + 2.0 * WINDOW_MARGIN).min(sh - 80.0);
-    let (x, y) = match s.place.zone {
-        Zone::Center | Zone::Full => ((sw - w) / 2.0, (sh - h) / 2.0),
-        Zone::Top => ((sw - w) / 2.0, 80.0),
-        Zone::Bottom => ((sw - w) / 2.0, sh - h - 60.0),
-        Zone::TopLeft => (44.0, 36.0),
-        Zone::TopRight => (sw - w - 44.0, 36.0),
-        Zone::BottomLeft | Zone::Left => (44.0, sh - h - 60.0),
-        Zone::BottomRight | Zone::Right => (sw - w - 44.0, sh - h - 60.0),
-        Zone::At => ((s.place.x * sw).min(sw - w), (s.place.y * sh).min(sh - h)),
-    };
-    Bounds { origin: screen.origin + point(px(x.max(0.0)), px(y.max(0.0))), size: size(px(w), px(h)) }
-}
-
-/// Fenêtre d'une surface cliquable.
-pub struct SurfaceWindow {
-    pub surface: Surface,
-    events: UnboundedSender<HudEvent>,
-    /// Glissé en cours : (départ souris, décalage) ; départ `None` au trackpad.
-    drag: Option<(Option<f32>, f32)>,
-    /// Bouton appuyé ici (déplacement de la fenêtre au-delà de quelques pixels).
-    press: Option<gpui_kit::Point<Pixels>>,
-    quiet_until: std::time::Instant,
-    last_swipe: std::time::Instant,
-}
-
-impl SurfaceWindow {
-    pub fn new(surface: Surface, events: UnboundedSender<HudEvent>) -> Self {
-        Self { surface, events, drag: None, press: None, quiet_until: std::time::Instant::now(), last_swipe: std::time::Instant::now() }
-    }
-}
-
-impl Render for SurfaceWindow {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut s = self.surface.clone();
-        // la surface prend la taille de sa fenêtre (agrandie par Alfred ou à la main) : sa carte suit
-        let vp = window.viewport_size();
-        s.place.width = Some(f32::from(vp.width) - 2.0 * WINDOW_MARGIN);
-        s.place.height = Some(f32::from(vp.height) - 2.0 * WINDOW_MARGIN);
-        let dx = self.drag.map_or(0.0, |d| d.1);
-        div()
-            .id("surface")
-            .size_full()
-            .relative()
-            .left(px(dx))
-            .opacity((1.0 - dx.abs() / (hud_view::SWIPE * 2.2)).clamp(0.15, 1.0))
-            .font_family(theme::DISPLAY)
-            .text_color(theme::text())
-            .p(px(WINDOW_MARGIN))
-            .child(panel_fill(&s, Some(self.events.clone())))
-            // mêmes gestes que les cartes du HUD : glisser à deux doigts vers l'extérieur pour congédier, tirer à la
-            // souris pour déplacer, clic droit pour épingler
-            .on_scroll(cx.listener(|this, ev: &gpui_kit::ScrollEvent, window, cx| {
-                let d = ev.delta.pixel_delta(window.line_height());
-                let (x, y) = (f32::from(d.x), f32::from(d.y));
-                let now = std::time::Instant::now();
-                if now < this.quiet_until || (this.drag.is_none() && x.abs() <= y.abs()) {
-                    return; // élan après un congé, ou défilement vertical
-                }
-                let screen = window.display(cx).map(|d| d.bounds()).unwrap_or_else(|| window.bounds());
-                let card = Bounds { origin: window.bounds().origin - screen.origin, size: window.bounds().size };
-                let out = hud_view::outward(card, f32::from(screen.size.width));
-                let g = this.drag.get_or_insert((None, 0.0));
-                // vers l'extérieur seulement ; vers l'intérieur, rien
-                g.1 = ((g.1 * out + x * out).max(0.0)) * out;
-                this.last_swipe = now;
-                if g.1 * out > hud_view::SWIPE {
-                    this.drag = None;
-                    this.quiet_until = now + std::time::Duration::from_millis(700);
-                    let _ = this.events.send(HudEvent::Gesture { surface: this.surface.id.clone(), gesture: "dismiss".into() });
-                } else {
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor().timer(std::time::Duration::from_millis(260)).await;
-                        let _ = this.update(cx, |v, cx| {
-                            if v.last_swipe.elapsed() >= std::time::Duration::from_millis(240) && v.drag.is_some() {
-                                v.drag = None;
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                cx.notify();
-            }))
-            // la fenêtre ne part qu'après quelques pixels bouton appuyé : un simple clic reste aux boutons de la carte
-            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| this.press = Some(ev.position)))
-            .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(|this, _: &gpui_kit::MouseUpEvent, _, _| this.press = None))
-            .on_mouse_move(cx.listener(|this, ev: &gpui_kit::MouseMoveEvent, window, _| {
-                if let Some(p) = this.press {
-                    if ev.pressed_button != Some(gpui_kit::MouseButton::Left) {
-                        this.press = None;
-                    } else if (f32::from(ev.position.x - p.x)).abs() + (f32::from(ev.position.y - p.y)).abs() > 4.0 {
-                        this.press = None;
-                        window.start_window_move();
-                    }
-                }
-            }))
-            .on_mouse_down(gpui_kit::MouseButton::Right, cx.listener(|this, _: &gpui_kit::MouseDownEvent, _, _| {
-                let _ = this.events.send(HudEvent::Gesture { surface: this.surface.id.clone(), gesture: "pin".into() });
-            }))
-    }
-}
-
-/// Le cadre remplit la fenêtre (surface cliquable).
-fn panel_fill(s: &Surface, events: Option<UnboundedSender<HudEvent>>) -> AnyElement {
-    let r = R { s, events, nodes: Cell::new(0), width: s.place.width_or_default() - 2.0 * theme::PAD, map_extra: Cell::new(map_extra(s, s.place.height)) };
-    let root = if s.component("root").is_some() { "root" } else { s.components.first().map(|c| c.id.as_str()).unwrap_or("root") };
-    let plate = hud_view::frame(tone(s))
-        .size_full()
-        .flex()
-        .flex_col()
-        .gap(px(10.0))
-        .px(px(theme::PAD))
-        .py(px(14.0))
-        // contenu plus haut que la fenêtre (vue lecture) : il défile
-        .child(div().id("contenu").flex_1().min_h_0().overflow_y_scroll().child(r.node(root, "", 0)));
-    // la plaque entière se pose avec la vague, châssis compris
-    hud_view::arrive_fill(&s.id, plate)
 }

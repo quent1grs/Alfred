@@ -2170,7 +2170,6 @@ impl SettingsWindow {
                 self.toggle_row("wake", "Mot « Alfred »", "Écoute locale du mot d'appel sur vos appareils.", s.voice.wake_word, |s, v| s.voice.wake_word = v, cx),
                 self.toggle_row("barge", "Interruption", "Vous coupez Alfred quand il parle. Toujours possible avec l'annulation d'écho du Mac ; sinon, à activer avec un casque.", s.voice.local_barge_in, |s, v| s.voice.local_barge_in = v, cx),
                 self.stepper_row("idle", "Fin de conversation", "Après ce silence.", s.voice.local_idle_secs as f64, 5.0, 120.0, 5.0, " s", |s, v| s.voice.local_idle_secs = v as u32, cx),
-                self.stepper_row("hide", "Disparition du HUD", "Après la fin de la conversation.", s.hud.hide_after_secs as f64, 2.0, 60.0, 1.0, " s", |s, v| s.hud.hide_after_secs = v as u32, cx),
             ], Some("Transcription et fin de parole : Modèles par besoin.")),
             adv,
         ]

@@ -9,6 +9,7 @@ pub mod error;
 pub mod finance;
 pub mod hud;
 pub mod journal;
+pub mod linger;
 pub mod llm;
 pub mod memory;
 pub mod migrate;

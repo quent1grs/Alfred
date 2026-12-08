@@ -330,6 +330,16 @@ mod tests {
     }
 
     #[test]
+    fn tasks_become_a_card() {
+        let out = json!({"status": "executed", "data": [{"titre": "Appeler le garage", "echeance": "2026-12-10T09:00:00+01:00"}, {"titre": "Payer la cantine", "echeance": null}]});
+        let c = tasks_card(&out).unwrap();
+        let akastan_core::hud::Body::Rows { rows } = &c.body[0] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "Payer la cantine");
+        assert!(tasks_card(&json!({"status": "executed", "data": []})).is_none());
+    }
+
+    #[test]
     fn results_become_surfaces() {
         let out = json!({"status": "executed", "data": [
             {"titre": "Horaires TCL", "url": "https://www.tcl.fr/horaires", "extrait": "Les horaires du métro…", "image": "https://imgs.search.brave.com/a"},
@@ -402,6 +412,24 @@ pub fn calendar_card(items: &Value, today: chrono::NaiveDate) -> akastan_core::h
             n => format!("{n} rendez-vous aujourd'hui"),
         })
         .with(Body::Calendar { today: today_s, events })
+}
+
+/// Carte « Tâches » pour `tasks.list` (rien si la liste est vide) : l'échéance en libellé, le titre.
+pub fn tasks_card(out: &Value) -> Option<akastan_core::hud::Card> {
+    use akastan_core::hud::{Card, CardKind, Row};
+    if out["status"].as_str() != Some("executed") {
+        return None;
+    }
+    let items = out["data"].as_array().filter(|a| !a.is_empty())?;
+    let rows = items
+        .iter()
+        .map(|t| {
+            let due = t["echeance"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| short_date(d.with_timezone(&chrono::Local).date_naive())).unwrap_or_default();
+            Row::new(due, t["titre"].as_str().unwrap_or_default())
+        })
+        .collect();
+    let meta = if items.len() == 1 { "1 en cours".to_string() } else { format!("{} en cours", items.len()) };
+    Some(Card::new("taches", CardKind::Task, "Tâches").meta(meta).rows(rows))
 }
 
 /// Trésorerie depuis le résultat de `bank.summary` (premier compte) : solde, projection, mouvements à venir.

@@ -512,6 +512,11 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                         if let Some(m) = crate::shown::surface_for(&n, &v, &out) {
                             let _ = h.send(HudCommand::Ui(m));
                         }
+                        if n == "tasks.list"
+                            && let Some(c) = crate::shown::tasks_card(&out)
+                        {
+                            let _ = h.send(HudCommand::Show(c));
+                        }
                         if n == "bank.summary"
                             && let Some(c) = crate::shown::bank_card(&out)
                         {

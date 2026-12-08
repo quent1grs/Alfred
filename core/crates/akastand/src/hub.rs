@@ -60,7 +60,6 @@ impl Hub {
             open: engine.opener(false, String::new()),
             engine: engine.clone(),
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
-            hide_after: Duration::from_secs(s.hud.hide_after_secs as u64),
         };
         tokio::spawn(home.run(home_rx));
         let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
@@ -117,6 +116,12 @@ impl Hub {
         let n = {
             let mut c = self.clients.lock().unwrap();
             // un appareil relancé remplace son ancienne liaison : on la ferme tout de suite
+            // un HUD qui arrive reçoit la persistance apprise de ses cartes
+            let (db, t) = (self.engine.db.clone(), tx.clone());
+            tokio::spawn(async move {
+                let l = crate::engine::linger(&db).await;
+                let _ = t.send(Out::Control(ToClient::Hud(HudCommand::Linger(l))));
+            });
             if let Some(old) = c.insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() }) {
                 old.conn.close(0u32.into(), b"remplacee");
             }

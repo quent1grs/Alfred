@@ -28,15 +28,46 @@ pub struct HudView {
     pub drag: Option<Drag>,
     /// Cartes que Monsieur a déplacées : leur coin haut-gauche, dans la fenêtre.
     pub moved: std::collections::HashMap<String, gpui_kit::Point<Pixels>>,
-    /// Hauteur occupée en haut à gauche par la fenêtre de confirmation (0 sans elle) : la pile de gauche commence dessous.
+    /// Hauteur occupée en haut à gauche par la confirmation (0 sans elle) : la pile de gauche commence dessous.
     pub confirm_h: f32,
+    /// Demande de confirmation à l'écran, et la hauteur de sa zone (marge d'ombre comprise).
+    pub confirm: Option<(gpui_kit::Entity<crate::confirm_view::ConfirmView>, f32)>,
     /// Après un congé, l'élan du trackpad est ignoré jusqu'à cet instant.
     quiet_until: std::time::Instant,
     /// Dernier mouvement à deux doigts (une pause ramène la carte en place).
     last_swipe: std::time::Instant,
     /// Nombre d'apparitions d'Alfred : chacune rejoue la goutte et ses ondes.
     pub appeared: u32,
+    /// Cartes en train de sortir, dessinées à leur dernière place le temps de l'animation.
+    ghosts: Vec<Ghost>,
+    serial: u64,
+    /// Largeur de l'écran au dernier rendu (sens de sortie des cartes).
+    width: f32,
+    /// Pile des cartes au-delà de 3 : dépliée d'un clic.
+    deck_open: bool,
 }
+
+/// Ce qui sort : une carte d'information ou une surface.
+pub enum Gone {
+    Card(Card),
+    Surface(Surface),
+}
+
+struct Ghost {
+    key: String,
+    of: Gone,
+    at: Bounds<Pixels>,
+    dir: f32,
+    delay: u64,
+}
+
+/// Sortie façon macOS : 240 ms en ease-in-out, glissade de 14 px vers le bord le plus proche, fondu 1 → 0, 40 ms
+/// d'écart entre cartes qui sortent ensemble (GPUI ne met pas les éléments à l'échelle : pas de tassement).
+const EXIT_MS: u64 = 240;
+const CASCADE_MS: u64 = 40;
+const SLIDE: f32 = 14.0;
+/// Au-delà, les plus anciennes cartes de droite se rangent en pile.
+const DECK_AFTER: usize = 3;
 
 #[derive(Debug, Clone)]
 pub struct Drag {
@@ -65,10 +96,83 @@ impl HudView {
             drag: None,
             moved: Default::default(),
             confirm_h: 0.0,
+            confirm: None,
             appeared: 0,
+            ghosts: Vec::new(),
+            serial: 0,
+            width: 1440.0,
+            deck_open: false,
             quiet_until: std::time::Instant::now(),
             last_swipe: std::time::Instant::now(),
         }
+    }
+
+    /// Les cartes d'avant un ordre (ou une échéance) qui ne sont plus là sortent en glissant, en cascade du haut
+    /// vers le bas. Une carte congédiée d'un geste n'y passe pas : elle est déjà partie sous les doigts.
+    pub fn leave(&mut self, cards: Vec<Card>, surfaces: Vec<Surface>, cx: &mut Context<Self>) {
+        let hits = self.hits.borrow().clone();
+        let at = |id: &str| hits.iter().find(|(i, _)| i == id).map(|(_, b)| *b);
+        let mut out: Vec<(Gone, Bounds<Pixels>)> = Vec::new();
+        for c in cards {
+            if !self.state.cards.iter().any(|x| x.id == c.id)
+                && let Some(b) = at(&c.id)
+            {
+                out.push((Gone::Card(c), b));
+            }
+        }
+        for s in surfaces {
+            if !self.state.surfaces.iter().any(|x| x.id == s.id)
+                && let Some(b) = at(&s.id)
+            {
+                out.push((Gone::Surface(s), b));
+            }
+        }
+        if out.is_empty() {
+            return;
+        }
+        out.sort_by(|a, b| f32::from(a.1.origin.y).total_cmp(&f32::from(b.1.origin.y)));
+        let mut keys = Vec::new();
+        let n = out.len() as u64;
+        for (i, (of, at)) in out.into_iter().enumerate() {
+            self.serial += 1;
+            let key = format!("sortie-{}", self.serial);
+            keys.push(key.clone());
+            self.ghosts.push(Ghost { key, of, at, dir: outward(at, self.width), delay: i as u64 * CASCADE_MS });
+        }
+        let total = EXIT_MS + (n - 1) * CASCADE_MS + 40;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(total)).await;
+            let _ = this.update(cx, |v, cx| {
+                v.ghosts.retain(|g| !keys.contains(&g.key));
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Pile des cartes de droite au-delà de 3 : les plus anciennes en lamelles de verre, un clic la déplie.
+    fn deck(&self, n: usize, cx: &mut Context<Self>) -> AnyElement {
+        let hits = self.hits.clone();
+        let slivers = (0..n.min(3)).rev().map(|k| frame(Tone::Neutral).w(px(360.0 - 24.0 * (k as f32 + 1.0))).h(px(10.0)));
+        div()
+            .id("pile")
+            .w(px(360.0))
+            .relative()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.0))
+            .cursor_pointer()
+            .children(slivers)
+            .child(div().w_full().flex().justify_end().text_size(px(11.5)).text_color(theme::faint()).child(if n == 1 { "1 carte plus ancienne".to_string() } else { format!("{n} cartes plus anciennes") }))
+            .child(gpui_kit::canvas(move |bounds, _, _| hits.borrow_mut().push(("pile".into(), bounds)), |_, _, _, _| {}).absolute().top_0().left_0().size_full())
+            .on_mouse_down(gpui_kit::MouseButton::Left, cx.listener(|this, _: &gpui_kit::MouseDownEvent, _, cx| {
+                this.deck_open = true;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .into_any_element()
     }
 
     fn send(&self, ev: HudEvent) {
@@ -171,11 +275,11 @@ impl HudView {
             .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                 if *over {
                     if this.state.hovered.as_deref() != Some(a.as_str()) {
-                        this.state.hovered = Some(a.clone());
+                        this.state.hover(Some(a.clone()));
                         this.send(HudEvent::Gesture { surface: a.clone(), gesture: "hover".into() });
                     }
                 } else if this.state.hovered.as_deref() == Some(a.as_str()) {
-                    this.state.hovered = None;
+                    this.state.hover(None);
                 }
                 cx.notify();
             }))
@@ -303,10 +407,6 @@ pub(crate) fn arrive<E: IntoElement + 'static>(id: &str, el: E) -> AnyElement {
     arrive_impl(id, el.into_any_element(), false)
 }
 
-/// Comme [`arrive`], pour une plaque qui remplit son parent (fenêtre d'une surface cliquable).
-pub(crate) fn arrive_fill<E: IntoElement + 'static>(id: &str, el: E) -> AnyElement {
-    arrive_impl(id, el.into_any_element(), true)
-}
 
 /// Horloge de l'onde (ses mouvements suivent le temps réel, sans à-coups entre deux images).
 static VOICE_CLOCK: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
@@ -440,10 +540,34 @@ fn header(c: &Card) -> AnyElement {
 }
 
 fn card(c: &Card) -> AnyElement {
+    arrive(&c.id, card_panel(c))
+}
+
+/// Une carte qui sort : à sa dernière place, elle glisse vers le bord le plus proche en s'effaçant.
+fn ghost(g: &Ghost) -> AnyElement {
+    let inner = match &g.of {
+        Gone::Card(c) => card_panel(c).into_any_element(),
+        Gone::Surface(s) => surface_view::panel_still(s),
+    };
+    let (dir, delay, total) = (g.dir, g.delay as f32, EXIT_MS + g.delay);
+    div()
+        .absolute()
+        .left(g.at.origin.x)
+        .top(g.at.origin.y)
+        .w(g.at.size.width)
+        .child(div().relative().w_full().child(inner).with_animation(SharedString::from(g.key.clone()), Animation::new(Duration::from_millis(total)), move |d, t| {
+            let p = ((t * total as f32 - delay) / EXIT_MS as f32).clamp(0.0, 1.0);
+            let e = ease_in_out(p);
+            d.opacity(1.0 - e).left(px(dir * SLIDE * e))
+        }))
+        .into_any_element()
+}
+
+fn card_panel(c: &Card) -> gpui_kit::Div {
     let tone = if c.kind == CardKind::Alert { Tone::Urgent } else { Tone::Neutral };
     // un seul titre par carte ; l'agenda porte le sien (jour et nombre d'événements)
     let own_header = c.body.iter().any(|b| matches!(b, Body::Calendar { .. }));
-    let panel = frame(tone)
+    frame(tone)
         .w_full()
         .flex()
         .flex_col()
@@ -453,8 +577,7 @@ fn card(c: &Card) -> AnyElement {
         .when(!own_header, |d| d.child(header(c)).child(rule()))
         .children(c.body.iter().map(|b| body(&c.id, b)))
         // alerte du Vigile : Monsieur peut dire qu'elle ne valait pas le dérangement
-        .when(c.id.starts_with("alerte-"), |d| d.child(crate::cards::not_relevant(&c.id)));
-    arrive(&c.id, panel)
+        .when(c.id.starts_with("alerte-"), |d| d.child(crate::cards::not_relevant(&c.id)))
 }
 
 /// Filet de séparation.
@@ -491,22 +614,23 @@ pub(crate) fn spread(labels: &[String], n: usize) -> Vec<String> {
     (0..n).map(|i| labels[i * (labels.len() - 1) / (n - 1)].clone()).collect()
 }
 
-/// Surfaces d'une zone (hors surfaces cliquables, qui ont leur fenêtre).
+/// Surfaces d'une zone, cliquables comprises : tout vit dans le HUD (seuls les réglages et l'accueil sont des
+/// fenêtres). Le HUD capte la souris au-dessus des cartes, et seulement là.
 fn zone<'a>(s: &'a HudState, z: Zone) -> impl Iterator<Item = &'a Surface> + 'a {
-    s.surfaces.iter().filter(move |x| x.place.zone == z && !x.interactive())
+    s.surfaces.iter().filter(move |x| x.place.zone == z)
 }
 
 impl HudView {
     fn stack<'a>(&self, items: impl Iterator<Item = &'a Surface>, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        items.filter(|x| !self.moved.contains_key(&x.id)).map(|x| self.grab(&x.id, surface_view::panel(x, None), cx)).collect()
+        items.filter(|x| !self.moved.contains_key(&x.id)).map(|x| self.grab(&x.id, surface_view::panel(x, self.events.clone()), cx)).collect()
     }
 
     /// Cartes déplacées par Monsieur : là où il les a posées.
     fn placed(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         for (id, at) in self.moved.iter() {
-            let el = if let Some(s) = self.state.surfaces.iter().find(|s| &s.id == id && !s.interactive()) {
-                surface_view::panel(s, None)
+            let el = if let Some(s) = self.state.surfaces.iter().find(|s| &s.id == id) {
+                surface_view::panel(s, self.events.clone())
             } else if let Some(c) = self.state.cards.iter().find(|c| &c.id == id) {
                 div().w(px(360.0)).child(card(c)).into_any_element()
             } else {
@@ -523,6 +647,11 @@ impl Render for HudView {
         // apparence du système : repli quand la luminosité de l'écran derrière le HUD est inconnue
         theme::set_system_light(matches!(window.appearance(), gpui_kit::WindowAppearance::Light | gpui_kit::WindowAppearance::VibrantLight));
         crate::cards::set_events(self.events.clone());
+        self.width = f32::from(window.viewport_size().width);
+        // persistance apprise changée (carte regardée, fermée aussitôt, redemandée) : gardée par le moteur
+        if std::mem::take(&mut self.state.linger_dirty) {
+            self.send(HudEvent::Linger(self.state.linger.clone()));
+        }
         self.hits.borrow_mut().clear();
         // cartes disparues : on oublie où elles avaient été posées
         let alive: Vec<String> = self.state.surfaces.iter().map(|s| s.id.clone()).chain(self.state.cards.iter().map(|c| c.id.clone())).collect();
@@ -548,7 +677,7 @@ impl Render for HudView {
                         .items_center()
                         .justify_center()
                         .gap(px(16.0))
-                        .children(full.iter().map(|x| self.grab(&x.id, surface_view::panel(x, None), cx)).collect::<Vec<_>>())
+                        .children(full.iter().map(|x| self.grab(&x.id, surface_view::panel(x, self.events.clone()), cx)).collect::<Vec<_>>())
                         .with_animation("full-in", Animation::new(Duration::from_millis(380)).with_easing(ease_in_out), |el, t| el.opacity(t)),
                 )
             })
@@ -564,6 +693,18 @@ impl Render for HudView {
                 let cards: Vec<AnyElement> = s.cards.iter().rev().take(5).rev().filter(|c| !self.moved.contains_key(&c.id)).map(|c| self.grab(&c.id, div().w(px(360.0)).child(card(c)).into_any_element(), cx)).collect();
                 let right = self.stack(zone(s, Zone::Right), cx);
                 let bottom = self.stack(zone(s, Zone::BottomRight), cx);
+                // au-delà de 3, les plus anciennes se rangent en pile (un clic la déplie)
+                let mut items: Vec<AnyElement> = top_right.into_iter().chain(cards).chain(right).collect();
+                if items.len() <= DECK_AFTER {
+                    self.deck_open = false;
+                }
+                let deck = if items.len() > DECK_AFTER && !self.deck_open {
+                    let hidden = items.len() - DECK_AFTER;
+                    items.drain(..hidden);
+                    Some(self.deck(hidden, cx))
+                } else {
+                    None
+                };
                 // la pile ne sort jamais de l'écran : au-delà, elle défile (marges latérales pour les ombres)
                 col(div())
                     .id("pile-droite")
@@ -575,7 +716,7 @@ impl Render for HudView {
                     .pb(px(36.0))
                     .gap(px(16.0))
                     .items_end()
-                    .children(top_right.into_iter().chain(cards).chain(right).map(|e| div().flex_none().child(e)))
+                    .children(deck.into_iter().chain(items).map(|e| div().flex_none().child(e)))
                     .child(div().flex_1().min_h_0())
                     .children(bottom.into_iter().map(|e| div().flex_none().child(e)))
             })
@@ -596,6 +737,26 @@ impl Render for HudView {
             .child(col(div()).bottom(px(60.0)).left_0().right_0().items_center().children(self.stack(zone(s, Zone::Bottom), cx)))
             .child(div().absolute().inset_0().flex().flex_col().items_center().justify_center().gap(px(16.0)).children(self.stack(zone(s, Zone::Center), cx)))
             .children(self.placed(cx))
-            .children(zone(s, Zone::At).map(|x| div().absolute().left(gpui_kit::relative(x.place.x)).top(gpui_kit::relative(x.place.y)).child(self.grab(&x.id, surface_view::panel(x, None), cx))).collect::<Vec<_>>())
+            .children(zone(s, Zone::At).map(|x| div().absolute().left(gpui_kit::relative(x.place.x)).top(gpui_kit::relative(x.place.y)).child(self.grab(&x.id, surface_view::panel(x, self.events.clone()), cx))).collect::<Vec<_>>())
+            .children(self.ghosts.iter().map(ghost))
+            // confirmation en haut à gauche, au même alignement que les cartes (sa marge garde l'ombre entière) ;
+            // le HUD capte la souris sur la carte elle-même
+            .when_some(self.confirm.clone(), |d, (view, h)| {
+                use crate::confirm_view::{MARGIN, WIDTH};
+                let hits = self.hits.clone();
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(44.0 - MARGIN))
+                        .top(px(72.0 - MARGIN))
+                        .w(px(WIDTH))
+                        .h(px(h))
+                        .child(view)
+                        .child(gpui_kit::canvas(move |b, _, _| {
+                            let inner = Bounds { origin: point(b.origin.x + px(MARGIN), b.origin.y + px(MARGIN)), size: gpui_kit::size(b.size.width - px(2.0 * MARGIN), b.size.height - px(2.0 * MARGIN)) };
+                            hits.borrow_mut().push(("confirmation".into(), inner));
+                        }, |_, _, _, _| {}).absolute().inset_0()),
+                )
+            })
     }
 }

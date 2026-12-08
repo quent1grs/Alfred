@@ -116,6 +116,13 @@ l'accès complet au disque).
 5. Cartes groupées en pile au-delà de 3, une phrase au plus quand une action est prête, seuls les réglages et
    l'onboarding restent des fenêtres.
 
+**État (08/12/2026)** : codée (persistance apprise en `akastan-core/src/linger.rs`, sortie et pile dans
+`hud_view.rs`). Le HUD part avec Alfred à la fin de la conversation (plus de délai réglable) ; une carte reste au
+moins 4 s après son arrivée ; contenu dense 20 s au moins ; persistance 0 s à 5 min par type et moment (matin,
+journée, soir), gardée par le moteur (`persistance_cartes`) ; surfaces cliquables et confirmation dessinées dans le
+HUD (plus de fenêtres à part) ; tâches affichées d'office. Une action prête ne déclenche aucune phrase (« au plus
+une »). Non validé à l'écran par Monsieur.
+
 ## Phase 5 : action préparée généralisée (pilier 5), ~2 j
 
 Préparation par type (mail, rendez-vous, appel, paiement sans exécution seule) ; autonomie progressive après 3 ou 4

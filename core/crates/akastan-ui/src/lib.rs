@@ -35,14 +35,13 @@ use akastan_link::Remote;
 use akastan_link::proto::ProfileChoice;
 use gpui_kit::{
     ActivationPolicy, App, AppContext, AsyncApp, Bounds, Entity, QuitMode, WindowBackgroundAppearance, WindowBounds,
-    WindowHandle, WindowKind, WindowOptions, point, px, size,
+    WindowHandle, WindowKind, WindowOptions,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{oneshot, watch};
 
 use confirm_view::ConfirmView;
 use hud_view::HudView;
-use surface_view::SurfaceWindow;
 pub use settings_view::LocalChecks;
 
 /// État de la liaison avec le noyau, tenu par le client.
@@ -85,11 +84,11 @@ struct Ui {
     /// Fenêtre du HUD (gardée pour la changer d'écran plus tard).
     _hud: WindowHandle<HudView>,
     hud_view: Entity<HudView>,
-    confirm: Option<WindowHandle<ConfirmView>>,
+    /// Demande de confirmation, dessinée dans le HUD en haut à gauche (plus de fenêtre à part).
+    confirm: Option<Entity<ConfirmView>>,
     /// Confirmations en attente derrière celle affichée : une seule visible, pour qu'un « oui » ne vise qu'elle.
     confirm_queue: std::collections::VecDeque<akastan_core::hud::Confirm>,
     /// Surfaces cliquables d'Alfred : une fenêtre flottante chacune (le HUD laisse passer les clics).
-    surface_windows: std::collections::HashMap<String, (WindowHandle<SurfaceWindow>, Bounds<gpui_kit::Pixels>)>,
     settings: Option<(gpui_kit::AnyWindowHandle, Entity<settings_view::SettingsWindow>)>,
     wizard: Option<gpui_kit::AnyWindowHandle>,
     events: UnboundedSender<HudEvent>,
@@ -179,7 +178,7 @@ impl Ui {
             }
             HudCommand::ConfirmDone(id) => {
                 self.confirm_queue.retain(|c| &c.action_id != id);
-                if self.confirm.as_ref().is_some_and(|w| w.read(cx).is_ok_and(|v| &v.confirm.action_id == id)) {
+                if self.confirm.as_ref().is_some_and(|w| &w.read(cx).confirm.action_id == id) {
                     self.close_confirm(cx);
                 }
             }
@@ -189,7 +188,6 @@ impl Ui {
             }
             _ => {}
         }
-        let ui = matches!(cmd, HudCommand::Ui(_) | HudCommand::Clear | HudCommand::ClearTransient);
         // Alfred déplace une carte : sa position l'emporte sur celle où Monsieur l'avait posée
         if let HudCommand::Ui(akastan_core::ui::UiMessage::Place { surface_id, .. }) = &cmd {
             let id = surface_id.clone();
@@ -199,6 +197,9 @@ impl Ui {
         }
         self.hud_view.update(cx, |v, cx| {
             let was_idle = v.state.presence == Presence::Idle;
+            // ordres qui peuvent retirer des cartes : celles qui partent sortent en glissant
+            let removes = matches!(cmd, HudCommand::Remove(_) | HudCommand::Show(_) | HudCommand::Clear | HudCommand::ClearTransient | HudCommand::Ui(akastan_core::ui::UiMessage::Create { .. } | akastan_core::ui::UiMessage::Delete { .. }));
+            let before = removes.then(|| (v.state.cards.clone(), v.state.surfaces.clone()));
             if v.state.apply(cmd) {
                 // Alfred apparaît : la lumière ouvre l'écran (voir `fx::world_open`)
                 // couleur de l'écran derrière le HUD : mesurée dès qu'Alfred apparaît, plus rien quand il s'en va
@@ -209,57 +210,17 @@ impl Ui {
                 }
                 cx.notify();
             }
+            if let Some((cards, surfaces)) = before {
+                v.leave(cards, surfaces, cx);
+            }
         });
-        if ui {
-            self.sync_surfaces(cx);
-        }
-    }
-
-    /// Ouvre, met à jour ou ferme les fenêtres des surfaces cliquables.
-    fn sync_surfaces(&mut self, cx: &mut App) {
-        let want: Vec<akastan_core::ui::Surface> = self.hud_view.read(cx).state.surfaces.iter().filter(|s| s.interactive()).cloned().collect();
-        let gone: Vec<String> = self.surface_windows.keys().filter(|k| !want.iter().any(|s| &s.id == *k)).cloned().collect();
-        for id in gone {
-            if let Some((w, _)) = self.surface_windows.remove(&id) {
-                let _ = w.update(cx, |_, window, _| window.remove_window());
-            }
-        }
-        let Some(display) = cx.primary_display() else { return };
-        for s in want {
-            let b = surface_view::window_bounds(&s, display.bounds());
-            if let Some((w, old)) = self.surface_windows.get(&s.id) {
-                if *old == b {
-                    let _ = w.update(cx, |v, _, cx| {
-                        v.surface = s.clone();
-                        cx.notify();
-                    });
-                    continue;
-                }
-                let _ = w.update(cx, |_, window, _| window.remove_window()); // déplacée ou agrandie : rouverte
-                self.surface_windows.remove(&s.id);
-            }
-            let events = self.events.clone();
-            let id = s.id.clone();
-            let mut opts = overlay_options(b, Some(display.id()));
-            opts.is_movable = true; // Monsieur peut la déplacer et l'agrandir
-            opts.is_resizable = true;
-            if let Ok(w) = cx.open_window(opts, |window, cx| {
-                native::make_floating(window);
-                cx.new(|_| SurfaceWindow::new(s, events))
-            }) {
-                self.surface_windows.insert(id, (w, b));
-            }
-        }
     }
 
     /// Redessine tout ce qui lit le thème (HUD, confirmation, surfaces) pendant un fondu clair / sombre.
     fn repaint_theme(&mut self, cx: &mut App) {
         self.hud_view.update(cx, |_, cx| cx.notify());
         if let Some(c) = &self.confirm {
-            let _ = c.update(cx, |_, _, cx| cx.notify());
-        }
-        for (w, _) in self.surface_windows.values() {
-            let _ = w.update(cx, |_, _, cx| cx.notify());
+            c.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -278,81 +239,63 @@ impl Ui {
 
     /// Chaque seconde : durées d'affichage et comptes à rebours.
     fn tick(&mut self, cx: &mut App) {
-        // relevé de la disposition (écran du HUD, fenêtres des surfaces), lu par le noyau à la demande
+        // relevé de la disposition (écran du HUD), lu par le noyau à la demande ; tout vit dans le HUD
         let screen = self._hud.update(cx, |_, window, _| layout::rect(window.bounds())).unwrap_or_default();
-        let windows = self.surface_windows.iter().filter_map(|(id, (w, _))| w.update(cx, |_, window, _| (id.clone(), layout::rect(window.bounds()))).ok()).collect();
-        layout::set_frame(screen, windows);
+        layout::set_frame(screen, Vec::new());
         if tiles::DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed) {
             self.hud_view.update(cx, |_, cx| cx.notify());
-            for (w, _) in self.surface_windows.values() {
-                let _ = w.update(cx, |_, _, cx| cx.notify());
-            }
         }
-        let before = self.hud_view.read(cx).state.surfaces.len();
-        let changed = self.hud_view.update(cx, |v, cx| {
-            let c = v.state.tick(std::time::Instant::now());
+        self.hud_view.update(cx, |v, cx| {
+            let now = std::time::Instant::now();
+            let due = v.state.expires.iter().any(|(_, t)| *t <= now);
+            let before = due.then(|| (v.state.cards.clone(), v.state.surfaces.clone()));
+            let c = v.state.tick(now);
             if c {
                 cx.notify();
             }
-            c
-        });
-        if changed {
-            if self.hud_view.read(cx).state.surfaces.len() != before {
-                self.sync_surfaces(cx);
-            } else {
-                for (w, _) in self.surface_windows.values() {
-                    let _ = w.update(cx, |_, _, cx| cx.notify());
-                }
+            if let Some((cards, surfaces)) = before {
+                v.leave(cards, surfaces, cx);
             }
-        }
+        });
     }
 
     fn open_confirm(&mut self, c: akastan_core::hud::Confirm, cx: &mut App) {
         if let Some(w) = &self.confirm {
-            match w.read(cx).map(|v| v.confirm.action_id.clone()) {
+            if w.read(cx).confirm.action_id == c.action_id {
                 // la même action, mise à jour (« plutôt à 15 h ») : la carte est remplacée
-                Ok(id) if id == c.action_id => self.close_window_only(cx),
+                self.close_window_only(cx);
+            } else {
                 // une autre est déjà à l'écran : celle-ci attend son tour
-                Ok(_) => {
-                    self.confirm_queue.retain(|q| q.action_id != c.action_id);
-                    self.confirm_queue.push_back(c);
-                    return;
-                }
-                Err(_) => self.confirm = None,
+                self.confirm_queue.retain(|q| q.action_id != c.action_id);
+                self.confirm_queue.push_back(c);
+                return;
             }
         }
-        let Some(display) = cx.primary_display() else { return };
-        let b = display.bounds();
-        // en haut à gauche, au même alignement que les cartes (la fenêtre déborde de sa marge d'ombre)
-        let origin = b.origin + point(px(44.0 - confirm_view::MARGIN), px(72.0 - confirm_view::MARGIN));
         let height = confirm_view::height(&c);
         let id = c.action_id.clone();
-        let bounds = Bounds { origin, size: size(px(confirm_view::WIDTH), px(height)) };
-        let mut opts = overlay_options(bounds, Some(display.id()));
-        opts.focus = true;
         let events = self.events.clone();
-        if let Ok(w) = cx.open_window(opts, |window, cx| {
-            native::make_floating(window);
-            cx.new(|_| ConfirmView::new(c, events))
-        }) {
-            self.confirm = Some(w);
-            // la carte est réellement à l'écran : la voix pourra la valider après le délai de sécurité
-            let _ = self.events.send(HudEvent::ConfirmShown(id));
-            // la pile de gauche du HUD descend sous la confirmation (jamais l'une sur l'autre)
-            self.hud_view.update(cx, |h, cx| {
-                h.confirm_h = height - 2.0 * confirm_view::MARGIN + 16.0;
-                cx.notify();
-            });
-        }
+        let view = cx.new(|_| ConfirmView::new(c, events));
+        self.confirm = Some(view.clone());
+        // en haut à gauche du HUD ; la pile de gauche descend dessous (jamais l'une sur l'autre)
+        self.hud_view.update(cx, |h, cx| {
+            h.confirm = Some((view, height));
+            h.confirm_h = height - 2.0 * confirm_view::MARGIN + 16.0;
+            cx.notify();
+        });
+        // la carte est à l'écran dès l'image suivante : la voix pourra la valider après le délai de sécurité
+        let _ = self.events.send(HudEvent::ConfirmShown(id));
     }
 
     /// Retire la fenêtre de confirmation (et prévient le moteur), sans passer à la suivante.
     fn close_window_only(&mut self, cx: &mut App) {
         if let Some(w) = self.confirm.take() {
-            if let Ok(id) = w.read(cx).map(|v| v.confirm.action_id.clone()) {
-                let _ = self.events.send(HudEvent::ConfirmHidden(id));
-            }
-            let _ = w.update(cx, |_, window, _| window.remove_window());
+            let id = w.read(cx).confirm.action_id.clone();
+            // retirée tout de suite (validée, refusée, expirée) : jamais d'animation qui la laisserait lisible
+            self.hud_view.update(cx, |h, cx| {
+                h.confirm = None;
+                cx.notify();
+            });
+            let _ = self.events.send(HudEvent::ConfirmHidden(id));
         }
     }
 
@@ -489,7 +432,7 @@ pub fn run(cfg: UiConfig) {
         };
 
         hud_view.update(cx, |v, _| v.events = Some(ui_tx.clone()));
-        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, confirm_queue: Default::default(), surface_windows: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
+        let ui = cx.new(|_| Ui { _hud: hud, hud_view, confirm: None, confirm_queue: Default::default(), settings: None, wizard: None, events: ui_tx, tracking: false, remote, state: state.clone(), pair, local });
         if demo {
             ui.update(cx, |ui, cx| ui.demo(cx));
         }
@@ -587,14 +530,10 @@ pub fn run(cfg: UiConfig) {
                         }
                         HudEvent::Gesture { surface, gesture } if gesture == "dismiss" || gesture == "pin" => {
                             // geste sur une carte à fenêtre propre : appliqué ici, puis noté par le noyau
-                            let changed = ui.hud_view.update(cx, |v, cx| {
-                                let c = if gesture == "dismiss" { v.state.dismiss(surface) } else { v.state.pin(surface) };
+                            ui.hud_view.update(cx, |v, cx| {
+                                if gesture == "dismiss" { v.state.dismiss(surface) } else { v.state.pin(surface) };
                                 cx.notify();
-                                c
                             });
-                            if changed {
-                                ui.sync_surfaces(cx);
-                            }
                             true
                         }
                         HudEvent::Hush => {
