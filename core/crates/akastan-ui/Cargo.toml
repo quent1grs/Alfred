@@ -26,7 +26,9 @@ url = "2"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSEvent", "NSAppearance", "NSWorkspace", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSEvent", "NSAppearance", "NSWorkspace", "NSRunningApplication", "NSColor"] }
+objc2-metal = "0.3"
+objc2-quartz-core = "0.3"
 # luminosité de l'écran derrière le HUD (une petite capture sans les fenêtres d'Akastan)
 block2 = "0.6"
 objc2-core-foundation = "0.3"

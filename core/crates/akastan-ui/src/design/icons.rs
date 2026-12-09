@@ -22,7 +22,7 @@ pub enum Brand {
     EyeOff,
 }
 
-const MAIL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="5" fill="none" stroke="#3f3f46" stroke-width="3.2"/><path d="M8 14l16 12 16-12" fill="none" stroke="#3f3f46" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+const MAIL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="5" fill="none" stroke="#e4e4e7" stroke-width="3.2"/><path d="M8 14l16 12 16-12" fill="none" stroke="#e4e4e7" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
 
 const EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><path d="M4 24c5-9 12-14 20-14s15 5 20 14c-5 9-12 14-20 14S9 33 4 24z" fill="none" stroke="#d4d4d8" stroke-width="3" stroke-linejoin="round"/><circle cx="24" cy="24" r="6" fill="#d4d4d8"/></svg>"##;
 
