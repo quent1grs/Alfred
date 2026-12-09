@@ -45,6 +45,7 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
             let ready = match p.kind {
                 ProviderKind::ClaudeCli => akastan_brain::claude::find_claude().is_some(),
                 ProviderKind::OpenAi => e.vault.has(&akastan_core::secrets::provider_key(&p.id)) || p.local,
+                ProviderKind::Anthropic => e.vault.has(&akastan_core::secrets::provider_key(&p.id)),
                 ProviderKind::Ollama => true,
             };
             let detail = format!("{} · {}{}", p.label, p.model, lat.get("brain_open").map(|o| format!(" · ouverture {o} ms")).unwrap_or_default());
@@ -223,17 +224,17 @@ async fn ollama_up(s: &akastan_core::settings::Settings) -> Option<u32> {
 /// Modèles proposés par un fournisseur (son API) : `GET /models` (compatible OpenAI) ou `/api/tags` (Ollama).
 pub async fn provider_models(p: &akastan_core::settings::Provider, key: Option<String>) -> Result<Vec<String>, String> {
     use akastan_core::settings::ProviderKind;
-    let base = p.base_url.trim_end_matches('/');
+    let base = if p.kind == ProviderKind::Anthropic && p.base_url.trim().is_empty() { akastan_core::anthropic::DEFAULT_URL } else { p.base_url.trim_end_matches('/') };
     let (url, field, name) = match p.kind {
         ProviderKind::Ollama => (format!("{base}/api/tags"), "models", "name"),
-        ProviderKind::OpenAi => (format!("{base}/models"), "data", "id"),
+        ProviderKind::OpenAi | ProviderKind::Anthropic => (format!("{base}/models"), "data", "id"),
         ProviderKind::ClaudeCli => return Ok(vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into(), "claude-haiku-5-5".into()]),
     };
     let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
     let mut req = http.get(url);
     if let Some(k) = key.filter(|k| !k.is_empty()) {
-        // Anthropic (couche compatible OpenAI) lit `x-api-key` ; les autres, `Authorization`
-        req = req.bearer_auth(&k).header("x-api-key", k).header("anthropic-version", "2023-06-01");
+        // Anthropic lit `x-api-key` ; les autres, `Authorization`
+        req = if p.kind == ProviderKind::Anthropic { req.header("x-api-key", k).header("anthropic-version", akastan_core::anthropic::API_VERSION) } else { req.bearer_auth(k) };
     }
     let r = req.send().await.map_err(|e| format!("fournisseur injoignable : {e}"))?;
     match r.status().as_u16() {

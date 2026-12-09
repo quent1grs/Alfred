@@ -78,6 +78,10 @@ pub struct SsoConfig {
     pub google: Client,
     #[serde(default)]
     pub discord: Client,
+    /// Inscription ouverte : une personne non invitée entre aussitôt (sinon elle attend l'accord de
+    /// l'administrateur). Une ligne de `sso.json` : `"public_signup": true`.
+    #[serde(default)]
+    pub public_signup: bool,
 }
 
 impl SsoConfig {
@@ -97,6 +101,7 @@ impl SsoConfig {
             discord_client_id: self.discord.client_id.clone(),
             discord_secret_set: !self.discord.client_secret.is_empty(),
             callback_port: SSO_CALLBACK_PORT,
+            public_signup: self.public_signup,
         }
     }
 }
@@ -192,7 +197,15 @@ impl Accounts {
 
     /// Connexion d'une identité vérifiée. `new_profile` crée le profil d'un nouveau membre (son surnom en
     /// argument) et rend son identifiant.
+    /// Serveur ouvert aux appareils inconnus (salle d'attente sans code d'appairage) : seulement une fois un
+    /// administrateur en place (sinon le premier venu le deviendrait) et une connexion Google ou Discord réglée.
+    pub fn open_server(&self) -> bool {
+        let c = self.sso();
+        self.list().iter().any(|a| a.is_admin() && a.status == ACTIVE) && (c.client("google").is_some() || c.client("discord").is_some())
+    }
+
     pub fn sign_in(&self, who: &Identity, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Outcome, String> {
+        let public = self.sso().public_signup;
         self.edit(|b| {
             let now = now_ms();
             if let Some(a) = b.accounts.iter_mut().find(|a| a.provider == who.provider && a.subject == who.subject) {
@@ -212,7 +225,7 @@ impl Accounts {
             let nickname = if who.name.trim().is_empty() { email.split('@').next().unwrap_or("Membre").to_string() } else { who.name.clone() };
             let (role, status, profile) = if first {
                 (ADMIN, ACTIVE, akastan_core::profiles::MAIN.to_string())
-            } else if invited {
+            } else if invited || public {
                 (MEMBER, ACTIVE, new_profile(&nickname)?)
             } else {
                 (MEMBER, PENDING, String::new())
@@ -331,6 +344,7 @@ mod tests {
     fn first_is_admin_invited_enter_others_wait() {
         let dir = std::env::temp_dir().join(format!("akastan-accounts-{}", std::process::id()));
         let acc = Accounts::new(&dir);
+        assert!(!acc.open_server(), "sans administrateur, jamais ouvert");
         let mut n = 0;
         let mut mk = |_: &str| {
             n += 1;
@@ -356,6 +370,14 @@ mod tests {
         acc.put_sso("google", " id ", Some("s")).unwrap();
         acc.put_sso("google", "id2", None).unwrap();
         assert_eq!(acc.sso().google, Client { client_id: "id2".into(), client_secret: "s".into() });
+        // administrateur en place et connexion réglée : serveur ouvert aux appareils inconnus
+        assert!(acc.open_server());
+        // inscription ouverte (une ligne de sso.json) : une inconnue entre aussitôt
+        assert!(matches!(acc.sign_in(&who("4", "c@x.fr", true), &mut mk).unwrap(), Outcome::Waiting(_)));
+        let mut c = acc.sso();
+        c.public_signup = true;
+        std::fs::write(dir.join("sso.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+        assert!(matches!(acc.sign_in(&who("5", "d@x.fr", true), &mut mk).unwrap(), Outcome::Active(_)));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

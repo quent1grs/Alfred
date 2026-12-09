@@ -20,16 +20,52 @@ pub struct Core {
     pub devices: Devices,
     pub accounts: Accounts,
     sso: crate::sso::Flows,
+    gate: LobbyGate,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
     /// Demande de redémarrage (réglages des services) : traitée par `main`.
     pub restart: Arc<tokio::sync::Notify>,
+}
+
+/// Salle d'attente : inactivité coupée après une minute ; une connexion dans le navigateur a 5 min 30.
+const LOBBY_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+const LOBBY_SSO: std::time::Duration = std::time::Duration::from_secs(330);
+/// Appareils inconnus en salle d'attente en même temps, et arrivées par minute, au plus.
+const LOBBY_MAX: usize = 32;
+const LOBBY_PER_MIN: u32 = 60;
+
+/// Portier des appareils inconnus (serveur hébergé) : plafond de présents et débit d'arrivée.
+struct LobbyGate {
+    open: Arc<tokio::sync::Semaphore>,
+    arrivals: std::sync::Mutex<(std::time::Instant, u32)>,
+}
+
+impl Default for LobbyGate {
+    fn default() -> Self {
+        Self { open: Arc::new(tokio::sync::Semaphore::new(LOBBY_MAX)), arrivals: std::sync::Mutex::new((std::time::Instant::now(), 0)) }
+    }
+}
+
+impl LobbyGate {
+    fn enter(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        {
+            let mut a = self.arrivals.lock().unwrap_or_else(|e| e.into_inner());
+            if a.0.elapsed() >= std::time::Duration::from_secs(60) {
+                *a = (std::time::Instant::now(), 0);
+            }
+            if a.1 >= LOBBY_PER_MIN {
+                return None;
+            }
+            a.1 += 1;
+        }
+        self.open.clone().try_acquire_owned().ok()
+    }
 }
 
 impl Core {
     pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
         let dir = layout.core_dir();
         let identity = Identity::load_or_create(&dir, "core")?;
-        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
+        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), gate: LobbyGate::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
     }
 
     /// Le profil en marche (démarré à la première demande).
@@ -123,7 +159,22 @@ impl Core {
             }
             Some(ToCore::Hello { device: name, platform, .. }) => {
                 let Some(mut device) = self.devices.by_fingerprint(&fp) else {
-                    return refuse(&mut send, "Appareil inconnu : appairez-le avec un code du noyau.".into()).await;
+                    // serveur hébergé : l'inconnu n'entre qu'en salle d'attente (connexion au compte seulement), et
+                    // n'est enregistré qu'une fois connecté
+                    if !self.accounts.open_server() {
+                        return refuse(&mut send, "Appareil inconnu : appairez-le avec un code du noyau.".into()).await;
+                    }
+                    let Some(permit) = self.gate.enter() else {
+                        tracing::warn!("salle d'attente pleine ou trop d'arrivées : appareil inconnu refusé");
+                        return refuse(&mut send, "Serveur très demandé : réessayez dans une minute.".into()).await;
+                    };
+                    let guest = Device { id: format!("invite-{}", &fp[..fp.len().min(12)]), name: name.chars().take(60).collect(), platform: platform.chars().take(20).collect(), fingerprint: fp.clone(), profile: String::new(), paired_at: 0, last_seen: 0, account: String::new() };
+                    let welcome = ToClient::Welcome { version: VERSION, profile: String::new(), nickname: String::new(), onboarded: false, account: None, accounts_required: true };
+                    if transport::send(&mut send, &welcome).await.is_ok() {
+                        self.lobby(conn, send, recv, guest).await;
+                    }
+                    drop(permit);
+                    return;
                 };
                 device.name = name;
                 device.platform = platform;
@@ -232,8 +283,20 @@ impl Core {
 
     /// Appareil sans compte connecté : seules la connexion et, sur un noyau neuf, son réglage sont permis.
     async fn lobby(self: Arc<Self>, conn: transport::Connection, mut send: transport::SendStream, mut recv: transport::RecvStream, device: Device) {
-        while let Ok(Some(msg)) = transport::recv::<ToCore>(&mut recv).await {
+        // inactivité coupée court ; plus long pendant une connexion ouverte dans le navigateur (5 min au plus)
+        let mut wait = LOBBY_IDLE;
+        loop {
+            let msg = match tokio::time::timeout(wait, transport::recv::<ToCore>(&mut recv)).await {
+                Ok(Ok(Some(m))) => m,
+                Ok(_) => break,
+                Err(_) => {
+                    tracing::debug!(appareil = %device.name, "salle d'attente : inactif, liaison fermée");
+                    conn.close(0u32.into(), b"inactif");
+                    break;
+                }
+            };
             let ToCore::Request { id, req } = msg else { continue };
+            wait = if matches!(req, Request::SsoStart { .. }) { LOBBY_SSO } else { LOBBY_IDLE };
             let (result, relink) = match self.account_request(&device, req).await {
                 Ok(done) => done,
                 Err(_) => (Err("Connectez-vous d'abord à votre compte Akastan.".into()), false),
@@ -394,7 +457,12 @@ impl Core {
             self.hub(&profile).await.map_err(|e| e.to_string())?;
         }
         let relink = device.account != a.id || device.profile != profile;
-        self.devices.bind(&device.id, &a.id, &profile);
+        // invité de la salle d'attente : enregistré maintenant, lié à son compte
+        let id = match self.devices.by_fingerprint(&device.fingerprint) {
+            Some(d) => d.id,
+            None => self.devices.add(&device.name, &device.platform, &device.fingerprint, &profile).id,
+        };
+        self.devices.bind(&id, &a.id, &profile);
         tracing::info!(compte = %a.email, fournisseur = %a.provider, etat = %a.status, appareil = %device.name, "connexion au compte");
         Ok((Response::SignedIn { account: a.info(), relink }, relink))
     }
@@ -737,6 +805,21 @@ fn mcp_renames(old: &[akastan_core::settings::McpServer], new: &[akastan_core::s
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lobby_gate_caps_presence_and_arrivals() {
+        let g = super::LobbyGate::default();
+        let held: Vec<_> = (0..super::LOBBY_MAX).map(|_| g.enter().expect("place libre")).collect();
+        assert!(g.enter().is_none(), "salle pleine");
+        drop(held);
+        // places rendues, mais le débit de la minute est presque épuisé (33 arrivées comptées)
+        let mut n = 0;
+        while let Some(p) = g.enter() {
+            drop(p);
+            n += 1;
+        }
+        assert_eq!(n as u32, super::LOBBY_PER_MIN - super::LOBBY_MAX as u32 - 1);
+    }
+
     #[test]
     fn mcp_renames_follow_the_address_not_the_position() {
         use akastan_core::settings::{McpServer, McpTransport};

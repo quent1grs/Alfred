@@ -87,6 +87,47 @@ pub fn invitation(secret6: &str, core_fp: &str) -> String {
     format!("akastan:{secret6}:{core_fp}")
 }
 
+/// Serveur par défaut, fixé à la compilation (`AKASTAN_DEFAULT_SERVER=akastan.exemple.fr`) ; vide : à saisir.
+pub const DEFAULT_SERVER: &str = match option_env!("AKASTAN_DEFAULT_SERVER") {
+    Some(s) => s,
+    None => "",
+};
+
+/// Nom de domaine d'un serveur saisi librement (« https://Akastan.fr/ », « akastan.fr:443 ») ; `None` : ce n'en est
+/// pas un (code d'appairage, invitation, adresse IP…).
+pub fn server_domain(input: &str) -> Option<String> {
+    let t = input.trim().to_lowercase();
+    let t = t.strip_prefix("https://").or_else(|| t.strip_prefix("http://")).unwrap_or(&t);
+    let host = t.split(['/', '?', '#']).next()?.split(':').next()?.trim_end_matches('.');
+    let ok = host.contains('.')
+        && host.len() <= 253
+        && host.parse::<std::net::IpAddr>().is_err()
+        && host.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
+    ok.then(|| host.to_string())
+}
+
+/// Empreinte annoncée dans un enregistrement TXT : `id=<64 hexadécimaux>`.
+pub fn txt_id(txt: &str) -> Option<String> {
+    txt.split_whitespace().find_map(|w| w.strip_prefix("id=")).map(str::to_lowercase).filter(|id| parse_id(id).is_some())
+}
+
+/// Empreinte du noyau d'un domaine, lue dans `_akastan.<domaine> TXT "id=…"` (pas de serveur web à tenir). Le DNS
+/// n'est pas signé : l'empreinte est ensuite épinglée sur l'appareil (confiance au premier usage).
+pub async fn resolve_server(domain: &str) -> std::result::Result<String, String> {
+    use hickory_resolver::proto::rr::RData;
+    let host = server_domain(domain).ok_or_else(|| format!("adresse de serveur invalide : {domain}"))?;
+    let r = hickory_resolver::TokioResolver::builder_tokio().map_err(|e| format!("DNS indisponible : {e}"))?.build().map_err(|e| format!("DNS indisponible : {e}"))?;
+    let l = r.txt_lookup(format!("_akastan.{host}.")).await.map_err(|_| format!("Aucun serveur Akastan annoncé à {host} (enregistrement _akastan.{host} introuvable)."))?;
+    let mut ids: Vec<String> = l.answers().iter().filter_map(|rec| match &rec.data { RData::TXT(t) => txt_id(&t.to_string()), _ => None }).collect();
+    ids.sort();
+    ids.dedup();
+    match ids.as_slice() {
+        [id] => Ok(id.clone()),
+        [] => Err(format!("{host} n'annonce pas d'empreinte de noyau valable.")),
+        _ => Err(format!("{host} annonce plusieurs noyaux : enregistrement à corriger.")),
+    }
+}
+
 /// Sépare un code ou une invitation en (code à 6 chiffres, noyau attendu). Tolère espaces et minuscules.
 pub fn parse_pairing_code(code: &str) -> Option<(String, Expect)> {
     let t = code.trim();
@@ -271,6 +312,18 @@ pub async fn recv_voice<R: AsyncReadExt + Unpin>(r: &mut R) -> Result<Option<(u3
 mod tests {
     use super::*;
     use crate::proto::{ToClient, ToCore};
+
+    #[test]
+    fn server_domains_and_txt() {
+        assert_eq!(server_domain(" https://Akastan.Exemple.fr:443/x ").as_deref(), Some("akastan.exemple.fr"));
+        assert_eq!(server_domain("akastan.fr.").as_deref(), Some("akastan.fr"));
+        for bad in ["123456-ABCD2345", "akastan:123456:ab", "192.168.1.2", "localhost", "a..b", "-a.fr", "a b.fr"] {
+            assert_eq!(server_domain(bad), None, "{bad}");
+        }
+        let id = Identity { secret: SecretKey::from_bytes(&[5u8; 32]) }.fingerprint();
+        assert_eq!(txt_id(&format!("v=1 id={}", id.to_uppercase())), Some(id.clone()));
+        assert_eq!(txt_id("id=1234"), None);
+    }
 
     #[test]
     fn pairing_codes() {

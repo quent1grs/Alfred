@@ -2,6 +2,7 @@
 //! routeur LLM et pseudonymisation.
 
 pub mod actions;
+pub mod anthropic;
 pub mod anonymizer;
 pub mod autonomy;
 pub mod blocks;

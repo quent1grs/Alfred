@@ -25,6 +25,15 @@ pub struct ClientConfig {
     /// Version de la liaison (2 : iroh). Une configuration plus ancienne ne joint plus rien : nouvel appairage.
     #[serde(default)]
     pub link: u32,
+    /// Serveur hébergé rejoint par son nom de domaine (vide : appairé par code). Son empreinte est épinglée à la
+    /// première connexion : si le DNS en annonce une autre ensuite, l'appareil refuse et prévient.
+    #[serde(default)]
+    pub server: String,
+}
+
+/// Alerte quand le domaine annonce une autre empreinte que celle épinglée.
+pub fn identity_changed(domain: &str) -> String {
+    format!("L'identité du serveur {domain} a changé. Par sécurité, Akastan ne s'y connecte plus : si l'administrateur l'a réinstallé, reconnectez-vous à ce serveur (Réglages → Compte) ; sinon, n'allez pas plus loin.")
 }
 
 /// Version de la liaison écrite dans `client.toml`.

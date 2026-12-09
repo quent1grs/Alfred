@@ -423,6 +423,8 @@ pub enum ProviderKind {
     OpenAi,
     /// Ollama (local uniquement).
     Ollama,
+    /// API Messages d'Anthropic en direct (clé d'API) : modèles Claude sans le programme `claude`.
+    Anthropic,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -491,7 +493,7 @@ impl Provider {
 
     /// La clé d'API, si ce fournisseur en a une, est dans le coffre sous [`crate::secrets::provider_key`].
     pub fn needs_key(&self) -> bool {
-        self.kind == ProviderKind::OpenAi && !self.local
+        (self.kind == ProviderKind::OpenAi && !self.local) || self.kind == ProviderKind::Anthropic
     }
 }
 
@@ -887,6 +889,11 @@ impl Settings {
                 ProviderKind::Ollama => {
                     if !crate::llm::is_local_url(&p.base_url) {
                         return bad(format!("{} : Ollama doit être à une adresse locale", p.label));
+                    }
+                }
+                ProviderKind::Anthropic => {
+                    if !p.base_url.trim().is_empty() && !p.base_url.starts_with("https://") {
+                        return bad(format!("{} : HTTPS obligatoire", p.label));
                     }
                 }
                 ProviderKind::OpenAi => {

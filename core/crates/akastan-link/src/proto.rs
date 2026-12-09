@@ -314,6 +314,9 @@ pub struct SsoConfigInfo {
     pub discord_secret_set: bool,
     /// Port du retour de connexion sur les appareils (à déclarer chez Discord).
     pub callback_port: u16,
+    /// Inscription ouverte (sans accord de l'administrateur).
+    #[serde(default)]
+    pub public_signup: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

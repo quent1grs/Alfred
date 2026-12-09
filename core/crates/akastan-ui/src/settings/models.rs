@@ -68,9 +68,10 @@ impl SettingsWindow {
                 ProviderKind::OpenAi if p.local => "Compatible OpenAI · local",
                 ProviderKind::OpenAi => "Compatible OpenAI · en ligne",
                 ProviderKind::Ollama => "Ollama · sur le noyau",
+                ProviderKind::Anthropic => "API Anthropic · en ligne",
             };
             let ready = match p.kind {
-                ProviderKind::OpenAi if !p.local => self.secrets.contains(&secrets::provider_key(&p.id)) || self.pending_secrets.contains_key(&secrets::provider_key(&p.id)),
+                ProviderKind::OpenAi | ProviderKind::Anthropic if !p.local => self.secrets.contains(&secrets::provider_key(&p.id)) || self.pending_secrets.contains_key(&secrets::provider_key(&p.id)),
                 _ => true,
             };
             let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", c_success(), String::new()) } else { ("Clé manquante", c_warning(), String::new()) };
@@ -108,6 +109,7 @@ impl SettingsWindow {
             ProviderKind::ClaudeCli => "Programme claude · abonnement",
             ProviderKind::OpenAi => "API compatible OpenAI",
             ProviderKind::Ollama => "Ollama · sur cette machine",
+            ProviderKind::Anthropic => "API Messages d'Anthropic · clé d'API",
         };
         let id = p.id.clone();
         // seul le modèle local en service reste : le Vigile en a besoin (en choisir un autre dans « Modèles par besoin »)
@@ -168,6 +170,9 @@ impl SettingsWindow {
             let hint = if more > 0 { format!("{} modèles ; {more} de plus : tapez une partie du nom pour filtrer.", list.len()) } else { format!("{} modèles chez ce fournisseur.", list.len()) };
             rows.push(row("", &hint, chips));
         }
+        if p.kind == ProviderKind::Anthropic {
+            rows.push(self.secret_row(secrets::provider_key(&p.id), "Clé d'API", window, cx));
+        }
         if p.kind == ProviderKind::OpenAi {
             let local = p.local;
             rows.push(row(
@@ -211,7 +216,8 @@ const CATALOGUE: [Preset; 11] = [
     Preset { id: "ferme", label: "Ferme sur site (vLLM, LM Studio, TGI…)", name: "Ferme de modèles", kind: ProviderKind::OpenAi, url: "http://192.168.1.10:8000/v1", model: "modele", local: true },
     Preset { id: "ollama", label: "Ollama sur un autre serveur", name: "Ollama du réseau", kind: ProviderKind::Ollama, url: "http://192.168.1.10:11434", model: "qwen3:8b", local: true },
     api("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4.1"),
-    api("anthropic", "Anthropic (API)", "https://api.anthropic.com/v1", "claude-sonnet-5-5"),
+    // API native (Messages), pas la couche compatible OpenAI d'Anthropic, réservée aux essais
+    Preset { id: "anthropic", label: "Anthropic (API Claude)", name: "Anthropic", kind: ProviderKind::Anthropic, url: "https://api.anthropic.com/v1", model: "claude-sonnet-5-5", local: false },
     api("mistral", "Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"),
     api("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
     api("groq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),

@@ -270,6 +270,7 @@ impl Wizard {
                         ProviderKind::Ollama => "sur le noyau · local",
                         ProviderKind::OpenAi if p.local => "serveur à vous · local",
                         ProviderKind::OpenAi => "clé d'API · en ligne",
+                        ProviderKind::Anthropic => "API Anthropic · en ligne",
                     };
                     c = c.child(chip(SharedString::from(format!("b-{id}")), &format!("{} — {sub}", p.label), on).on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
                         let id = id.clone();

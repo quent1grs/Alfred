@@ -8,7 +8,8 @@ pub mod bridge;
 pub mod claude;
 pub mod mcp;
 pub mod mcp_auth;
-pub mod openai;
+pub mod anthropic;
+mod openai;
 pub mod persona;
 pub mod tools;
 
@@ -84,6 +85,10 @@ async fn open_raw(provider: &Provider, vault: &Vault, system: String, tools: Too
                 return Err(Error::Provider(format!("{} : clé d'API manquante (Réglages > Cerveau)", provider.label)));
             }
             Box::new(openai::OpenAiSession::new(&provider.base_url, &provider.model, key, system, tools)?.reasoning(&provider.reasoning_effort))
+        }
+        ProviderKind::Anthropic => {
+            let key = vault.get(&provider_key(&provider.id)).ok_or_else(|| Error::Provider(format!("{} : clé d'API manquante (Réglages > Cerveau)", provider.label)))?;
+            Box::new(anthropic::AnthropicSession::new(&provider.base_url, &provider.model, key, system, tools)?)
         }
         ProviderKind::Ollama => {
             let base = format!("{}/v1", provider.base_url.trim_end_matches('/'));

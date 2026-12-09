@@ -81,7 +81,12 @@ impl Device {
     /// Appairage : code court (noyau cherché sur le réseau local) ou invitation (noyau joint de partout), puis code
     /// à usage unique. `core` : adresse directe facultative.
     pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice) -> Result<String, String> {
-        let (_, expect) = transport::parse_pairing_code(code).ok_or("code invalide : 6 chiffres, un tiret, 8 caractères, ou une invitation « akastan:… »")?;
+        if transport::parse_pairing_code(code).is_none()
+            && let Some(domain) = transport::server_domain(code)
+        {
+            return self.join(&domain).await;
+        }
+        let (_, expect) = transport::parse_pairing_code(code).ok_or("Saisissez l'adresse du serveur (akastan.exemple.fr), un code du noyau ou une invitation « akastan:… ».")?;
         let ep = self.endpoint().await?;
         let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(&expect, hint(core).await))
             .await
@@ -97,7 +102,7 @@ impl Device {
         conn.close(0u32.into(), b"appaire");
         match answer {
             Some(ToClient::Paired { profile, nickname }) => {
-                let cfg = ClientConfig { core: core.into(), core_fingerprint: core_fp, profile, device_name: name(), link: akastan_link::client::LINK_VERSION };
+                let cfg = ClientConfig { core: core.into(), core_fingerprint: core_fp, profile, device_name: name(), link: akastan_link::client::LINK_VERSION, server: String::new() };
                 cfg.save(&self.config_path).map_err(|e| e.to_string())?;
                 self.set_state(|s| {
                     s.paired = true;
@@ -109,6 +114,48 @@ impl Device {
             Some(ToClient::Refused { reason }) => Err(reason),
             _ => Err("réponse inattendue du noyau".into()),
         }
+    }
+
+    /// Serveur hébergé : empreinte lue dans son DNS (épinglée ensuite), essai de connexion, puis l'appareil attend
+    /// en salle d'attente qu'on se connecte à un compte (aucun code d'appairage).
+    async fn join(&self, domain: &str) -> Result<String, String> {
+        let id = transport::resolve_server(domain).await?;
+        if let Some(old) = ClientConfig::load(&self.config_path)
+            && old.server == domain
+            && old.core_fingerprint != id
+        {
+            tracing::warn!(serveur = %domain, "empreinte du serveur changée : connexion refusée");
+            return Err(akastan_link::client::identity_changed(domain));
+        }
+        let ep = self.endpoint().await?;
+        let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(&Expect::Pinned(id.clone()), None))
+            .await
+            .map_err(|_| format!("{domain} ne répond pas : délai dépassé"))?
+            .map_err(|e| format!("{domain} injoignable : {e}"))?;
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+        transport::send(&mut send, &ToCore::Hello { version: VERSION, device: name(), platform: platform().into() }).await.map_err(|e| e.to_string())?;
+        let answer: Option<ToClient> = transport::recv(&mut recv).await.map_err(|e| e.to_string())?;
+        conn.close(0u32.into(), b"essai");
+        match answer {
+            Some(ToClient::Welcome { nickname, .. }) => {
+                let cfg = ClientConfig { core: String::new(), core_fingerprint: id, profile: String::new(), device_name: name(), link: akastan_link::client::LINK_VERSION, server: domain.into() };
+                cfg.save(&self.config_path).map_err(|e| e.to_string())?;
+                tracing::info!(serveur = %domain, "serveur rejoint (empreinte épinglée)");
+                self.set_state(|s| {
+                    s.paired = true;
+                    s.problem.clear();
+                });
+                self.paired.notify_waiters();
+                Ok(nickname)
+            }
+            Some(ToClient::Refused { reason }) => Err(reason),
+            _ => Err("réponse inattendue du serveur".into()),
+        }
+    }
+
+    /// Le serveur reste injoignable : son domaine annonce-t-il une autre empreinte que celle épinglée ?
+    async fn server_changed(cfg: &ClientConfig) -> bool {
+        !cfg.server.is_empty() && transport::resolve_server(&cfg.server).await.is_ok_and(|id| id != cfg.core_fingerprint)
     }
 
     /// Noyau sur ce même Mac (même compte) : appairage sans saisie au profil principal.
@@ -193,6 +240,8 @@ impl Device {
         }
 
         let mut backoff = Duration::from_secs(1);
+        // échecs de suite, et dernière vérification du DNS (au plus toutes les 10 min)
+        let (mut failures, mut dns_checked, mut alert) = (0u32, None::<Instant>, false);
         loop {
             let Some(cfg) = ClientConfig::load(&self.config_path) else {
                 self.set_state(|s| s.paired = false);
@@ -225,15 +274,27 @@ impl Device {
             match attempt {
                 Ok(conn) => {
                     backoff = Duration::from_secs(1);
+                    failures = 0;
+                    alert = false;
                     local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), place);
                     self.session(conn).await;
                 }
                 Err(e) => {
                     local_check(&self.local, "Liaison avec le noyau", Health::Down, None, e.to_string());
+                    failures += 1;
+                    let fresh = failures >= 3 && dns_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) && {
+                        dns_checked = Some(Instant::now());
+                        Self::server_changed(&cfg).await
+                    };
+                    let changed = alert || fresh;
+                    alert = changed;
                     self.set_state(|s| {
                         s.connected = false;
-                        s.problem = "noyau injoignable : nouvel essai…".to_string();
+                        s.problem = if changed { akastan_link::client::identity_changed(&cfg.server) } else { "noyau injoignable : nouvel essai…".to_string() };
                     });
+                    if fresh {
+                        tracing::warn!(serveur = %cfg.server, "le DNS annonce une autre empreinte que celle épinglée");
+                    }
                 }
             }
             self.remote.set_link(None);

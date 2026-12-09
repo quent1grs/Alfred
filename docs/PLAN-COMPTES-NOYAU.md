@@ -79,3 +79,15 @@
   `http://127.0.0.1:53682/callback`.
 
 Total : environ 10 jours de travail.
+
+## Noyau hébergé (plan du 09/12, lots 1 à 4)
+
+- **Lot 1 fait le 09/12** :
+  - le serveur se trouve par `_akastan.<domaine> TXT "id=…"`, et son empreinte est épinglée sur l'appareil (alerte si elle change) ;
+  - un appareil inconnu entre en salle d'attente, seulement s'il existe un administrateur et une connexion Google ou Discord ; limites : 32 présents, 60 arrivées par minute, 60 s d'inactivité (5 min 30 pendant une connexion) ;
+  - `"public_signup": true` dans `sso.json` ouvre l'inscription ;
+  - la carte Anthropic passe par l'API Messages native ;
+  - le serveur par défaut se fixe à la compilation : `AKASTAN_DEFAULT_SERVER`.
+- Lot 2 : accueil Connexion / Création, étape « Votre cerveau ».
+- Lot 3 : Réglages (Compte, Cerveau simple, Avancé).
+- Lot 4 : noyau sous Linux.

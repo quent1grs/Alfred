@@ -1966,6 +1966,10 @@ impl Engine {
                             let m = if night.id == self.settings.read().await.brain.local_provider { model.clone() } else { night.model.clone() };
                             akastan_core::llm::OpenAiCompatible::new(&night.base_url, key, &m, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _)
                         }
+                        akastan_core::settings::ProviderKind::Anthropic => {
+                            let key = self.vault.get(&akastan_core::secrets::provider_key(&night.id)).map(|k| k.expose().to_string()).unwrap_or_default();
+                            akastan_core::anthropic::AnthropicApi::new(&night.base_url, key, &night.model, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _)
+                        }
                         akastan_core::settings::ProviderKind::ClaudeCli => None,
                     };
                     match llm {
