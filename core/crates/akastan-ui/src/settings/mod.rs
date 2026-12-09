@@ -230,7 +230,6 @@ mod mcp;
 mod medic;
 mod memory;
 mod models;
-pub(crate) use models::CATALOGUE;
 mod phone;
 mod privacy;
 mod profile;

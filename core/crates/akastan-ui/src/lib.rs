@@ -27,6 +27,7 @@ pub mod voice_calib;
 pub mod mic_modes;
 pub(crate) mod enroll;
 mod drop_intro;
+mod water;
 mod ambience;
 mod companion;
 mod step_wave;

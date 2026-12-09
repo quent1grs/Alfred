@@ -336,7 +336,12 @@ impl Core {
 
     fn new_profile(&self, nickname: &str) -> Result<String, String> {
         let nick: String = nickname.trim().chars().take(40).collect();
-        self.layout.create(if nick.is_empty() { "Membre" } else { &nick }).map(|p| p.id).map_err(|e| e.to_string())
+        let id = self.layout.create(if nick.is_empty() { "Membre" } else { &nick }).map(|p| p.id).map_err(|e| e.to_string())?;
+        // le modèle est l'affaire de l'administrateur : le nouveau membre part avec le sien
+        if let Err(e) = inherit_brain(&self.layout, &id) {
+            tracing::warn!(profil = %id, erreur = %e, "modèle de l'administrateur non repris");
+        }
+        Ok(id)
     }
 
     /// Comptes et connexion ; rend la requête si elle n'en est pas. Le booléen : la liaison doit se rouvrir.
@@ -816,6 +821,28 @@ fn mcp_renames(old: &[akastan_core::settings::McpServer], new: &[akastan_core::s
             unique.then(|| (o.name.clone(), same[0].name.clone()))
         })
         .collect()
+}
+
+/// Nouveau profil : fournisseurs et cerveau du profil principal (celui de l'administrateur), avec leurs clés.
+/// Les clés restent sur le noyau, dans le coffre du profil ; elles ne partent jamais vers les appareils.
+fn inherit_brain(layout: &Layout, id: &str) -> Result<(), String> {
+    use akastan_core::profiles::MAIN;
+    use akastan_core::secrets::{Vault, provider_key};
+    use akastan_core::settings::Settings;
+    let main = Settings::load(&layout.settings_path(MAIN)).map_err(|e| e.to_string())?;
+    let path = layout.settings_path(id);
+    let mut s = Settings::load(&path).map_err(|e| e.to_string())?;
+    s.providers = main.providers.clone();
+    s.brain = main.brain.clone();
+    s.save(&path).map_err(|e| e.to_string())?;
+    let (from, to) = (Vault::for_profile(layout, MAIN).map_err(|e| e.to_string())?, Vault::for_profile(layout, id).map_err(|e| e.to_string())?);
+    for p in &main.providers {
+        let k = provider_key(&p.id);
+        if let Some(v) = from.get(&k) {
+            to.set(&k, v.expose()).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

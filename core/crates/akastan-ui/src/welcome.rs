@@ -1,8 +1,11 @@
-//! Accueil grand public, en neuf écrans après l'ouverture de la goutte : une question par écran, un bouton
+//! Accueil grand public, en huit écrans après l'ouverture de la goutte : une question par écran, un bouton
 //! principal, « Retour », et « Plus tard » quand l'étape ne bloque pas. Entrée vaut « Continuer ».
 //!
-//! 1 Bienvenue · 2 Prénom · 3 Formule · 4 Compte · 5 Micro · 6 Votre voix · 7 E-mails et agenda ·
-//! 8 Téléphone · 9 C'est prêt.
+//! 1 Bienvenue · 2 Compte · 3 Prénom · 4 Formule · 5 Micro · 6 Votre voix · 7 E-mails et agenda ·
+//! 8 Téléphone · 9 C'est prêt. Le modèle n'est pas demandé : l'administrateur du noyau le choisit.
+//!
+//! La bienvenue est une flaque (verre bleuté) où tombe une petite cascade (voir [`crate::water`]) : titre,
+//! connexion rapide (Google, Discord : seulement celles réglées sur le noyau), puis « Créer un compte » en orange.
 //!
 //! Dès l'écran de bienvenue, deux chemins : « Créer un compte » ouvre ce parcours ; « Se connecter » mène
 //! directement à l'écran Compte, puis, une fois connecté, à la sortie animée (entrée, connexion, sortie, sans les
@@ -31,6 +34,7 @@ use crate::design::components::*;
 use crate::design::icons::{Brand, brand_icon};
 use crate::design::*;
 use crate::drop_intro::{self, drop_intro};
+use crate::water;
 use crate::ambience::{AMBIENCES, Ambience};
 use crate::companion::{Card, companion_card};
 use crate::step_wave::StepWave;
@@ -45,7 +49,6 @@ enum Screen {
     Account,
     Name,
     Address,
-    Brain,
     Mic,
     Voice,
     Mail,
@@ -53,29 +56,9 @@ enum Screen {
     Ready,
 }
 
-/// Le compte d'abord (connexion, ou inscription puis les questions) ; « Votre cerveau » avant le micro.
-const SCREENS: [Screen; 10] = [Screen::Welcome, Screen::Account, Screen::Name, Screen::Address, Screen::Brain, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
-
-/// Cartes de l'étape « Votre cerveau » (identifiants du catalogue des Réglages).
-const BRAIN_CARDS: [(&str, &str); 6] = [
-    ("anthropic", "Anthropic (Claude)"),
-    ("openai", "OpenAI"),
-    ("mistral", "Mistral"),
-    ("openrouter", "OpenRouter : tous les modèles, une seule clé"),
-    ("ollama", "Ollama ou serveur à vous"),
-    ("api", "Autre API compatible OpenAI"),
-];
-
-/// Choix de l'étape « Votre cerveau ».
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BrainPick {
-    /// Une carte de `BRAIN_CARDS`.
-    Card(usize),
-    /// Le modèle déjà réglé sur le serveur.
-    Server,
-    /// Configurer plus tard : aucun cerveau pour l'instant.
-    Later,
-}
+/// Le compte d'abord (connexion, ou inscription puis les questions). Le modèle n'est pas demandé : c'est
+/// l'administrateur du noyau qui le choisit, et chaque nouveau compte reprend le sien.
+const SCREENS: [Screen; 9] = [Screen::Welcome, Screen::Account, Screen::Name, Screen::Address, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
 
 impl Screen {
     /// Étape qu'on peut remettre à plus tard.
@@ -90,7 +73,6 @@ impl Screen {
             Screen::Name => "Prénom",
             Screen::Address => "Formule",
             Screen::Account => "Compte",
-            Screen::Brain => "Votre cerveau",
             Screen::Mic => "Micro",
             Screen::Voice => "Votre voix",
             Screen::Mail => "E-mails et agenda",
@@ -145,16 +127,10 @@ pub struct Welcome {
     managed: Option<akastan_link::server_choice::Managed>,
     /// Domaine reçu par un lien `akastan://server/…` : champ pré-rempli, la connexion attend un clic.
     from_link: Option<String>,
+    /// Connexions proposées par le noyau (Google, Discord) : boutons de connexion rapide de la bienvenue.
+    sso: Option<(bool, bool)>,
     /// Serveur par défaut déjà tenté (pas de nouvel essai automatique après un échec).
     auto_joined: bool,
-    /// « Votre cerveau » : choix, clé, adresse et modèle (cartes « Ollama » et « Autre »), résultat de l'essai.
-    brain: Option<BrainPick>,
-    brain_key: Entity<InputState>,
-    brain_url: Entity<InputState>,
-    brain_model: Entity<InputState>,
-    brain_test: Option<Result<String, String>>,
-    /// Fournisseur déjà réglé sur le serveur pour ce profil (libellé), proposé tel quel.
-    server_brain: Option<String>,
     mic: MicState,
     calib: Entity<VoiceCalibration>,
     busy: Option<&'static str>,
@@ -189,9 +165,6 @@ impl Welcome {
     fn new(services: Services, backend: Option<Backend>, reconnect: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profile = Profile::load();
         let server = cx.new(|cx| InputState::new(window, cx).placeholder("akastan.exemple.fr, ou une invitation « akastan:… »"));
-        let brain_key = cx.new(|cx| InputState::new(window, cx).placeholder("Clé d'API").masked(true));
-        let brain_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…/v1"));
-        let brain_model = cx.new(|cx| InputState::new(window, cx).placeholder("Modèle"));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Votre prénom").default_value(profile.name.clone()));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("06 12 34 56 78").default_value(profile.phone.as_deref().map(format_french).unwrap_or_default()));
         let calib = cx.new(|_| VoiceCalibration::new(services.clone()));
@@ -246,9 +219,10 @@ impl Welcome {
         if let Some(b) = &backend {
             let mut st = b.state.clone();
             cx.spawn(async move |this, cx| {
-                while st.changed().await.is_ok() {
+                // état présent d'abord (connexions proposées…), puis chaque changement
+                loop {
                     let s = st.borrow_and_update().clone();
-                    if this.update(cx, |w, cx| w.link_changed(&s, cx)).is_err() {
+                    if this.update(cx, |w, cx| w.link_changed(&s, cx)).is_err() || st.changed().await.is_err() {
                         break;
                     }
                 }
@@ -287,13 +261,8 @@ impl Welcome {
             custom_server: no_default,
             managed,
             from_link: None,
+            sso: None,
             auto_joined: false,
-            brain: None,
-            brain_key,
-            brain_url,
-            brain_model,
-            brain_test: None,
-            server_brain: None,
             login: reconnect,
             mic: MicState::Unknown,
             calib,
@@ -336,6 +305,9 @@ impl Welcome {
 
     /// La liaison a changé : compte accepté entre-temps, serveur rejoint…
     fn link_changed(&mut self, s: &LinkState, cx: &mut Context<Self>) {
+        if s.connected && self.sso.is_none() {
+            self.fetch_sso(cx);
+        }
         if self.profile.account.is_none()
             && let Some(a) = s.account.as_ref().filter(|a| a.status == "actif")
         {
@@ -363,6 +335,21 @@ impl Welcome {
             Ok(_) => w.message = None,
             Err(e) => w.message = Some((e, true)),
         });
+    }
+
+    /// Connexions réglées sur le noyau, pour n'afficher que celles qui marchent.
+    fn fetch_sso(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.as_ref().filter(|b| b.state.borrow().connected) else { return };
+        let remote = b.remote.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Response::SsoProviders { google, discord }) = remote.call(Request::SsoProviders).await {
+                let _ = this.update(cx, |w, cx| {
+                    w.sso = Some((google, discord));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     /// Le serveur par défaut, rejoint d'office en arrivant sur le compte (une fois).
@@ -414,96 +401,6 @@ impl Welcome {
         });
     }
 
-    /// Arrivée sur « Votre cerveau » : le serveur a-t-il déjà un modèle pour ce profil ?
-    fn load_server_brain(&mut self, cx: &mut Context<Self>) {
-        let Some(b) = self.backend.as_ref().filter(|b| b.state.borrow().connected) else { return };
-        let remote = b.remote.clone();
-        cx.spawn(async move |this, cx| {
-            // proposé seulement s'il répond vraiment : Ollama en marche avec ce modèle, clé acceptée, programme présent
-            let current = match remote.call(Request::Settings).await {
-                Ok(Response::Settings { settings, .. }) => settings.provider(&settings.brain.voice_provider).filter(|p| p.enabled).cloned(),
-                _ => None,
-            };
-            let label = match current {
-                Some(p) => match remote.call(Request::ProviderModels { provider: Box::new(p.clone()), key: None }).await {
-                    Ok(Response::ProviderModels { models, .. }) if p.kind != akastan_core::settings::ProviderKind::Ollama || models.iter().any(|m| m == &p.model || m.split(':').next() == Some(p.model.as_str())) => Some(format!("{} · {}", p.label, p.model)),
-                    _ => None,
-                },
-                None => None,
-            };
-            let _ = this.update(cx, |w, cx| {
-                w.server_brain = label;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    /// Fournisseur de la carte choisie, avec l'adresse et le modèle saisis.
-    fn brain_provider(&self, cx: &App) -> Option<akastan_core::settings::Provider> {
-        let Some(BrainPick::Card(i)) = self.brain else { return None };
-        let preset = crate::settings::CATALOGUE.iter().find(|c| c.id == BRAIN_CARDS[i].0)?;
-        let mut p = preset.provider(&[]);
-        let (url, model) = (self.brain_url.read(cx).value().trim().to_string(), self.brain_model.read(cx).value().trim().to_string());
-        if matches!(preset.id, "ollama" | "api") {
-            p.base_url = url;
-            p.model = model;
-            // serveur à vous : local s'il est sur votre réseau
-            p.local = akastan_core::llm::is_local_url(&p.base_url);
-        }
-        Some(p)
-    }
-
-    /// « Tester la connexion » : la liste des modèles, lue chez le fournisseur avec cette clé.
-    fn test_brain(&mut self, cx: &mut Context<Self>) {
-        let (Some(b), Some(p)) = (&self.backend, self.brain_provider(cx)) else { return };
-        let key = Some(self.brain_key.read(cx).value().trim().to_string()).filter(|k| !k.is_empty());
-        let remote = b.remote.clone();
-        let fut: Pending<Response> = Box::pin(async move { remote.call(Request::ProviderModels { provider: Box::new(p), key }).await });
-        self.brain_test = None;
-        self.run("test", fut, cx, |w, r, _, _| {
-            w.brain_test = Some(match r {
-                Ok(Response::ProviderModels { models, .. }) => Ok(format!("✓ Ça marche : {} modèles disponibles.", models.len())),
-                Ok(_) => Err("Réponse inattendue du serveur.".into()),
-                Err(e) => Err(e),
-            });
-        });
-    }
-
-    /// Enregistre le choix du cerveau sur le serveur (fournisseur, clé dans le coffre), puis passe à la suite.
-    fn save_brain(&mut self, cx: &mut Context<Self>) {
-        let Some(pick) = self.brain else { return };
-        let Some(b) = &self.backend else { return };
-        let remote = b.remote.clone();
-        let chosen = self.brain_provider(cx);
-        let key = self.brain_key.read(cx).value().trim().to_string();
-        let fut: Pending<()> = Box::pin(async move {
-            let Response::Settings { settings, .. } = remote.call(Request::Settings).await? else { return Err("Réponse inattendue du serveur.".into()) };
-            let mut s = *settings;
-            match pick {
-                BrainPick::Server => return Ok(()),
-                BrainPick::Later => s.brain.voice_provider.clear(),
-                BrainPick::Card(_) => {
-                    let mut p = chosen.ok_or("aucun fournisseur")?;
-                    // identifiant libre parmi ceux du serveur
-                    let id = (0..).map(|k| if k == 0 { p.id.clone() } else { format!("{}-{k}", p.id) }).find(|id| s.provider(id).is_none()).unwrap_or_default();
-                    p.id = id;
-                    if !key.is_empty() {
-                        remote.call(Request::SetSecret { name: akastan_core::secrets::provider_key(&p.id), value: key }).await?;
-                    }
-                    s.brain.voice_provider = p.id.clone();
-                    s.providers.push(p);
-                }
-            }
-            s.validate().map_err(|e| e.to_string())?;
-            remote.call(Request::PutSettings { settings: Box::new(s) }).await.map(|_| ())
-        });
-        self.run("brain", fut, cx, |w, r, window, cx| match r {
-            Ok(()) => w.next(window, cx),
-            Err(e) => w.message = Some((e, true)),
-        });
-    }
-
     /// Le noyau a des comptes : il faut se connecter pour aller plus loin.
     fn accounts_required(&self) -> bool {
         self.backend.as_ref().is_some_and(|b| b.state.borrow().accounts_required)
@@ -534,10 +431,8 @@ impl Welcome {
         self.profile.step = to;
         self.profile.save();
         // le champ de l'écran prend le focus, sinon la fenêtre (pour Entrée)
-        match self.screen() {
-            Screen::Account => self.auto_join(cx),
-            Screen::Brain => self.load_server_brain(cx),
-            _ => {}
+        if self.screen() == Screen::Account {
+            self.auto_join(cx);
         }
         match self.screen() {
             Screen::Name => self.name.read(cx).focus_handle(cx).focus(window, cx),
@@ -624,7 +519,7 @@ impl Welcome {
                 let st = self.link();
                 if self.backend.is_some() && !st.paired {
                     let typed = self.server.read(cx).value().trim().to_string();
-                    let target = if self.custom_server || typed.len() > 0 { typed } else { self.default_server() };
+                    let target = if self.custom_server || !typed.is_empty() { typed } else { self.default_server() };
                     if !target.is_empty() {
                         self.join_server(target, false, cx);
                     }
@@ -673,17 +568,6 @@ impl Welcome {
                     Err(e) => w.message = Some((e, true)),
                 });
             }
-            // aperçu sans noyau : rien à enregistrer
-            Screen::Brain if self.backend.is_none() => {
-                if self.brain.is_some() {
-                    self.next(window, cx);
-                }
-            }
-            Screen::Brain => match self.brain {
-                Some(BrainPick::Card(_)) if !matches!(self.brain_test, Some(Ok(_))) => self.test_brain(cx),
-                Some(_) => self.save_brain(cx),
-                None => {}
-            },
             Screen::Ready => self.discover(cx),
             _ => self.next(window, cx),
         }
@@ -692,7 +576,14 @@ impl Welcome {
     fn signed_in(&mut self, r: Result<crate::services::SignedIn, String>, window: &mut Window, cx: &mut Context<Self>) {
         match r {
             // compte créé, l'administrateur doit l'accepter : l'écran l'explique (la liaison se rouvre sur ce compte)
-            Ok(s) if s.pending => self.message = None,
+            Ok(s) if s.pending => {
+                self.message = None;
+                // connexion rapide depuis la bienvenue : l'attente de l'accord s'explique sur l'écran du compte
+                if self.screen() == Screen::Welcome {
+                    let to = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(1);
+                    self.go(to, window, cx);
+                }
+            }
             Ok(s) => {
                 let addr = s.email;
                 self.profile.account = Some(addr);
@@ -805,35 +696,100 @@ impl Welcome {
         let busy = self.busy;
         match SCREENS[i] {
             Screen::Welcome => {
-                // cascade de l'ouverture : chaque élément monte de 12 px en fondu, 120 ms après le précédent
+                // dans la flaque : chaque élément monte de 12 px en fondu, 120 ms après le précédent
                 let t = if self.intro_done { f32::MAX } else { self.opened.elapsed().as_secs_f32() };
                 let step = |k: usize, el: gpui_kit::Div| {
                     let (o, dy) = if t == f32::MAX { (1.0, 0.0) } else { drop_intro::emerge(t, k) };
                     el.relative().top(px(dy)).opacity(o)
                 };
-                // zoom avant de caméra (0,94 à 1,0 en 450 ms) : tailles et espacements suivent l'échelle
                 let z = if t == f32::MAX { 1.0 } else { drop_intro::zoom(t) };
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .text_center()
-                    .child(step(0, div().w(px(220.0 * z)).child(self.mark.clone())))
-                    .child(step(1, div().mt(px(S6 * z)).child(display("Bonjour, je suis Alfred.", 46.0 * z, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf4f4f6)))))
-                    .child(step(2, div().mt(px(S3 * z)).child(text("Faisons connaissance : cela prend trois minutes.", TypeStyle { size: 17.0 * z, line: 28.0 * z }, alpha(gpui_kit::rgb(0xffffff), 0.55)))))
-                    .child(step(
-                        3,
+                let soft = alpha(gpui_kit::rgb(0xffffff), 0.6);
+                let mut c = div().w_full().flex().flex_col().items_center().text_center();
+                c = c
+                    .child(step(0, div().child(display("Bonjour, je suis Alfred.", 34.0 * z, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf4f4f6)))))
+                    .child(step(1, div().mt(px(S2 * z)).child(text("Votre majordome, sur votre Mac.", TypeStyle { size: 16.0 * z, line: 24.0 * z }, soft))));
+                // serveur : discret, et absent si le service informatique l'a verrouillé
+                let st = self.link();
+                if self.backend.is_some() && !st.paired && !self.locked() {
+                    let d = self.default_server();
+                    let label = if d.is_empty() { "Choisir le serveur".to_string() } else { format!("Serveur : {d} · changer") };
+                    c = c.child(step(1, div().mt(px(S2)).child(later_link("welcome-server", label, p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                        w.custom_server = true;
+                        w.start_login(window, cx);
+                    })))));
+                }
+                // connexion rapide : seulement les connexions réglées sur le noyau
+                let (google, discord) = self.sso.unwrap_or((false, false));
+                let quick: Vec<(&'static str, &'static str, SignIn, Brand)> = [("welcome-google", "Se connecter avec Google", SignIn::Google, Brand::Google, google), ("welcome-discord", "Se connecter avec Discord", SignIn::Discord, Brand::Discord, discord)]
+                    .into_iter()
+                    .filter(|q| q.4 && st.connected)
+                    .map(|(id, label, with, icon, _)| (id, label, with, icon))
+                    .collect();
+                if quick.is_empty() {
+                    c = c.child(step(2, div().mt(px(36.0)).child(later_link("welcome-login", "J'ai déjà un compte : me connecter", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.start_login(window, cx))))));
+                } else {
+                    let row = div().mt(px(S3)).flex().justify_center().gap(px(S4)).children(quick.into_iter().map(|(id, label, with, icon)| {
+                        let running = busy == Some(id);
                         div()
-                            .mt(px(40.0))
+                            .id(id)
+                            .size(px(64.0))
                             .flex()
-                            .flex_col()
                             .items_center()
-                            .gap(px(S3))
-                            .child(light_button("welcome-start", "Créer un compte", true).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.primary(window, cx))))
-                            .child(later_link("welcome-login", "J'ai déjà un compte : me connecter", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.start_login(window, cx)))),
-                    ))
-                    .into_any_element()
+                            .justify_center()
+                            .rounded(px(16.0))
+                            .bg(gpui_kit::rgb(0xffffff))
+                            .shadow(vec![BoxShadow { color: alpha(gpui_kit::rgb(0x000000), 0.28).into(), offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(label)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(gpui_kit::rgb(0xececf0)))
+                            .active(|s| s.top(px(1.0)))
+                            .when(running, |d| d.opacity(0.5))
+                            .child(brand_icon(icon, 30.0))
+                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                                if w.busy.is_some() {
+                                    return;
+                                }
+                                // compte existant : droit au HUD ; nouveau : les questions viendront dans les Réglages
+                                w.login = true;
+                                let f = w.services.account.sign_in(with);
+                                w.run(id, f, cx, Self::signed_in);
+                            }))
+                    }));
+                    c = c
+                        .child(step(2, div().mt(px(32.0)).child(text("Connexion rapide", TypeStyle { size: 13.0, line: 18.0 }, alpha(gpui_kit::rgb(0xffffff), 0.45)))))
+                        .child(step(2, row));
+                }
+                // inscription : le parcours complet, en orange (blanc sur #C2410C : contraste 5,2:1, AA)
+                let create = div()
+                    .id("welcome-start")
+                    .mt(px(S6))
+                    .w(px(300.0))
+                    .h(px(52.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(14.0))
+                    .bg(gpui_kit::rgb(0xc2410c))
+                    .shadow(vec![BoxShadow { color: alpha(gpui_kit::rgb(0xc2410c), 0.45).into(), offset: point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(0.0), inset: false }])
+                    .text_color(gpui_kit::rgb(0xffffff))
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .role(gpui_kit::Role::Button)
+                    .aria_label("Créer un compte")
+                    .cursor_pointer()
+                    .hover(|s| s.bg(gpui_kit::rgb(0x9a3412)))
+                    .active(|s| s.top(px(1.0)))
+                    .child("Créer un compte")
+                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                        w.login = false;
+                        w.primary(window, cx)
+                    }));
+                c = c.child(step(3, div().child(create)));
+                if let Some((m, err)) = &self.message {
+                    c = c.child(div().mt(px(S3)).max_w(px(360.0)).child(text(m.clone(), CAPTION, if *err { p.warning } else { p.success })));
+                }
+                c.into_any_element()
             }
             Screen::Name => {
                 let current = self.ambience.read(cx).current();
@@ -944,57 +900,6 @@ impl Welcome {
                 }
                 c.into_any_element()
             }
-            Screen::Brain => {
-                let mut c = col().child(head("Votre cerveau", "Le modèle qui fait penser Alfred, chez le fournisseur de votre choix. Vous pourrez en changer à tout moment."));
-                let grid = div().flex().flex_wrap().gap(px(S2)).children(BRAIN_CARDS.iter().enumerate().map(|(i, (_, label))| {
-                    choice_card(format!("ob-brain-{i}"), label, None, self.brain == Some(BrainPick::Card(i)), p).w(px(240.0)).on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
-                        w.brain = Some(BrainPick::Card(i));
-                        w.brain_test = None;
-                        if let Some(c) = crate::settings::CATALOGUE.iter().find(|c| c.id == BRAIN_CARDS[i].0) {
-                            let (u, m) = (c.url.to_string(), if c.id == "api" { String::new() } else { c.model.to_string() });
-                            w.brain_url.update(cx, |s, cx| s.set_value(u, window, cx));
-                            w.brain_model.update(cx, |s, cx| s.set_value(m, window, cx));
-                        }
-                        w.brain_key.read(cx).focus_handle(cx).focus(window, cx);
-                        cx.notify();
-                    }))
-                }));
-                c = c.child(grid);
-                if let Some(BrainPick::Card(i)) = self.brain {
-                    let id = BRAIN_CARDS[i].0;
-                    let preset = crate::settings::CATALOGUE.iter().find(|c| c.id == id);
-                    if matches!(id, "ollama" | "api") {
-                        c = c.child(field(&self.brain_url, false, p)).child(field(&self.brain_model, false, p));
-                    }
-                    if preset.is_some_and(|c| c.needs_key()) || id == "api" {
-                        c = c.child(field(&self.brain_key, true, p));
-                    }
-                    c = c.child(match &self.brain_test {
-                        Some(Ok(m)) => text(m.clone(), CAPTION, p.success),
-                        Some(Err(e)) => text(e.clone(), CAPTION, p.danger),
-                        None => caption(match id {
-                            "anthropic" => "Clé : console.anthropic.com → API Keys.",
-                            "openai" => "Clé : platform.openai.com → API keys.",
-                            "mistral" => "Clé : console.mistral.ai → API Keys.",
-                            "openrouter" => "Clé : openrouter.ai → Keys.",
-                            "ollama" => "Adresse de votre serveur (http://192.168.1.10:11434) et nom du modèle.",
-                            _ => "Adresse de l'API (…/v1), modèle et clé.",
-                        }, p),
-                    });
-                }
-                let mut others = div().flex().flex_col().gap(px(S2)).mt(px(S2));
-                if let Some(label) = &self.server_brain {
-                    others = others.child(choice_card("ob-brain-server".to_string(), "Garder le modèle du serveur", Some(label.as_str()), self.brain == Some(BrainPick::Server), p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
-                        w.brain = Some(BrainPick::Server);
-                        cx.notify();
-                    })));
-                }
-                others = others.child(choice_card("ob-brain-later".to_string(), "Configurer plus tard", Some("Dans Réglages → Cerveau. D'ici là, je ne peux pas converser."), self.brain == Some(BrainPick::Later), p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
-                    w.brain = Some(BrainPick::Later);
-                    cx.notify();
-                })));
-                c.child(others).into_any_element()
-            }
             Screen::Mic => {
                 let c = col().child(head("Pour vous entendre, j'ai besoin du micro.", "Votre voix est comprise sur ce Mac ; le son n'est jamais envoyé."));
                 match self.mic {
@@ -1088,8 +993,6 @@ impl Welcome {
                     "call" => "Appel en cours…",
                     "join" => "Connexion au serveur…",
                     "check" => "Vérification…",
-                    "test" => "Essai…",
-                    "brain" => "Enregistrement…",
                     _ => "Un instant…",
                 },
                 false,
@@ -1106,13 +1009,6 @@ impl Welcome {
             Screen::Account if self.pending() => ("Vérifier maintenant", true),
             Screen::Account if self.accounts_required() => ("Connectez-vous pour continuer", false),
             Screen::Account => ("Plus tard", true),
-            Screen::Brain => match self.brain {
-                None => ("Choisissez une option", false),
-                Some(BrainPick::Later) => ("Continuer sans cerveau", true),
-                Some(BrainPick::Server) => ("Continuer", true),
-                Some(BrainPick::Card(_)) if matches!(self.brain_test, Some(Ok(_))) => ("Enregistrer et continuer", true),
-                Some(BrainPick::Card(_)) => ("Tester la connexion", true),
-            },
             Screen::Mic => match self.mic {
                 MicState::Granted => ("Continuer", true),
                 MicState::Asking => ("Continuer", true),
@@ -1149,16 +1045,8 @@ fn transport_default() -> &'static str {
     akastan_link::transport::DEFAULT_SERVER
 }
 
-/// Largeur de la colonne de l'écran de bienvenue.
-const COLUMN: f32 = 560.0;
-
 /// Largeur de la colonne des questions (étapes), à gauche de la Carte Compagnon.
 const STEP_COLUMN: f32 = 500.0;
-
-/// Place un écran dans la scène : centré verticalement, décalé de `x`, opacité `o`.
-fn placed(screen: AnyElement, x: f32, o: f32) -> AnyElement {
-    div().absolute().inset_0().flex().flex_col().justify_center().left(px(x)).opacity(o).child(div().w_full().max_w(px(COLUMN)).mx_auto().child(screen)).into_any_element()
-}
 
 /// Liste des étapes 1 à 9 du rail de gauche : faites (✓), en cours (blanc), à venir (discrètes).
 /// `acked` : étape tout juste validée et secondes écoulées ; sa coche entre avec un micro-zoom tendu (0,6 à 1,0 en
@@ -1435,8 +1323,8 @@ impl Render for Welcome {
 
         let screen = self.screen();
         let (label, enabled) = self.primary_label(cx);
-        // l'onde de la carte s'allume à « Votre voix » (index 6) et s'enrichit jusqu'à la fin
-        let richness = if current == 0 { 0.0 } else { 0.12 + 0.88 * (current - 1) as f32 / 8.0 };
+        // l'onde de la carte s'enrichit d'une étape à l'autre jusqu'à la fin
+        let richness = if current == 0 { 0.0 } else { 0.12 + 0.88 * (current - 1) as f32 / (SCREENS.len() - 2) as f32 };
         let mic = (screen == Screen::Voice).then(|| self.calib.clone());
         let tint_now = self.ambience.read(cx).tint();
         self.wave.update(cx, |w, cx| w.set(richness, mic, tint_now, cx));
@@ -1472,28 +1360,61 @@ impl Render for Welcome {
 
         // ---------------------------------------------------------- accueil plein écran (écran 0)
         let scene = (scene_o > 0.01).then(|| {
+            // haut de l'écran : sous l'encoche et la barre des menus (≈ 38 px), « Rejouer » et « Quitter » côte à côte
             let titlebar = div()
                 .id("welcome-titlebar")
                 .flex_none()
-                .h(px(72.0))
+                .mt(px(38.0))
+                .h(px(56.0))
                 .px(px(S8))
                 .flex()
                 .items_center()
                 .justify_between()
                 .child(div().flex().items_center().gap(px(S3)).child(alfred_mark(&p, 0.24, 1.0, 0.0)).child(text("Alfred", BODY, p.text).font_weight(FontWeight::SEMIBOLD)))
-                // provisoire, pour régler l'ouverture : rejouer la goutte (ou la touche R)
-                .child(later_link("welcome-replay", "Rejouer", &p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.replay(cx))))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(S2))
+                        // provisoire, pour régler l'ouverture : rejouer la goutte (ou la touche R)
+                        .child(later_link("welcome-replay", "Rejouer", &p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.replay(cx))))
+                        .child(later_link("welcome-quit-top", "Quitter", &p).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit()))),
+                )
                 .opacity(chrome_in);
             let welcome_footer = div()
                 .flex_none()
-                .h(px(84.0))
+                .h(px(72.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .opacity(chrome_in)
                 .child(text("Privé par défaut · Vos données restent sur votre Mac", TypeStyle { size: 12.0, line: 16.0 }, alpha(white, 0.35)));
+            // la flaque, au centre ; la cascade y tombe depuis le haut de l'écran
+            let d = (vh * 0.62).clamp(500.0, 660.0);
+            let (cxp, cyp) = (vw / 2.0, (vh / 2.0 + 40.0).max(d / 2.0 + 140.0));
+            let (left, top_d) = (cxp - d / 2.0, cyp - d / 2.0);
+            // point de chute, juste sous le bord haut de la flaque
+            let impact = 0.10;
+            let water_t = if reduce { 1.5 } else { self.opened.elapsed().as_secs_f32() };
+            // l'eau arrive avec la fin de l'ouverture
+            let water_o = chrome_in;
             let v = self.screen_view(0, &p, cx);
-            let (x, o) = if current == 0 { (cur_x, 1.0) } else { (prev_x, 1.0) };
+            let x = if current == 0 { cur_x } else { prev_x };
+            let puddle = div()
+                .absolute()
+                .left(px(left + x))
+                .top(px(top_d))
+                .size(px(d))
+                .rounded_full()
+                .bg(linear_gradient(180.0, linear_color_stop(gpui_kit::rgba(0x5aa0ff2e), 0.0), linear_color_stop(gpui_kit::rgba(0x2a5bd424), 1.0)))
+                .border(px(1.0))
+                .border_color(gpui_kit::rgba(0xa8d4ff48))
+                .shadow(vec![
+                    BoxShadow { color: gpui_kit::rgba(0x4aa8ff30).into(), offset: point(px(0.0), px(0.0)), blur_radius: px(90.0), spread_radius: px(4.0), inset: false },
+                    BoxShadow { color: gpui_kit::rgba(0x00000066).into(), offset: point(px(0.0), px(24.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false },
+                ])
+                .child(div().absolute().inset_0().opacity(water_o).child(water::ripples(water_t, impact)))
+                .child(div().absolute().inset_0().flex().flex_col().justify_center().items_center().px(px(d * 0.12)).child(v));
             div()
                 .absolute()
                 .inset_0()
@@ -1501,10 +1422,16 @@ impl Render for Welcome {
                 .flex_col()
                 .opacity(scene_o)
                 .when(!self.intro_done && !reduce, |d| d.child(div().absolute().inset_0().opacity(drop_intro::opacity(t)).child(drop_intro(t, &p, self.backdrop.clone()))))
+                .child(div().absolute().inset_0().opacity(water_o).child(water::cascade(water_t, cxp + x, top_d + impact * d / 2.0)))
+                .child(puddle)
                 .child(titlebar)
-                .child(div().relative().flex_1().min_h_0().mx(px(S12)).child(placed(v, x, o)))
+                .child(div().flex_1())
                 .child(welcome_footer)
         });
+        // la cascade coule tant que la bienvenue est affichée
+        if current == 0 && !reduce && !exiting {
+            window.request_animation_frame();
+        }
 
         // ---------------------------------------------------------- étapes 1 à 9 : question à gauche, carte à droite
         // géométrie : rail (280) | colonne (520) · 72 · carte (320 × 440), le couple centré à droite du rail ; au
@@ -1748,8 +1675,9 @@ impl Render for Welcome {
             .children(steps)
             .children(card)
             // toujours une sortie : l'accueil est en plein écran, sans barre de titre (⌘Q fait de même)
-            .when(!exiting, |d| {
-                d.child(div().absolute().top(px(S6)).right(px(S8)).child(later_link("welcome-quit", "Quitter", &p).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit()))))
+            // la bienvenue a son « Quitter » dans sa barre du haut
+            .when(!exiting && current != 0, |d| {
+                d.child(div().absolute().top(px(40.0)).right(px(S8)).child(later_link("welcome-quit", "Quitter", &p).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit()))))
             })
             .when(exiting && !reduce, |d| {
                 // aperçu sans noyau (pas de HUD pour prendre le relais) : l'onde et le demi-cercle s'effacent dans

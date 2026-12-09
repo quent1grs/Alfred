@@ -215,9 +215,6 @@ impl Preset {
         Provider { id, label: self.name.into(), kind: self.kind, base_url: self.url.into(), model: self.model.into(), local: self.local, enabled: true, reasoning_effort: String::new() }
     }
 
-    pub fn needs_key(&self) -> bool {
-        !self.local && self.kind != ProviderKind::ClaudeCli
-    }
 }
 
 const fn api(id: &'static str, label: &'static str, url: &'static str, model: &'static str) -> Preset {
