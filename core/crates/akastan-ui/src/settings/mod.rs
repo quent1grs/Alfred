@@ -21,7 +21,7 @@ use akastan_link::proto::{Check, DeviceInfo, Health, MedicReport, Request, Respo
 use akastan_core::settings::{CalendarSource, McpAuth, McpServer, McpTransport, Provider, ProviderKind, SEARCH_PRESETS, SearchEngine, Settings, SttMode};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClickEvent, Context, ElementId, Entity, FontWeight,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClickEvent, ClipboardItem, Context, ElementId, Entity, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, Rgba, SharedString, StatefulInteractiveElement, Styled,
     Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::FluentBuilder as _, px,
     rgb, rgba, size,
@@ -293,7 +293,8 @@ pub struct SettingsWindow {
     rules_cache: Vec<String>,
     autonomy_cache: Vec<akastan_core::autonomy::Grant>,
     devices: Option<Vec<DeviceInfo>>,
-    pair_code: Option<String>,
+    /// (code court, invitation)
+    pair_code: Option<(String, String)>,
     medic: Option<MedicReport>,
     /// Résultats des essais (Alfred Medic) : besoin → (réussi, latence, détail).
     tries: HashMap<String, (bool, u32, String)>,
@@ -490,7 +491,7 @@ impl SettingsWindow {
             }
             Ok(Response::Watches { items }) => self.watches_cache = Some(items),
             Ok(Response::Devices { devices }) => self.devices = Some(devices),
-            Ok(Response::PairCode { code, .. }) => self.pair_code = Some(code),
+            Ok(Response::PairCode { code, invitation, .. }) => self.pair_code = Some((code, invitation)),
             Ok(Response::Medic { report }) => self.medic = Some(report),
             Ok(Response::McpDetected { name, mode, detail }) => {
                 self.mcp_busy.remove(&name);

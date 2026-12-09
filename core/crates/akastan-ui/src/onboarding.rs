@@ -72,8 +72,8 @@ impl Wizard {
         });
         let paired = state.borrow().paired;
         let mut w = Self {
-            core: input(window, cx, "adresse du noyau", &format!("127.0.0.1:{}", akastan_link::proto::PORT), false),
-            code: input(window, cx, "123456-ABCD2345", "", false),
+            core: input(window, cx, "facultatif (ex. 192.168.1.20:47470)", "", false),
+            code: input(window, cx, "123456-ABCD2345 ou akastan:…", "", false),
             new_nickname: input(window, cx, "Monsieur, Madame, un prénom…", "", false),
             nickname: input(window, cx, "Monsieur", "", false),
             claude_token: input(window, cx, "facultatif : jeton « claude setup-token »", "", true),
@@ -214,8 +214,8 @@ impl Wizard {
         match self.step {
             0 => col()
                 .child(text("Associez cet appareil à votre noyau Alfred (la machine où il tourne en permanence)."))
-                .child(field("Adresse du noyau", Input::new(&self.core).into_any_element()))
-                .child(field("Code d'appairage", Input::new(&self.code).into_any_element()))
+                .child(field("Code ou invitation", Input::new(&self.code).into_any_element()))
+                .child(field("Adresse directe du noyau (facultatif)", Input::new(&self.core).into_any_element()))
                 .child(hint("Sur le noyau : « akastand pair », ou Réglages > Appareils sur un appareil déjà associé. Sur ce même Mac, l'appairage se fait seul."))
                 .child(
                     div()

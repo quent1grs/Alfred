@@ -147,33 +147,42 @@ fn main() {
             core.stop_all().await;
             exit_now(0);
         }
-        let ep = match akastan_link::transport::server(&core.identity, listen) {
+        let ep = match akastan_link::transport::server(&core.identity, listen).await {
             Ok(ep) => ep,
             Err(e) => {
                 tracing::error!(erreur = %e, adresse = %listen, "écoute impossible");
                 std::process::exit(1);
             }
         };
-        tracing::info!(adresse = %listen, empreinte = %akastan_link::transport::short_fingerprint(&core.identity.fingerprint()), "noyau prêt");
+        // empreinte publique : un client de ce même Mac s'appaire sans rien saisir. Absente : premier démarrage avec
+        // iroh, les appareils appairés avec l'ancienne liaison s'appairent de nouveau
+        let id_file = core.layout.core_dir().join(akastan_link::client::CORE_ID_FILE);
+        if !id_file.exists() && !core.devices.list().is_empty() {
+            tracing::info!("nouvelle liaison (iroh) : les appareils s'appairent de nouveau");
+            core.devices.forget_all();
+        }
+        let _ = std::fs::write(&id_file, core.identity.fingerprint());
+        tracing::info!(adresse = %listen, empreinte = %akastan_link::transport::short_fingerprint(&core.identity.fingerprint()), "noyau prêt (joignable de partout)");
         if core.devices.list().is_empty() {
             // premier démarrage : un code pour le premier appareil (un client sur ce même Mac le lit tout seul)
-            tracing::info!(code = %core.new_pairing_code(), "aucun appareil : code d'appairage (10 min)");
+            let (code, invitation) = core.new_pairing();
+            tracing::info!(code = %code, invitation = %invitation, "aucun appareil : code d'appairage (10 min)");
         }
         let c = core.clone();
         let owner = core.clone();
         tokio::spawn(async move {
-            // l'écoute peut se fermer (veille du Mac, réseau qui change) : elle est recréée sur le même port, sinon
+            // iroh suit seul les changements de réseau ; si l'écoute se ferme malgré tout, elle est recréée, sinon
             // le noyau continuerait de tourner sans plus accepter aucun appareil
             let mut ep = ep;
             loop {
                 c.clone().serve(ep.clone()).await;
                 tracing::warn!(adresse = %listen, "écoute du noyau interrompue : relance");
-                ep.close(0u32.into(), b"relance");
+                ep.close().await;
                 drop(ep);
                 let mut wait = std::time::Duration::from_secs(1);
                 ep = loop {
                     tokio::time::sleep(wait).await;
-                    match akastan_link::transport::server(&owner.identity, listen) {
+                    match akastan_link::transport::server(&owner.identity, listen).await {
                         Ok(e) => break e,
                         Err(e) => {
                             tracing::warn!(erreur = %e, "écoute du noyau : nouvel essai");

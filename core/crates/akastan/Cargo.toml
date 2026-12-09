@@ -14,7 +14,6 @@ akastan-voice = { version = "0.2.0", path = "../akastan-voice" }
 anyhow = "1.0.105"
 base64 = "0.23.1"
 libc = "0.2.191"
-quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "macros", "signal"] }
 tracing = "0.1.44"

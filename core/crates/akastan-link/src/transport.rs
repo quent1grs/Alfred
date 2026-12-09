@@ -1,27 +1,36 @@
-//! QUIC (quinn + rustls, Rust pur) avec authentification mutuelle par **empreinte** de certificat.
+//! Liaison pair à pair (iroh : QUIC, Rust pur) : un appareil joint son noyau de partout, sans port ouvert ni
+//! réseau privé à installer.
 //!
-//! Pas d'autorité de certification : chaque noyau et chaque appareil a son propre certificat, créé une fois.
-//! - Le client épingle l'empreinte du noyau à l'appairage. Le code d'appairage contient le début de cette
-//!   empreinte : un intermédiaire sur le réseau ne peut pas se faire passer pour le noyau pendant l'appairage.
+//! - Chaque noyau et chaque appareil a une clé Ed25519, créée une fois ; sa clé publique est son identité
+//!   (« empreinte », en hexadécimal). La poignée de main QUIC prouve cette identité des deux côtés.
+//! - Chemin : direct sur le réseau local (annonce mDNS), sinon à travers les box (hole punching), sinon par un
+//!   relais qui ne voit que des paquets chiffrés. Adresses publiées par DNS (pkarr) : l'identité suffit pour joindre.
+//! - Appairage : à la maison, un code court (6 chiffres + début d'empreinte du noyau, trouvé par mDNS) ; de
+//!   partout, une invitation qui porte l'empreinte complète. Ensuite le client épingle l'empreinte du noyau.
 //! - Le noyau ne parle qu'aux appareils dont il connaît l'empreinte (sauf pour l'appairage lui-même).
 
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
-use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
+use iroh::endpoint::presets;
+use iroh::{EndpointAddr, EndpointId, SecretKey};
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use n0_future::StreamExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
 use crate::proto::{ALPN, MAX_MESSAGE};
+
+pub use iroh::Endpoint;
+pub use iroh::endpoint::{Connection, RecvStream, SendStream};
+
+/// Nom du service annoncé sur le réseau local.
+const MDNS_SERVICE: &str = "akastan";
+/// Recherche du noyau sur le réseau local pendant l'appairage par code court.
+const LAN_SEARCH: Duration = Duration::from_secs(8);
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkError {
@@ -41,13 +50,19 @@ fn io<E: std::fmt::Display>(e: E) -> LinkError {
     LinkError::Io(e.to_string())
 }
 
-fn provider() -> Arc<CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// Empreinte SHA-256 (hexadécimal) d'un certificat.
+/// Empreinte SHA-256 (hexadécimal) de données quelconques (tests, anciens certificats).
 pub fn fingerprint(der: &[u8]) -> String {
     hex::encode(Sha256::digest(der))
+}
+
+/// Empreinte d'une identité iroh : sa clé publique en hexadécimal (64 caractères).
+pub fn id_fingerprint(id: &EndpointId) -> String {
+    hex::encode(id.as_bytes())
+}
+
+fn parse_id(fp_hex: &str) -> Option<EndpointId> {
+    let bytes: [u8; 32] = hex::decode(fp_hex).ok()?.try_into().ok()?;
+    EndpointId::from_bytes(&bytes).ok()
 }
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
@@ -62,48 +77,57 @@ pub fn short_fingerprint(fp_hex: &str) -> String {
     (0..8).rev().map(|i| CROCKFORD[((bits >> (i * 5)) & 31) as usize] as char).collect()
 }
 
-/// Code d'appairage montré par le noyau : « 123456-ABCD2345 » (code à usage unique + début d'empreinte du noyau).
+/// Code d'appairage court, pour la maison : « 123456-ABCD2345 » (code à usage unique + début d'empreinte du noyau).
 pub fn pairing_code(secret6: &str, core_fp: &str) -> String {
     format!("{secret6}-{}", short_fingerprint(core_fp))
 }
 
-/// Sépare un code saisi en (code à 6 chiffres, début d'empreinte attendu). Tolère espaces et minuscules.
-pub fn parse_pairing_code(code: &str) -> Option<(String, String)> {
-    let c: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
+/// Invitation, valable de partout : « akastan:123456:<empreinte complète du noyau> ».
+pub fn invitation(secret6: &str, core_fp: &str) -> String {
+    format!("akastan:{secret6}:{core_fp}")
+}
+
+/// Sépare un code ou une invitation en (code à 6 chiffres, noyau attendu). Tolère espaces et minuscules.
+pub fn parse_pairing_code(code: &str) -> Option<(String, Expect)> {
+    let t = code.trim();
+    if let Some(rest) = t.strip_prefix("akastan:") {
+        let (digits, fp) = rest.split_once(':')?;
+        let fp = fp.trim().to_lowercase();
+        return (digits.len() == 6 && digits.chars().all(|d| d.is_ascii_digit()) && parse_id(&fp).is_some()).then(|| (digits.to_string(), Expect::Pinned(fp)));
+    }
+    let c: String = t.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_uppercase();
     if c.len() != 14 {
         return None;
     }
     let (digits, fp) = c.split_at(6);
-    digits.chars().all(|d| d.is_ascii_digit()).then(|| (digits.to_string(), fp.replace(['I', 'L'], "1").replace('O', "0")))
+    digits.chars().all(|d| d.is_ascii_digit()).then(|| (digits.to_string(), Expect::Prefix(fp.replace(['I', 'L'], "1").replace('O', "0"))))
 }
 
-/// Certificat et clé d'un noyau ou d'un appareil, gardés dans `dir` (droits 0600).
+/// Clé d'un noyau ou d'un appareil, gardée dans `dir` (droits 0600).
 pub struct Identity {
-    pub cert: CertificateDer<'static>,
-    key: PrivatePkcs8KeyDer<'static>,
+    secret: SecretKey,
 }
 
 impl Identity {
     pub fn load_or_create(dir: &Path, name: &str) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(io)?;
-        let (cert_path, key_path) = (dir.join(format!("{name}.cert.der")), dir.join(format!("{name}.key.der")));
-        if let (Ok(c), Ok(k)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
-            return Ok(Self { cert: CertificateDer::from(c), key: PrivatePkcs8KeyDer::from(k) });
+        let key_path = dir.join(format!("{name}.key"));
+        if let Ok(bytes) = std::fs::read(&key_path)
+            && let Ok(b) = <[u8; 32]>::try_from(bytes.as_slice())
+        {
+            return Ok(Self { secret: SecretKey::from_bytes(&b) });
         }
-        let ck = rcgen::generate_simple_self_signed(vec!["akastan".to_string()]).map_err(io)?;
-        let cert = ck.cert.der().to_vec();
-        let key = ck.signing_key.serialize_der();
-        write_private(&key_path, &key)?;
-        std::fs::write(&cert_path, &cert).map_err(io)?;
-        Ok(Self { cert: CertificateDer::from(cert), key: PrivatePkcs8KeyDer::from(key) })
+        let secret = SecretKey::generate();
+        write_private(&key_path, &secret.to_bytes())?;
+        Ok(Self { secret })
+    }
+
+    pub fn id(&self) -> EndpointId {
+        self.secret.public()
     }
 
     pub fn fingerprint(&self) -> String {
-        fingerprint(&self.cert)
-    }
-
-    fn key(&self) -> PrivateKeyDer<'static> {
-        PrivateKeyDer::Pkcs8(self.key.clone_key())
+        id_fingerprint(&self.id())
     }
 }
 
@@ -121,137 +145,104 @@ fn write_private(path: &Path, data: &[u8]) -> Result<()> {
     }
 }
 
-fn algorithms() -> WebPkiSupportedAlgorithms {
-    provider().signature_verification_algorithms
-}
-
 /// Ce que le client attend du noyau.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expect {
-    /// Empreinte complète (appareil déjà appairé).
+    /// Empreinte complète (appareil déjà appairé, ou invitation).
     Pinned(String),
-    /// Début d'empreinte (pendant l'appairage, tiré du code).
+    /// Début d'empreinte (code court, à la maison) : le noyau est cherché sur le réseau local.
     Prefix(String),
 }
 
-#[derive(Debug)]
-struct CoreVerifier {
-    expect: Expect,
-    algs: WebPkiSupportedAlgorithms,
+/// Point d'accès du noyau : écoute sur `addr` (port fixe, pour les clients de la même machine), annoncé sur le
+/// réseau local et joignable de partout par son identité.
+pub async fn server(identity: &Identity, addr: SocketAddr) -> Result<Endpoint> {
+    Endpoint::builder(presets::N0)
+        .secret_key(identity.secret.clone())
+        .alpns(vec![ALPN.to_vec()])
+        .bind_addr(addr)
+        .map_err(io)?
+        .address_lookup(MdnsAddressLookup::builder().advertise(true).service_name(MDNS_SERVICE))
+        .bind()
+        .await
+        .map_err(io)
 }
 
-impl ServerCertVerifier for CoreVerifier {
-    fn verify_server_cert(&self, end_entity: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: &ServerName<'_>, _: &[u8], _: UnixTime) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let fp = fingerprint(end_entity);
-        let ok = match &self.expect {
-            Expect::Pinned(p) => &fp == p,
-            Expect::Prefix(p) => short_fingerprint(&fp) == *p,
+/// Point d'accès d'un appareil, gardé pour toute sa vie (les connexions en dépendent).
+pub struct ClientEndpoint {
+    pub endpoint: Endpoint,
+    mdns: Option<MdnsAddressLookup>,
+}
+
+pub async fn client(identity: &Identity) -> Result<ClientEndpoint> {
+    let endpoint = Endpoint::builder(presets::N0).secret_key(identity.secret.clone()).bind().await.map_err(io)?;
+    // recherche des noyaux du réseau local (sans s'annoncer soi-même) ; un réseau sans multicast s'en passe
+    let mdns = MdnsAddressLookup::builder().advertise(false).service_name(MDNS_SERVICE).build(endpoint.id()).ok();
+    if let (Some(m), Ok(services)) = (&mdns, endpoint.address_lookup()) {
+        services.add(m.clone());
+    }
+    Ok(ClientEndpoint { endpoint, mdns })
+}
+
+impl ClientEndpoint {
+    /// Connexion au noyau. `hint` : une adresse directe connue (noyau sur cette machine), essayée en plus.
+    pub async fn connect(&self, expect: &Expect, hint: Option<SocketAddr>) -> Result<Connection> {
+        let id = match expect {
+            Expect::Pinned(fp) => parse_id(fp).ok_or(LinkError::WrongCore)?,
+            Expect::Prefix(prefix) => self.find_on_lan(prefix).await?,
         };
-        if ok { Ok(ServerCertVerified::assertion()) } else { Err(rustls::Error::General("empreinte du noyau inattendue".into())) }
+        let mut addr = EndpointAddr::new(id);
+        if let Some(h) = hint {
+            addr = addr.with_ip_addr(h);
+        }
+        let conn = self.endpoint.connect(addr, ALPN).await.map_err(io)?;
+        // la poignée de main a prouvé l'identité : vérification de principe
+        if conn.remote_id() != id {
+            return Err(LinkError::WrongCore);
+        }
+        Ok(conn)
     }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 refusé".into()))
-    }
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algs.supported_schemes()
+
+    /// Noyau du réseau local dont l'empreinte commence par `prefix` (annonce mDNS).
+    async fn find_on_lan(&self, prefix: &str) -> Result<EndpointId> {
+        let mdns = self.mdns.as_ref().ok_or_else(|| LinkError::Io("réseau local sans recherche (mDNS) : utilisez une invitation".into()))?;
+        let mut events = mdns.subscribe().await;
+        let search = async {
+            while let Some(ev) = events.next().await {
+                if let DiscoveryEvent::Discovered { endpoint_info, .. } = ev
+                    && short_fingerprint(&id_fingerprint(&endpoint_info.endpoint_id)) == prefix
+                {
+                    return Some(endpoint_info.endpoint_id);
+                }
+            }
+            None
+        };
+        tokio::time::timeout(LAN_SEARCH, search)
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| LinkError::Io("noyau introuvable sur ce réseau : même Wi-Fi ? Sinon, utilisez une invitation".into()))
     }
 }
 
-/// Le noyau accepte tout certificat **bien signé** à la poignée de main ; il décide ensuite d'après son empreinte
-/// (appareil connu, ou appairage en cours).
-#[derive(Debug)]
-struct DeviceVerifier {
-    algs: WebPkiSupportedAlgorithms,
-}
-
-impl ClientCertVerifier for DeviceVerifier {
-    fn root_hint_subjects(&self) -> &[DistinguishedName] {
-        &[]
-    }
-    fn verify_client_cert(&self, _: &CertificateDer<'_>, _: &[CertificateDer<'_>], _: UnixTime) -> std::result::Result<ClientCertVerified, rustls::Error> {
-        Ok(ClientCertVerified::assertion())
-    }
-    fn verify_tls12_signature(&self, _: &[u8], _: &CertificateDer<'_>, _: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 refusé".into()))
-    }
-    fn verify_tls13_signature(&self, message: &[u8], cert: &CertificateDer<'_>, dss: &DigitallySignedStruct) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.algs.supported_schemes()
-    }
-}
-
-fn transport() -> Arc<quinn::TransportConfig> {
-    let mut t = quinn::TransportConfig::default();
-    t.keep_alive_interval(Some(Duration::from_secs(5)));
-    t.max_idle_timeout(Some(Duration::from_secs(30).try_into().expect("délai")));
-    Arc::new(t)
-}
-
-/// Point d'écoute du noyau.
-pub fn server(identity: &Identity, addr: SocketAddr) -> Result<quinn::Endpoint> {
-    let verifier = Arc::new(DeviceVerifier { algs: algorithms() });
-    let mut tls = rustls::ServerConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io)?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(vec![identity.cert.clone()], identity.key())
-        .map_err(io)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = QuicServerConfig::try_from(tls).map_err(io)?;
-    let mut cfg = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    cfg.transport_config(transport());
-    quinn::Endpoint::server(cfg, addr).map_err(io)
-}
-
-/// Connexion d'un client au noyau. Le point d'accès (`Endpoint`) est rendu avec la connexion et doit vivre aussi
-/// longtemps qu'elle : sans lui, plus rien n'est reçu (ni messages, ni maintien de la liaison).
-pub async fn connect(identity: &Identity, addr: SocketAddr, expect: Expect) -> Result<(quinn::Endpoint, quinn::Connection)> {
-    let verifier = Arc::new(CoreVerifier { expect, algs: algorithms() });
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider())
-        .with_protocol_versions(&[&rustls::version::TLS13])
-        .map_err(io)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_client_auth_cert(vec![identity.cert.clone()], identity.key())
-        .map_err(io)?;
-    tls.alpn_protocols = vec![ALPN.to_vec()];
-    let crypto = QuicClientConfig::try_from(tls).map_err(io)?;
-    let mut cfg = quinn::ClientConfig::new(Arc::new(crypto));
-    cfg.transport_config(transport());
-    let bind: SocketAddr = if addr.is_ipv6() { "[::]:0".parse().expect("adresse") } else { "0.0.0.0:0".parse().expect("adresse") };
-    let mut ep = quinn::Endpoint::client(bind).map_err(io)?;
-    ep.set_default_client_config(cfg);
-    let conn = ep.connect(addr, "akastan").map_err(io)?.await.map_err(|e| {
-        if e.to_string().contains("empreinte") { LinkError::WrongCore } else { io(e) }
-    })?;
-    Ok((ep, conn))
-}
-
-/// Empreinte du certificat présenté par l'autre bout.
-pub fn peer_fingerprint(conn: &quinn::Connection) -> Option<String> {
-    let id = conn.peer_identity()?;
-    let certs = id.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    certs.first().map(|c| fingerprint(c))
+/// Empreinte de l'autre bout (sa clé publique, prouvée par la poignée de main).
+pub fn peer_fingerprint(conn: &Connection) -> Option<String> {
+    Some(id_fingerprint(&conn.remote_id()))
 }
 
 /// Envoi d'un message de contrôle (longueur sur 4 octets + JSON).
-pub async fn send<T: Serialize>(stream: &mut quinn::SendStream, msg: &T) -> Result<()> {
+pub async fn send<T: Serialize>(stream: &mut SendStream, msg: &T) -> Result<()> {
     let body = serde_json::to_vec(msg).map_err(|e| LinkError::Decode(e.to_string()))?;
     stream.write_all(&(body.len() as u32).to_be_bytes()).await.map_err(io)?;
     stream.write_all(&body).await.map_err(io)
 }
 
 /// Lecture d'un message de contrôle ; `Ok(None)` : flux terminé proprement.
-pub async fn recv<T: DeserializeOwned>(stream: &mut quinn::RecvStream) -> Result<Option<T>> {
+pub async fn recv<T: DeserializeOwned>(stream: &mut RecvStream) -> Result<Option<T>> {
     let mut len = [0u8; 4];
     match stream.read_exact(&mut len).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(e) => return Err(io(e)),
     }
     let n = u32::from_be_bytes(len) as usize;
@@ -283,22 +274,28 @@ mod tests {
 
     #[test]
     fn pairing_codes() {
-        let fp = fingerprint(b"noyau");
+        let fp = hex::encode([7u8; 32]);
         let code = pairing_code("042917", &fp);
         assert_eq!(code.len(), 15);
-        let (d, p) = parse_pairing_code(&code.to_lowercase().replace('-', " ")).unwrap();
-        assert_eq!((d.as_str(), p.as_str()), ("042917", short_fingerprint(&fp).as_str()));
+        let (d, e) = parse_pairing_code(&code.to_lowercase().replace('-', " ")).unwrap();
+        assert_eq!(d, "042917");
+        assert_eq!(e, Expect::Prefix(short_fingerprint(&fp)));
         assert!(parse_pairing_code("12345-ABCD").is_none());
+        let id = Identity { secret: SecretKey::from_bytes(&[3u8; 32]) };
+        let inv = invitation("123456", &id.fingerprint());
+        assert_eq!(parse_pairing_code(&inv).unwrap(), ("123456".into(), Expect::Pinned(id.fingerprint())));
+        assert!(parse_pairing_code("akastan:123456:zz").is_none());
     }
 
     #[tokio::test]
     async fn mutual_auth_over_quic() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::temp_dir().join(format!("akastan-link-test-{}", std::process::id()));
         let core = Identity::load_or_create(&dir, "core").unwrap();
+        assert_eq!(Identity::load_or_create(&dir, "core").unwrap().fingerprint(), core.fingerprint()); // relue
         let device = Identity::load_or_create(&dir, "device").unwrap();
-        let ep = server(&core, "127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = ep.local_addr().unwrap();
+        let ep = server(&core, "127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let port = ep.bound_sockets()[0].port();
+        let hint: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let device_fp = device.fingerprint();
         let srv = tokio::spawn(async move {
             // les poignées de main ratées (mauvais noyau attendu) sont ignorées, comme dans le vrai noyau
@@ -314,15 +311,43 @@ mod tests {
             send(&mut tx, &ToClient::Conversation { active: true }).await.unwrap();
             conn.closed().await;
         });
+        let me = client(&device).await.unwrap();
         // mauvais noyau : refusé
-        let wrong = connect(&device, addr, Expect::Pinned("00".repeat(32))).await;
-        assert!(wrong.is_err());
-        // appairage par début d'empreinte, puis échange
-        let (_ep, conn) = connect(&device, addr, Expect::Prefix(short_fingerprint(&core.fingerprint()))).await.unwrap();
+        let other = Identity { secret: SecretKey::from_bytes(&[9u8; 32]) };
+        let wrong = tokio::time::timeout(Duration::from_secs(5), me.connect(&Expect::Pinned(other.fingerprint()), Some(hint))).await;
+        assert!(!matches!(wrong, Ok(Ok(_))));
+        let conn = me.connect(&Expect::Pinned(core.fingerprint()), Some(hint)).await.unwrap();
         let (mut tx, mut rx) = conn.open_bi().await.unwrap();
         send(&mut tx, &ToCore::Hello { version: 1, device: "test".into(), platform: "macos".into() }).await.unwrap();
         let r: ToClient = recv(&mut rx).await.unwrap().unwrap();
         assert!(matches!(r, ToClient::Conversation { active: true }));
+        conn.close(0u32.into(), b"fin");
+        let _ = srv.await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    /// Joint un noyau par sa seule empreinte (relais et DNS d'iroh, comme hors de la maison). Réseau requis.
+    #[tokio::test]
+    #[ignore]
+    async fn joins_by_identity_alone() {
+        let dir = std::env::temp_dir().join(format!("akastan-link-id-{}", std::process::id()));
+        let core = Identity::load_or_create(&dir, "core").unwrap();
+        let device = Identity::load_or_create(&dir, "device").unwrap();
+        let ep = server(&core, "0.0.0.0:0".parse().unwrap()).await.unwrap();
+        ep.online().await;
+        let srv = tokio::spawn(async move {
+            let conn = ep.accept().await.unwrap().await.unwrap();
+            let (mut tx, mut rx) = conn.accept_bi().await.unwrap();
+            let m: ToCore = recv(&mut rx).await.unwrap().unwrap();
+            send(&mut tx, &m).await.unwrap();
+            conn.closed().await;
+        });
+        let me = client(&device).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let conn = tokio::time::timeout(Duration::from_secs(30), me.connect(&Expect::Pinned(core.fingerprint()), None)).await.unwrap().unwrap();
+        let (mut tx, mut rx) = conn.open_bi().await.unwrap();
+        send(&mut tx, &ToCore::Interrupt).await.unwrap();
+        assert!(matches!(recv::<ToCore>(&mut rx).await.unwrap(), Some(ToCore::Interrupt)));
+        eprintln!("joint par l'empreinte seule en {} ms", t0.elapsed().as_millis());
         conn.close(0u32.into(), b"fin");
         let _ = srv.await;
         let _ = std::fs::remove_dir_all(dir);

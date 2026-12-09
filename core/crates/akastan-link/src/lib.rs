@@ -4,4 +4,4 @@ pub mod transport;
 pub mod update;
 
 pub use client::{ClientConfig, Remote};
-pub use transport::{Expect, Identity, LinkError};
+pub use transport::{ClientEndpoint, Expect, Identity, LinkError};

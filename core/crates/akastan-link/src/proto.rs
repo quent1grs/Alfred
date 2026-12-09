@@ -182,7 +182,8 @@ pub enum Response {
         #[serde(default)]
         autonomy: Vec<akastan_core::autonomy::Grant>,
     },
-    PairCode { code: String, expires_in_secs: u32 },
+    /// `code` : court, à la maison ; `invitation` : de partout (porte l'empreinte complète du noyau).
+    PairCode { code: String, #[serde(default)] invitation: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },
     Medic { report: MedicReport },
     Tried { ok: bool, latency_ms: u32, detail: String },

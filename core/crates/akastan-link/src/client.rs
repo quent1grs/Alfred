@@ -1,4 +1,4 @@
-//! Côté appareil : configuration (adresse et empreinte du noyau), appairage local, requêtes au noyau.
+//! Côté appareil : configuration (empreinte du noyau), appairage local, requêtes au noyau.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,23 +9,31 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::proto::{Request, Response, ToCore};
-use crate::transport::{fingerprint, pairing_code};
+use crate::transport::invitation;
 
 /// `client.toml` : à quel noyau cet appareil appartient.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ClientConfig {
-    /// « hôte:port » du noyau.
+    /// Adresse directe du noyau (« hôte:port »), essayée en plus : noyau sur cette machine. Vide : le noyau est
+    /// joint par son empreinte seule (réseau local, à travers les box ou par relais).
+    #[serde(default)]
     pub core: String,
-    /// Empreinte complète du noyau, épinglée à l'appairage.
+    /// Empreinte complète du noyau (sa clé publique), épinglée à l'appairage.
     pub core_fingerprint: String,
     pub profile: String,
     pub device_name: String,
+    /// Version de la liaison (2 : iroh). Une configuration plus ancienne ne joint plus rien : nouvel appairage.
+    #[serde(default)]
+    pub link: u32,
 }
+
+/// Version de la liaison écrite dans `client.toml`.
+pub const LINK_VERSION: u32 = 2;
 
 impl ClientConfig {
     pub fn load(path: &Path) -> Option<Self> {
         let c: Self = toml::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
-        (!c.core.is_empty() && !c.core_fingerprint.is_empty()).then_some(c)
+        (c.link == LINK_VERSION && c.core_fingerprint.len() == 64).then_some(c)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -46,15 +54,18 @@ struct PairingFile {
     tries: u32,
 }
 
-/// Noyau sur cette même machine, même compte : code d'appairage en cours, lu directement (aucune saisie).
+/// Fichier public où le noyau écrit son empreinte (clé publique).
+pub const CORE_ID_FILE: &str = "core.id";
+
+/// Noyau sur cette même machine, même compte : invitation en cours, lue directement (aucune saisie).
 pub fn local_pairing_code(core_dir: &Path) -> Option<String> {
     let p: PairingFile = serde_json::from_slice(&std::fs::read(core_dir.join("pairing.json")).ok()?).ok()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis() as i64;
     if p.expires_at < now || p.tries >= 5 {
         return None;
     }
-    let cert = std::fs::read(core_dir.join("core.cert.der")).ok()?;
-    Some(pairing_code(&p.code, &fingerprint(&cert)))
+    let id = std::fs::read_to_string(core_dir.join(CORE_ID_FILE)).ok()?;
+    Some(invitation(&p.code, id.trim()))
 }
 
 /// Dossier du noyau local (même rangement que `akastand`).

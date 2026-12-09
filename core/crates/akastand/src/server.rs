@@ -55,12 +55,14 @@ impl Core {
         }
     }
 
-    /// Code d'appairage complet (code à usage unique + début d'empreinte du noyau).
-    pub fn new_pairing_code(&self) -> String {
-        transport::pairing_code(&self.devices.new_code().code, &self.identity.fingerprint())
+    /// Code d'appairage court (à la maison) et invitation (de partout), pour le même code à usage unique.
+    pub fn new_pairing(&self) -> (String, String) {
+        let code = self.devices.new_code().code;
+        let fp = self.identity.fingerprint();
+        (transport::pairing_code(&code, &fp), transport::invitation(&code, &fp))
     }
 
-    pub async fn serve(self: Arc<Self>, ep: quinn::Endpoint) {
+    pub async fn serve(self: Arc<Self>, ep: akastan_link::transport::Endpoint) {
         while let Some(incoming) = ep.accept().await {
             let me = self.clone();
             tokio::spawn(async move {
@@ -72,11 +74,11 @@ impl Core {
         }
     }
 
-    async fn connection(self: Arc<Self>, conn: quinn::Connection) {
+    async fn connection(self: Arc<Self>, conn: akastan_link::transport::Connection) {
         let Some(fp) = transport::peer_fingerprint(&conn) else { return };
         let Ok((mut send, mut recv)) = conn.accept_bi().await else { return };
         let first: Option<ToCore> = transport::recv(&mut recv).await.ok().flatten();
-        let refuse = async |send: &mut quinn::SendStream, reason: String| {
+        let refuse = async |send: &mut akastan_link::transport::SendStream, reason: String| {
             let _ = transport::send(send, &ToClient::Refused { reason }).await;
             let _ = send.finish();
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -136,7 +138,7 @@ impl Core {
         }
     }
 
-    async fn session(self: Arc<Self>, conn: quinn::Connection, mut send: quinn::SendStream, mut recv: quinn::RecvStream, device: Device, hub: Arc<Hub>) {
+    async fn session(self: Arc<Self>, conn: akastan_link::transport::Connection, mut send: akastan_link::transport::SendStream, mut recv: akastan_link::transport::RecvStream, device: Device, hub: Arc<Hub>) {
         let Ok(mut voice) = conn.open_uni().await else { return };
         let (tx, mut rx) = mpsc::unbounded_channel::<Out>();
         let writer = tokio::spawn(async move {
@@ -277,7 +279,10 @@ impl Core {
                 tokio::task::spawn_blocking(move || j.clear_now()).await.map_err(|x| err(&x))?.map_err(|x| err(&x))?;
                 Response::Done
             }
-            Request::PairCode => Response::PairCode { code: self.new_pairing_code(), expires_in_secs: 600 },
+            Request::PairCode => {
+                let (code, invitation) = self.new_pairing();
+                Response::PairCode { code, invitation, expires_in_secs: 600 }
+            }
             Request::Devices => Response::Devices { devices: self.devices.info(&e.profile, &hub.online(), &device.id) },
             Request::RevokeDevice { id } => {
                 let d = self.devices.list().into_iter().find(|d| d.id == id).ok_or("appareil inconnu")?;

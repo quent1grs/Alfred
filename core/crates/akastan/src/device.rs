@@ -11,7 +11,7 @@ use akastan_core::hud::{HudCommand, HudEvent};
 use akastan_core::settings::Settings;
 use akastan_link::client::{local_core_dir, local_pairing_code};
 use akastan_link::proto::{Check, Health, ProfileChoice, Request, Response, ToClient, ToCore, VERSION};
-use akastan_link::transport::{self, Expect, Identity};
+use akastan_link::transport::{self, ClientEndpoint, Expect, Identity};
 use akastan_link::{ClientConfig, Remote};
 use akastan_ui::{LinkState, LocalChecks, PairRequest};
 use akastan_voice::audio::{AudioOut, Speaker};
@@ -21,6 +21,8 @@ use tokio::sync::{Notify, mpsc, watch};
 
 pub struct Device {
     pub identity: Identity,
+    /// Point d'accès iroh, créé à la première connexion et gardé (les connexions en dépendent).
+    pub endpoint: tokio::sync::OnceCell<ClientEndpoint>,
     pub config_path: PathBuf,
     pub state: watch::Sender<LinkState>,
     pub remote: Remote,
@@ -59,19 +61,35 @@ fn local_check(local: &LocalChecks, name: &str, health: Health, latency_ms: Opti
     l.push(Check { name: name.into(), place: "cet appareil".into(), cloud: false, health, latency_ms, detail: detail.into(), group: "appareil".into() });
 }
 
+/// Adresse directe facultative (« hôte:port ») : vide, le noyau est joint par son empreinte seule.
+async fn hint(core: &str) -> Option<SocketAddr> {
+    if core.trim().is_empty() {
+        return None;
+    }
+    tokio::net::lookup_host(core).await.ok().and_then(|mut a| a.next())
+}
+
 impl Device {
+    async fn endpoint(&self) -> Result<&ClientEndpoint, String> {
+        self.endpoint.get_or_try_init(|| transport::client(&self.identity)).await.map_err(|e| e.to_string())
+    }
+
     fn set_state(&self, f: impl FnOnce(&mut LinkState)) {
         self.state.send_modify(f);
     }
 
-    /// Appairage : connexion au noyau dont l'empreinte commence comme le code l'indique, puis code à usage unique.
+    /// Appairage : code court (noyau cherché sur le réseau local) ou invitation (noyau joint de partout), puis code
+    /// à usage unique. `core` : adresse directe facultative.
     pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice) -> Result<String, String> {
-        let addr: SocketAddr = tokio::net::lookup_host(core).await.map_err(|e| format!("adresse du noyau : {e}"))?.next().ok_or("adresse du noyau introuvable")?;
-        let (_, prefix) = transport::parse_pairing_code(code).ok_or("code invalide (6 chiffres, un tiret, 8 caractères)")?;
-        let (_endpoint, conn) = transport::connect(&self.identity, addr, Expect::Prefix(prefix)).await.map_err(|e| match e {
-            akastan_link::LinkError::WrongCore => "Ce n'est pas le noyau du code : vérifiez l'adresse (ou une interception sur le réseau).".to_string(),
-            other => format!("noyau injoignable : {other}"),
-        })?;
+        let (_, expect) = transport::parse_pairing_code(code).ok_or("code invalide : 6 chiffres, un tiret, 8 caractères, ou une invitation « akastan:… »")?;
+        let ep = self.endpoint().await?;
+        let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(&expect, hint(core).await))
+            .await
+            .map_err(|_| "noyau injoignable : délai dépassé".to_string())?
+            .map_err(|e| match e {
+                akastan_link::LinkError::WrongCore => "Ce n'est pas le noyau du code (ou une interception sur le réseau).".to_string(),
+                other => format!("noyau injoignable : {other}"),
+            })?;
         let core_fp = transport::peer_fingerprint(&conn).ok_or("empreinte du noyau illisible")?;
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         transport::send(&mut send, &ToCore::Pair { code: code.into(), device: name(), platform: platform().into(), profile }).await.map_err(|e| e.to_string())?;
@@ -79,7 +97,7 @@ impl Device {
         conn.close(0u32.into(), b"appaire");
         match answer {
             Some(ToClient::Paired { profile, nickname }) => {
-                let cfg = ClientConfig { core: core.into(), core_fingerprint: core_fp, profile, device_name: name() };
+                let cfg = ClientConfig { core: core.into(), core_fingerprint: core_fp, profile, device_name: name(), link: akastan_link::client::LINK_VERSION };
                 cfg.save(&self.config_path).map_err(|e| e.to_string())?;
                 self.set_state(|s| {
                     s.paired = true;
@@ -189,30 +207,32 @@ impl Device {
                 continue;
             };
             self.set_state(|s| s.paired = true);
-            let addr = match tokio::net::lookup_host(&cfg.core).await.ok().and_then(|mut a| a.next()) {
-                Some(a) => a,
-                None => {
-                    self.set_state(|s| s.problem = format!("adresse du noyau introuvable : {}", cfg.core));
+            let t0 = Instant::now();
+            let ep = match self.endpoint().await {
+                Ok(e) => e,
+                Err(e) => {
+                    self.set_state(|s| s.problem = format!("réseau indisponible : {e}"));
                     tokio::time::sleep(backoff).await;
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     continue;
                 }
             };
-            let t0 = Instant::now();
-            // une tentative bloquée (réveil de veille, réseau qui change) ne doit pas figer la reconnexion
-            let attempt = tokio::time::timeout(Duration::from_secs(10), transport::connect(&self.identity, addr, Expect::Pinned(cfg.core_fingerprint.clone()))).await;
+            // une tentative bloquée (réveil de veille, réseau qui change) ne doit pas figer la reconnexion ; hors de
+            // la maison, la première fois passe par un relais : un peu plus long
+            let attempt = tokio::time::timeout(Duration::from_secs(15), ep.connect(&Expect::Pinned(cfg.core_fingerprint.clone()), hint(&cfg.core).await)).await;
             let attempt = attempt.unwrap_or_else(|_| Err(akastan_link::transport::LinkError::Io("délai de connexion dépassé".into())));
+            let place = if cfg.core.is_empty() { "par son empreinte".to_string() } else { cfg.core.clone() };
             match attempt {
-                Ok((_endpoint, conn)) => {
+                Ok(conn) => {
                     backoff = Duration::from_secs(1);
-                    local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), cfg.core.clone());
+                    local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), place);
                     self.session(conn).await;
                 }
                 Err(e) => {
                     local_check(&self.local, "Liaison avec le noyau", Health::Down, None, e.to_string());
                     self.set_state(|s| {
                         s.connected = false;
-                        s.problem = format!("noyau injoignable ({}) : nouvel essai…", cfg.core);
+                        s.problem = "noyau injoignable : nouvel essai…".to_string();
                     });
                 }
             }
@@ -224,7 +244,7 @@ impl Device {
         }
     }
 
-    async fn session(&self, conn: quinn::Connection) {
+    async fn session(&self, conn: akastan_link::transport::Connection) {
         let Ok((mut send, mut recv)) = conn.open_bi().await else { return };
         if transport::send(&mut send, &ToCore::Hello { version: VERSION, device: name(), platform: platform().into() }).await.is_err() {
             return;

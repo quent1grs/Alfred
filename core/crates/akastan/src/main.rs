@@ -23,7 +23,7 @@ use tokio::sync::mpsc::unbounded_channel;
 
 /// Journal structuré : niveaux, durées, identifiants. Jamais de texte dicté ni généré (audit S6).
 fn logging() {
-    let filter = tracing_subscriber::EnvFilter::try_from_env("AKASTAN_LOG").unwrap_or_else(|_| "info,whisper_rs=warn,quinn=warn".into());
+    let filter = tracing_subscriber::EnvFilter::try_from_env("AKASTAN_LOG").unwrap_or_else(|_| "info,whisper_rs=warn,iroh=warn,noq=warn,swarm_discovery=warn".into());
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
 }
 
@@ -79,6 +79,7 @@ fn main() {
     let mouth = { let _g = runtime.enter(); device::mouth() };
     let dev = Arc::new(device::Device {
         identity,
+        endpoint: Default::default(),
         config_path,
         state: state_tx,
         remote: remote.clone(),

@@ -23,7 +23,7 @@ use crate::remote_home::{Out, RemoteHome, RemoteVoice};
 pub struct Client {
     pub device: Device,
     pub tx: mpsc::UnboundedSender<Out>,
-    pub conn: quinn::Connection,
+    pub conn: akastan_link::transport::Connection,
     /// Secondes sans activité au dernier relevé (`None` : l'appareil ne sait pas le dire).
     pub idle: Option<u32>,
     pub reported: Instant,
@@ -111,7 +111,7 @@ impl Hub {
         }
     }
 
-    pub fn attach(&self, device: Device, tx: mpsc::UnboundedSender<Out>, conn: quinn::Connection) {
+    pub fn attach(&self, device: Device, tx: mpsc::UnboundedSender<Out>, conn: akastan_link::transport::Connection) {
         tracing::info!(appareil = %device.name, profil = %device.profile, "appareil connecté");
         let n = {
             let mut c = self.clients.lock().unwrap();
@@ -133,7 +133,7 @@ impl Hub {
 
     /// Fin de la liaison `conn` de l'appareil `id`. Sans effet si l'appareil s'est déjà reconnecté : la fin de
     /// l'ancienne liaison ne doit pas retirer la nouvelle.
-    pub fn detach(&self, id: &str, conn: &quinn::Connection) {
+    pub fn detach(&self, id: &str, conn: &akastan_link::transport::Connection) {
         let n = {
             let mut clients = self.clients.lock().unwrap();
             if clients.get(id).is_some_and(|c| c.conn.stable_id() == conn.stable_id())
@@ -160,7 +160,7 @@ impl Hub {
     }
 
     pub fn rtt_ms(&self, id: &str) -> Option<u32> {
-        self.clients.lock().unwrap().get(id).map(|c| c.conn.rtt().as_millis() as u32)
+        self.clients.lock().unwrap().get(id).and_then(|c| c.conn.paths().iter().find(|p| p.is_selected()).map(|p| p.rtt().as_millis() as u32))
     }
 
     pub fn activity(&self, id: &str, idle: Option<u32>) {

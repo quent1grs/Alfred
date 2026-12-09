@@ -63,6 +63,13 @@ impl Devices {
         self.dir.join("devices.json")
     }
 
+    /// Passage à la liaison iroh : les anciennes clés d'appareil (certificats) ne servent plus, chaque appareil
+    /// s'appaire de nouveau. La liste est gardée à côté (`devices.avant-iroh.json`).
+    pub fn forget_all(&self) {
+        let _g = self.lock.lock().unwrap();
+        let _ = std::fs::rename(self.path(), self.dir.join("devices.avant-iroh.json"));
+    }
+
     pub fn pairing_path(core_dir: &Path) -> PathBuf {
         core_dir.join("pairing.json")
     }

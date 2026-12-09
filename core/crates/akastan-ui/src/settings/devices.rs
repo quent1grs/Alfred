@@ -40,12 +40,19 @@ impl SettingsWindow {
             cx.notify();
         }));
         let code = self.pair_code.clone();
-        out.push(group(Some("Ajouter un appareil"), vec![
-            row("Code d'appairage", "À saisir dans Akastan sur le nouvel appareil ; valable 10 minutes, une seule fois.", match &code {
-                Some(c) => div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(c.clone()).into_any_element(),
-                None => add.into_any_element(),
-            }),
-        ], None));
+        let mut rows = vec![row("Code d'appairage", "Sur le même Wi-Fi : à saisir dans Akastan sur le nouvel appareil.", match &code {
+            Some((c, _)) => div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(c.clone()).into_any_element(),
+            None => add.into_any_element(),
+        })];
+        if let Some((_, inv)) = code.filter(|(_, i)| !i.is_empty()) {
+            let copy = small_button("copy-inv", "Copier l'invitation", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(inv.clone()));
+                this.toast = Some(("Invitation copiée : envoyez-la au nouvel appareil.".into(), false));
+                cx.notify();
+            }));
+            rows.push(row("De n'importe où", "L'invitation joint ce noyau sans être à la maison : collez-la dans Akastan sur le nouvel appareil.", copy));
+        }
+        out.push(group(Some("Ajouter un appareil"), rows, Some("Valable 10 minutes, une seule fois. Le lien est chiffré de bout en bout ; aucun port n'est ouvert sur la box.")));
         if self.loaded {
             let url = self.draft.general.update_url.clone();
             out.push(group(Some("Mises à jour"), vec![
