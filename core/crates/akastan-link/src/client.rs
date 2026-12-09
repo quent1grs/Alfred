@@ -122,3 +122,98 @@ impl Remote {
         }
     }
 }
+
+/// Connexion par Google ou Discord depuis cet appareil : écoute le retour du navigateur sur
+/// `127.0.0.1:SSO_CALLBACK_PORT`, demande l'adresse au noyau, l'ouvre avec `open`, attend le retour (5 min au plus)
+/// et le transmet au noyau. `purpose` : « compte » ou « mail ». Rend la réponse finale du noyau.
+pub async fn sso(remote: &Remote, provider: &str, purpose: &str, open: impl Fn(&str)) -> Result<Response, String> {
+    use crate::proto::SSO_CALLBACK_PORT;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", SSO_CALLBACK_PORT))
+        .await
+        .map_err(|e| format!("retour de connexion impossible (port {SSO_CALLBACK_PORT} pris ?) : {e}"))?;
+    let state = match remote.call(crate::proto::Request::SsoStart { provider: provider.into(), port: SSO_CALLBACK_PORT, purpose: purpose.into() }).await? {
+        Response::SsoUrl { url, state } => {
+            open(&url);
+            state
+        }
+        _ => return Err("réponse inattendue du noyau".into()),
+    };
+    let wait = async {
+        loop {
+            let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
+            let mut buf = vec![0u8; 8192];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await.ok().and_then(|r| r.ok()).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            let path = req.split_whitespace().nth(1).unwrap_or_default().to_string();
+            if !path.starts_with("/callback") {
+                let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await;
+                continue;
+            }
+            let q = query(&path);
+            let got_state = q.get("state").cloned().unwrap_or_default();
+            let ok = q.contains_key("code") && got_state == state;
+            let page = if ok { "Connexion réussie : vous pouvez fermer cette page et revenir à Akastan." } else { "Connexion refusée ou annulée : revenez à Akastan pour réessayer." };
+            let body = format!("<!doctype html><meta charset=utf-8><title>Akastan</title><body style=\"font:16px system-ui;background:#1e1e1f;color:#f2f2f4;display:grid;place-items:center;height:90vh\">{page}</body>");
+            let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            if got_state != state {
+                continue; // retour d'une autre connexion : ignoré
+            }
+            return match q.get("code") {
+                Some(code) => Ok(code.clone()),
+                None => Err(match q.get("error").map(String::as_str) {
+                    Some("access_denied") => "Connexion annulée.".to_string(),
+                    Some(e) => format!("Connexion refusée : {e}"),
+                    None => "Connexion refusée.".to_string(),
+                }),
+            };
+        }
+    };
+    let code = tokio::time::timeout(std::time::Duration::from_secs(300), wait).await.map_err(|_| "Connexion abandonnée (5 minutes sans retour du navigateur).".to_string())??;
+    remote.call(crate::proto::Request::SsoFinish { state, code }).await
+}
+
+/// Paramètres d'une adresse « /callback?a=b&c=d » (décodage des %XX et des +).
+fn query(path: &str) -> HashMap<String, String> {
+    let q = path.split_once('?').map(|x| x.1).unwrap_or_default();
+    q.split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (decode(k), decode(v)))
+        .collect()
+}
+
+fn decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => {
+                match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
+                    Ok(v) => {
+                        out.push(v);
+                        i += 2;
+                    }
+                    Err(_) => out.push(b'%'),
+                }
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn callback_query() {
+        let q = query("/callback?code=4%2F0Ab_x&state=abc&scope=email+openid");
+        assert_eq!(q["code"], "4/0Ab_x");
+        assert_eq!(q["scope"], "email openid");
+        assert_eq!(decode("100%"), "100%");
+    }
+}

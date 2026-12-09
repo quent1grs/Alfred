@@ -252,7 +252,7 @@ impl Hub {
                 };
                 let _ = self.home.send(HomeCommand::Act { text, speak });
             }
-            HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
+            HudEvent::OpenSettings | HudEvent::OpenAdmin | HudEvent::Demo | HudEvent::Quit => {}
             other => self.engine.handle(other).await,
         }
     }

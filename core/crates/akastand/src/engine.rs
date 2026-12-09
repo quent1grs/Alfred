@@ -968,8 +968,13 @@ impl Engine {
         // connecteurs configurés
         let mut connectors: Vec<Arc<dyn Connector>> = Vec::new();
         let weather = (!settings.general.home_city.is_empty()).then(|| Weather::new(http.clone(), &settings.general.home_city, tz));
-        let gmail = match (settings.mail.gmail_address.is_empty(), vault.get(names::GMAIL_APP_PASSWORD)) {
-            (false, Some(pw)) => Some(Gmail::new(&settings.mail.gmail_address, pw, settings.mail.standard_senders.clone())),
+        // compte Google relié (« Continuer avec Google ») d'abord, sinon le mot de passe d'application
+        let google: Option<Arc<dyn akastan_connectors::google::AccessToken>> = vault.get(names::GOOGLE_OAUTH).map(|_| {
+            Arc::new(crate::sso::VaultToken { vault: vault.clone(), core_dir: layout.core_dir(), lock: Default::default() }) as Arc<dyn akastan_connectors::google::AccessToken>
+        });
+        let gmail = match (settings.mail.gmail_address.is_empty(), &google, vault.get(names::GMAIL_APP_PASSWORD)) {
+            (false, Some(t), _) => Some(Gmail::with_auth(&settings.mail.gmail_address, akastan_connectors::gmail::Auth::Google(t.clone()), settings.mail.standard_senders.clone())),
+            (false, None, Some(pw)) => Some(Gmail::new(&settings.mail.gmail_address, pw, settings.mail.standard_senders.clone())),
             _ => None,
         };
         // agenda : celui du Mac s'il est choisi (ou en automatique s'il est déjà autorisé), sinon l'adresse iCal
@@ -983,6 +988,8 @@ impl Engine {
                 }
                 Some(Calendar::new(mac(), tz))
             }
+            // agenda Google relié : lu directement chez Google
+            CalendarSource::Auto if google.is_some() => google.clone().map(|t| Calendar::new(Source::Google(akastan_connectors::google::GoogleCalendar::new(http.clone(), t, &settings.mail.gmail_address)), tz)),
             CalendarSource::Auto if akastan_connectors::calendar_mac::authorized() => Some(Calendar::new(mac(), tz)),
             CalendarSource::Auto | CalendarSource::Ics => ics.map(|s| Calendar::new(Source::Ics(s), tz)),
         };
@@ -2374,15 +2381,20 @@ impl Engine {
                     let _ = self.db.kv_set(LINGER_KEY, &v).await;
                 }
             }
-            HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::Demo | HudEvent::Quit => {}
+            HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::OpenAdmin | HudEvent::Demo | HudEvent::Quit => {}
         }
     }
 
     /// Réglages de la voix modifiés et enregistrés (fichier relu : une modification faite dans la fenêtre des
     /// réglages n'est pas écrasée).
     async fn edit_voice(&self, f: impl FnOnce(&mut akastan_core::settings::Voice)) -> Result<(), String> {
+        self.edit_settings(|s| f(&mut s.voice)).await
+    }
+
+    /// Réglages modifiés et enregistrés (fichier relu d'abord, comme [`Self::edit_voice`]).
+    pub async fn edit_settings(&self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
         let mut s = Settings::load(&self.settings_path).map_err(|e| e.to_string())?;
-        f(&mut s.voice);
+        f(&mut s);
         s.save(&self.settings_path).map_err(|e| e.to_string())?;
         *self.settings.write().await = s;
         Ok(())

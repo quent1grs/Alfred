@@ -24,6 +24,9 @@ pub struct Device {
     pub paired_at: i64,
     #[serde(default)]
     pub last_seen: i64,
+    /// Compte connecté sur cet appareil (vide : personne).
+    #[serde(default)]
+    pub account: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,10 +105,36 @@ impl Devices {
             profile: profile.into(),
             paired_at: now_ms(),
             last_seen: now_ms(),
+            account: String::new(),
         };
         list.push(d.clone());
         self.save(&list);
         d
+    }
+
+    /// Connexion (ou déconnexion, `account` vide) d'un compte sur cet appareil : il passe sur son profil.
+    pub fn bind(&self, id: &str, account: &str, profile: &str) {
+        let _g = self.lock.lock().unwrap();
+        let mut list = self.list();
+        if let Some(d) = list.iter_mut().find(|d| d.id == id) {
+            d.account = account.into();
+            d.profile = profile.into();
+        }
+        self.save(&list);
+    }
+
+    /// Compte retiré ou suspendu : ses appareils sont déconnectés.
+    pub fn unbind_account(&self, account: &str) -> Vec<String> {
+        let _g = self.lock.lock().unwrap();
+        let mut list = self.list();
+        let mut ids = Vec::new();
+        for d in list.iter_mut().filter(|d| d.account == account) {
+            d.account.clear();
+            d.profile.clear();
+            ids.push(d.id.clone());
+        }
+        self.save(&list);
+        ids
     }
 
     pub fn revoke(&self, id: &str) -> Option<Device> {

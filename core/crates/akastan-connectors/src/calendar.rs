@@ -67,6 +67,8 @@ pub fn conflicts(events: &[CalEvent]) -> Vec<(&CalEvent, &CalEvent)> {
 pub enum Source {
     Ics(IcsSource),
     Mac(MacSource),
+    /// Agenda Google du compte relié par « Continuer avec Google ».
+    Google(crate::google::GoogleCalendar),
 }
 
 pub struct Calendar {
@@ -84,6 +86,7 @@ impl Calendar {
         match &self.source {
             Source::Ics(s) => s.events(start, end).await,
             Source::Mac(m) => m.events(start, end).await,
+            Source::Google(g) => g.events(start, end).await,
         }
     }
 

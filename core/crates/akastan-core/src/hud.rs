@@ -408,6 +408,8 @@ pub enum HudEvent {
     Demo,
     /// Ouvrir la fenêtre de réglages (géré par l'interface).
     OpenSettings,
+    /// Menu « Administration… » : Réglages, page Administration (comptes administrateurs).
+    OpenAdmin,
     SettingsSaved,
     /// La persistance apprise des cartes a changé : à garder dans les préférences locales.
     Linger(Linger),

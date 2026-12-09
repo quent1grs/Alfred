@@ -63,12 +63,13 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let talk = MenuItem::with_id("talk", "Parler à Alfred\t⌥Espace", true, None);
     let hush = MenuItem::with_id("hush", "Effacer le HUD", true, None);
     let settings = MenuItem::with_id("settings", "Réglages…", true, None);
+    let admin = MenuItem::with_id("admin", "Administration…", true, None);
     let demo = MenuItem::with_id("demo", "Démo du HUD", true, None);
     let quit = MenuItem::with_id("quit", "Quitter Akastan", true, None);
     let learn = MenuItem::with_id("learn", "Alfred apprend de vous…", false, None);
     LEARNING.with(|l| *l.borrow_mut() = Some(learn.clone()));
     let menu = Menu::new();
-    menu.append_items(&[&learn, &PredefinedMenuItem::separator(), &talk, &hush, &PredefinedMenuItem::separator(), &settings, &demo, &PredefinedMenuItem::separator(), &quit])
+    menu.append_items(&[&learn, &PredefinedMenuItem::separator(), &talk, &hush, &PredefinedMenuItem::separator(), &settings, &admin, &demo, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
 
     let tx = events.clone();
@@ -77,6 +78,7 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
             "talk" => HudEvent::Summon,
             "hush" => HudEvent::Hush,
             "settings" => HudEvent::OpenSettings,
+            "admin" => HudEvent::OpenAdmin,
             "demo" => HudEvent::Demo,
             "quit" => HudEvent::Quit,
             _ => return,

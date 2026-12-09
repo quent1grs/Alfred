@@ -110,9 +110,15 @@ fn documents_subdir(folder: &str) -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+/// Comment Gmail est ouvert : mot de passe d'application, ou jeton du compte Google relié.
+pub enum Auth {
+    Password(Secret),
+    Google(Arc<dyn crate::google::AccessToken>),
+}
+
 pub struct Gmail {
     address: String,
-    password: Secret,
+    auth: Auth,
     standard_senders: Vec<String>,
     folders: Mutex<Vec<(String, String)>>,
     unread: Mutex<Vec<Mail>>,
@@ -124,9 +130,13 @@ pub struct Gmail {
 
 impl Gmail {
     pub fn new(address: &str, password: Secret, standard_senders: Vec<String>) -> Arc<Self> {
+        Self::with_auth(address, Auth::Password(Secret::new(password.expose().replace(' ', ""))), standard_senders)
+    }
+
+    pub fn with_auth(address: &str, auth: Auth, standard_senders: Vec<String>) -> Arc<Self> {
         Arc::new(Self {
             address: address.trim().into(),
-            password: Secret::new(password.expose().replace(' ', "")),
+            auth,
             standard_senders: standard_senders.into_iter().map(|s| s.to_lowercase()).collect(),
             folders: Mutex::new(Vec::new()),
             unread: Mutex::new(Vec::new()),
@@ -137,7 +147,10 @@ impl Gmail {
 
     async fn open(&self) -> Result<Imap> {
         let mut c = Imap::connect(HOST, 993).await?;
-        c.login(&self.address, self.password.expose()).await?;
+        match &self.auth {
+            Auth::Password(p) => c.login(&self.address, p.expose()).await?,
+            Auth::Google(t) => c.login_xoauth2(&self.address, &t.token().await.map_err(Error::Denied)?).await?,
+        }
         let mut f = self.folders.lock().await;
         if f.is_empty() {
             *f = c.special_folders().await?;
@@ -453,12 +466,17 @@ impl Connector for Gmail {
             ActionSpec::new("gmail.send", "Envoyer un mail (toujours soumis à l'accord de Monsieur).", mail_params, move |p: Value| {
                 let g = e.clone();
                 async move {
-                    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor, transport::smtp::authentication::Credentials};
+                    use lettre::{AsyncSmtpTransport, AsyncTransport, Tokio1Executor, transport::smtp::authentication::{Credentials, Mechanism}};
                     let original = g.original(&p).await?;
                     let msg = g.build(&p, original.as_ref())?;
+                    let (secret, mechanisms) = match &g.auth {
+                        Auth::Password(pw) => (pw.expose().to_string(), vec![Mechanism::Plain, Mechanism::Login]),
+                        Auth::Google(t) => (t.token().await.map_err(Error::Denied)?, vec![Mechanism::Xoauth2]),
+                    };
                     let smtp = AsyncSmtpTransport::<Tokio1Executor>::relay("smtp.gmail.com")
                         .map_err(|e| Error::Remote(e.to_string()))?
-                        .credentials(Credentials::new(g.address.clone(), g.password.expose().to_string()))
+                        .credentials(Credentials::new(g.address.clone(), secret))
+                        .authentication(mechanisms)
                         .timeout(Some(Duration::from_secs(30)))
                         .build();
                     smtp.send(msg).await.map_err(|e| Error::Remote(e.to_string()))?; // Gmail range une copie dans « Envoyés »

@@ -136,18 +136,14 @@ pub type Pending<T> = Pin<Box<dyn Future<Output = Result<T, String>> + Send>>;
 /// Façon d'ouvrir le compte Akastan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignIn {
-    Apple,
     Google,
+    Discord,
 }
 
-/// Compte Akastan : sauvegarde des réglages seulement (jamais l'empreinte vocale).
+/// Compte Akastan, tenu par le noyau : chaque membre de la famille a le sien (et son propre Alfred).
 pub trait AccountService: Send + Sync {
-    /// Connexion par Apple ou Google (navigateur) ; renvoie l'adresse du compte.
+    /// Connexion par Google ou Discord (navigateur) ; renvoie l'adresse du compte.
     fn sign_in(&self, with: SignIn) -> Pending<String>;
-    /// Envoie un code à 6 chiffres à cette adresse (sans mot de passe).
-    fn send_code(&self, email: String) -> Pending<()>;
-    /// Vérifie le code reçu ; renvoie l'adresse du compte.
-    fn verify_code(&self, email: String, code: String) -> Pending<String>;
 }
 
 /// Résultat d'une phrase lue pour l'empreinte vocale.
@@ -215,16 +211,9 @@ fn later<T: Send + 'static>(ms: u64, f: impl FnOnce() -> Result<T, String> + Sen
 impl AccountService for Mock {
     fn sign_in(&self, with: SignIn) -> Pending<String> {
         later(1200, move || Ok(match with {
-            SignIn::Apple => "vous@icloud.com".into(),
             SignIn::Google => "vous@gmail.com".into(),
+            SignIn::Discord => "vous@discord.fr".into(),
         }))
-    }
-    fn send_code(&self, email: String) -> Pending<()> {
-        later(700, move || if email.contains('@') && email.contains('.') { Ok(()) } else { Err("Cette adresse ne semble pas complète.".into()) })
-    }
-    fn verify_code(&self, email: String, code: String) -> Pending<String> {
-        // maquette : tout code à 6 chiffres sauf 000000 est accepté
-        later(600, move || if code.len() == 6 && code.chars().all(|c| c.is_ascii_digit()) && code != "000000" { Ok(email) } else { Err("Ce code ne correspond pas. Vérifiez le dernier e-mail reçu.".into()) })
     }
 }
 

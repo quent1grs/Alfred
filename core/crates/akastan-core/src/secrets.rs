@@ -56,6 +56,8 @@ pub mod names {
     pub const VOICE_PASSPHRASE: &str = "voice_passphrase";
     pub const OVH_SIP_PASSWORD: &str = "ovh_sip_password";
     pub const GMAIL_APP_PASSWORD: &str = "gmail_app_password";
+    /// Jetons Google (Gmail et agenda) du profil, en JSON, accordés par « Continuer avec Google ».
+    pub const GOOGLE_OAUTH: &str = "google_oauth";
     pub const CALENDAR_ICS_URL: &str = "calendar_ics_url";
     pub const GITHUB_TOKEN: &str = "github_token";
     pub const GITHUB_WEBHOOK_SECRET: &str = "github_webhook_secret";
@@ -89,6 +91,7 @@ pub mod names {
         (VOICE_PASSPHRASE, "Phrase secrète de l'appel"),
         (OVH_SIP_PASSWORD, "Mot de passe de la ligne OVH"),
         (GMAIL_APP_PASSWORD, "Mot de passe d'application Gmail"),
+        (GOOGLE_OAUTH, "Accès Google (Gmail et agenda)"),
         (CALENDAR_ICS_URL, "Adresse iCal secrète"),
         (GITHUB_TOKEN, "Jeton GitHub"),
         (GITHUB_WEBHOOK_SECRET, "Secret des webhooks GitHub"),

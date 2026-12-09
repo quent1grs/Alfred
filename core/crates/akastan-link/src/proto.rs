@@ -17,6 +17,8 @@ pub const VERSION: u32 = 1;
 pub const ALPN: &[u8] = b"akastan/1";
 /// Port par défaut du noyau (UDP).
 pub const PORT: u16 = 47_470;
+/// Port du retour de connexion (Google, Discord) sur chaque appareil : `http://127.0.0.1:53682/callback`.
+pub const SSO_CALLBACK_PORT: u16 = 53_682;
 /// Taille maximale d'un message de contrôle.
 pub const MAX_MESSAGE: usize = 8 << 20;
 /// Échantillonnage de la voix d'Alfred.
@@ -91,6 +93,25 @@ pub enum Request {
     ForgetRule { text: String },
     /// Retirer une autonomie accordée à Alfred (il redemandera l'accord).
     RevokeAutonomy { action: String, person: String },
+    /// Fournisseurs de connexion réglés par l'administrateur.
+    SsoProviders,
+    /// Connexion par Google ou Discord : adresse à ouvrir dans le navigateur ; le retour arrive sur
+    /// `127.0.0.1:port` de cet appareil. `purpose` : « compte » (se connecter) ou « mail » (Gmail et agenda).
+    SsoStart { provider: String, port: u16, purpose: String },
+    /// Retour du navigateur (code d'autorisation).
+    SsoFinish { state: String, code: String },
+    /// Cet appareil se déconnecte du compte.
+    SignOut,
+    /// Administration (comptes admin seulement).
+    Accounts,
+    Invite { email: String },
+    Uninvite { email: String },
+    /// `role` : « admin » ou « membre » ; `active` : accepter (ou suspendre) un compte.
+    AccountUpdate { id: String, role: Option<String>, active: Option<bool> },
+    AccountRemove { id: String },
+    SsoConfig,
+    /// Identifiants OAuth d'un fournisseur ; `client_secret` absent : inchangé.
+    PutSsoConfig { provider: String, client_id: String, client_secret: Option<String> },
     /// Nouveau code d'appairage (pour ajouter un appareil).
     PairCode,
     Devices,
@@ -100,6 +121,8 @@ pub enum Request {
     Try { need: String },
     /// Fin de l'assistant de démarrage.
     Onboarded,
+    /// Accueil : retient ce numéro (format international) et y passe un court appel d'essai par la ligne OVH.
+    TestCall { number: String },
     /// Redémarrer le noyau (services modifiés) ; les appareils se reconnectent seuls.
     RestartCore,
     /// Rappels et alarmes à venir.
@@ -139,7 +162,18 @@ pub enum Request {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ToClient {
-    Welcome { version: u32, profile: String, nickname: String, onboarded: bool },
+    Welcome {
+        version: u32,
+        profile: String,
+        nickname: String,
+        onboarded: bool,
+        /// Compte connecté sur cet appareil (`None` : personne, ou noyau sans comptes).
+        #[serde(default)]
+        account: Option<AccountInfo>,
+        /// Le noyau a des comptes : sans compte connecté, l'appareil n'accède à aucun profil.
+        #[serde(default)]
+        accounts_required: bool,
+    },
     Paired { profile: String, nickname: String },
     Refused { reason: String },
     Hud(HudCommand),
@@ -162,6 +196,15 @@ pub enum ToClient {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
+    SsoProviders { google: bool, discord: bool },
+    SsoUrl { url: String, state: String },
+    /// Connexion faite. `status` « en_attente » : l'appareil attend l'accord de l'administrateur. `relink` : la
+    /// liaison va se rouvrir sur le profil du compte.
+    SignedIn { account: AccountInfo, relink: bool },
+    /// Droits Gmail et agenda accordés pour ce compte Google.
+    MailLinked { email: String },
+    Accounts { accounts: Vec<AccountInfo>, invited: Vec<String> },
+    SsoConfig { config: SsoConfigInfo },
     Done,
     MapKey { key: Option<String> },
     /// JSON de `akastan_voice::speaker::VoiceId`, `None` sans enrôlement.
@@ -238,6 +281,34 @@ pub struct ReminderInfo {
     pub text: String,
     pub daily: bool,
     pub active: bool,
+}
+
+/// Un compte Akastan (tenu par le noyau).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct AccountInfo {
+    pub id: String,
+    /// « google » ou « discord ».
+    pub provider: String,
+    pub email: String,
+    pub name: String,
+    /// « admin » ou « membre ».
+    pub role: String,
+    /// « actif », « en_attente » (accord de l'administrateur) ou « suspendu ».
+    pub status: String,
+    pub profile: String,
+    pub created_at: i64,
+    pub last_login: i64,
+}
+
+/// Réglages de connexion vus par l'administrateur (secrets jamais renvoyés).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct SsoConfigInfo {
+    pub google_client_id: String,
+    pub google_secret_set: bool,
+    pub discord_client_id: String,
+    pub discord_secret_set: bool,
+    /// Port du retour de connexion sur les appareils (à déclarer chez Discord).
+    pub callback_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

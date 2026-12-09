@@ -111,10 +111,7 @@ pub struct Welcome {
     backdrop: Option<std::sync::Arc<gpui_kit::RenderImage>>,
     _world_task: Option<Task<()>>,
     name: Entity<InputState>,
-    email: Entity<InputState>,
-    code: Entity<InputState>,
     phone: Entity<InputState>,
-    code_sent_to: Option<String>,
     mic: MicState,
     calib: Entity<VoiceCalibration>,
     busy: Option<&'static str>,
@@ -149,13 +146,11 @@ impl Welcome {
     fn new(services: Services, backend: Option<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profile = Profile::load();
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Votre prénom").default_value(profile.name.clone()));
-        let email = cx.new(|cx| InputState::new(window, cx).placeholder("vous@exemple.fr"));
-        let code = cx.new(|cx| InputState::new(window, cx).placeholder("123456"));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("06 12 34 56 78").default_value(profile.phone.as_deref().map(format_french).unwrap_or_default()));
         let calib = cx.new(|_| VoiceCalibration::new(services.clone()));
         let mut subs = Vec::new();
         // Entrée dans un champ vaut « Continuer »
-        for input in [&name, &email, &code, &phone] {
+        for input in [&name, &phone] {
             subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.primary(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -206,10 +201,7 @@ impl Welcome {
                 })
             }),
             name,
-            email,
-            code,
             phone,
-            code_sent_to: None,
             login: false,
             mic: MicState::Unknown,
             calib,
@@ -238,6 +230,11 @@ impl Welcome {
         self.opened = Instant::now();
         self.intro_done = false;
         cx.notify();
+    }
+
+    /// Le noyau a des comptes : il faut se connecter pour aller plus loin.
+    fn accounts_required(&self) -> bool {
+        self.backend.as_ref().is_some_and(|b| b.state.borrow().accounts_required)
     }
 
     fn screen(&self) -> Screen {
@@ -347,23 +344,9 @@ impl Welcome {
                 if self.profile.account.is_some() {
                     return if self.login { self.discover(cx) } else { self.next(window, cx) };
                 }
-                match self.code_sent_to.clone() {
-                    None => {
-                        let email = self.email.read(cx).value().trim().to_string();
-                        let f = self.services.account.send_code(email.clone());
-                        self.run("send", f, cx, move |w, r, window, cx| match r {
-                            Ok(()) => {
-                                w.code_sent_to = Some(email);
-                                w.code.read(cx).focus_handle(cx).focus(window, cx);
-                            }
-                            Err(e) => w.message = Some((e, true)),
-                        });
-                    }
-                    Some(to) => {
-                        let code: String = self.code.read(cx).value().chars().filter(char::is_ascii_digit).collect();
-                        let f = self.services.account.verify_code(to, code);
-                        self.run("verify", f, cx, Self::signed_in);
-                    }
+                // sans compte : facultatif tant que le noyau n'en exige pas (premier Mac, avant tout réglage)
+                if !self.accounts_required() {
+                    self.next(window, cx);
                 }
             }
             Screen::Mic => match self.mic {
@@ -396,7 +379,7 @@ impl Welcome {
                     Ok(()) => {
                         w.profile.phone = Some(n);
                         w.profile.phone_verified = true;
-                        w.message = Some(("✓ Appel reçu : votre numéro est vérifié.".into(), false));
+                        w.message = Some(("✓ Je vous appelle : décrochez, c'est un court message d'essai.".into(), false));
                     }
                     Err(e) => w.message = Some((e, true)),
                 });
@@ -410,7 +393,6 @@ impl Welcome {
         match r {
             Ok(addr) => {
                 self.profile.account = Some(addr);
-                self.code_sent_to = None;
                 // compte existant : pas de questions, la sortie animée tout de suite
                 if self.login {
                     return self.discover(cx);
@@ -589,31 +571,32 @@ impl Welcome {
             }
             Screen::Account => {
                 let mut c = if self.login {
-                    col().child(head("Content de vous revoir", "Connectez-vous à votre compte Akastan : vos réglages vous suivent."))
+                    col().child(head("Content de vous revoir", "Connectez-vous à votre compte Akastan : votre Alfred vous attend sur le noyau."))
                 } else {
-                    col().child(head("Gardez vos réglages en sécurité", "Un compte Akastan, facultatif. Votre voix, elle, ne quitte jamais ce Mac."))
+                    col().child(head("Votre compte Akastan", "Chacun de la famille a le sien, et son propre Alfred. Votre voix, elle, ne quitte jamais ce Mac."))
                 };
                 if let Some(a) = &self.profile.account {
                     c = c.child(text(format!("✓ Connecté : {a}"), BODY, p.success));
-                } else if let Some(to) = &self.code_sent_to {
-                    c = c.child(body(format!("Saisissez le code à 6 chiffres envoyé à {to}."), p)).child(field(&self.code, true, p));
                 } else {
-                    for (id, label, with, icon) in [("ob-apple", "Continuer avec Apple", SignIn::Apple, None), ("ob-google", "Continuer avec Google", SignIn::Google, Some(Brand::Google))] {
+                    for (id, label, with, icon) in [("ob-google", "Continuer avec Google", SignIn::Google, Brand::Google), ("ob-discord", "Continuer avec Discord", SignIn::Discord, Brand::Discord)] {
                         let running = busy == Some(id);
                         c = c.child(
-                            secondary_button(id, if running { "Connexion…" } else { label }, p)
+                            secondary_button(id, if running { "Connexion dans le navigateur…" } else { label }, p)
                                 .w_full()
                                 .gap(px(S2))
-                                .when_some(icon, |d, b| d.child(brand_icon(b, 18.0)))
+                                .child(brand_icon(icon, 18.0))
                                 .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                                    if w.busy.is_some() {
+                                        return;
+                                    }
                                     let f = w.services.account.sign_in(with);
                                     w.run(id, f, cx, Self::signed_in);
                                 })),
                         );
                     }
-                    c = c
-                        .child(div().flex().items_center().gap(px(S3)).child(div().flex_1().h(px(HAIRLINE)).bg(p.line)).child(caption("ou avec votre e-mail", p)).child(div().flex_1().h(px(HAIRLINE)).bg(p.line)))
-                        .child(field(&self.email, false, p));
+                    if !self.accounts_required() {
+                        c = c.child(caption("Le premier compte devient administrateur du noyau.", p));
+                    }
                 }
                 c.into_any_element()
             }
@@ -708,8 +691,6 @@ impl Welcome {
             return (
                 match b {
                     "call" => "Appel en cours…",
-                    "send" => "Envoi…",
-                    "verify" => "Vérification…",
                     _ => "Un instant…",
                 },
                 false,
@@ -720,8 +701,8 @@ impl Welcome {
             Screen::Name => ("Continuer", !self.name.read(cx).value().trim().is_empty()),
             Screen::Address => ("Continuer", self.profile.address.is_some()),
             Screen::Account if self.profile.account.is_some() => ("Continuer", true),
-            Screen::Account if self.code_sent_to.is_some() => ("Valider le code", self.code.read(cx).value().chars().filter(char::is_ascii_digit).count() == 6),
-            Screen::Account => ("Recevoir un code", self.email.read(cx).value().contains('@')),
+            Screen::Account if self.accounts_required() => ("Connectez-vous pour continuer", false),
+            Screen::Account => ("Plus tard", true),
             Screen::Mic => match self.mic {
                 MicState::Granted => ("Continuer", true),
                 MicState::Asking => ("Continuer", true),

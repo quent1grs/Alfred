@@ -250,11 +250,13 @@ impl Device {
             return;
         }
         match transport::recv::<ToClient>(&mut recv).await {
-            Ok(Some(ToClient::Welcome { nickname, onboarded, .. })) => {
+            Ok(Some(ToClient::Welcome { nickname, onboarded, account, accounts_required, .. })) => {
                 self.set_state(|s| {
                     s.connected = true;
                     s.nickname = nickname;
                     s.onboarded = onboarded;
+                    s.account = account;
+                    s.accounts_required = accounts_required;
                     s.problem.clear();
                 });
             }

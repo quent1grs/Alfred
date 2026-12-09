@@ -22,6 +22,7 @@ mod fx;
 pub mod design;
 pub mod gallery;
 pub mod services;
+mod live;
 pub mod voice_calib;
 pub mod mic_modes;
 pub(crate) mod enroll;
@@ -57,6 +58,10 @@ pub struct LinkState {
     pub onboarded: bool,
     /// Dernier refus ou erreur de liaison.
     pub problem: String,
+    /// Compte Akastan connecté sur cet appareil.
+    pub account: Option<akastan_link::proto::AccountInfo>,
+    /// Le noyau a des comptes : sans compte connecté (et actif), rien d'autre ne marche.
+    pub accounts_required: bool,
 }
 
 /// Demande d'appairage venue de l'assistant.
@@ -337,7 +342,7 @@ impl Ui {
             }
         // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
         self.wizard = if !services::Profile::load().done {
-            welcome::open(services::Services { voice: std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone())), ..services::Services::mock() }, Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
+            welcome::open(live::Live::services(self.remote.clone(), std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone()))), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
         } else if !self.state.borrow().paired {
             onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx)
         } else {
@@ -524,6 +529,10 @@ pub fn run(cfg: UiConfig) {
                     ui_ev.update(cx, |ui, cx| match &ev {
                         HudEvent::OpenSettings => {
                             ui.open_settings(cx);
+                            false
+                        }
+                        HudEvent::OpenAdmin => {
+                            ui.apply(HudCommand::OpenSettingsAt { page: "administration".into(), focus: String::new() }, cx);
                             false
                         }
                         HudEvent::Demo => {

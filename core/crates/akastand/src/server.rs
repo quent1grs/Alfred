@@ -9,6 +9,7 @@ use akastan_link::proto::{ProfileChoice, Request, Response, ToClient, ToCore, VE
 use akastan_link::transport::{self, Identity};
 use tokio::sync::{Mutex, mpsc};
 
+use crate::accounts::{ACTIVE, Accounts, Outcome};
 use crate::devices::{Device, Devices};
 use crate::hub::Hub;
 use crate::remote_home::Out;
@@ -17,16 +18,18 @@ pub struct Core {
     pub layout: Layout,
     pub identity: Identity,
     pub devices: Devices,
+    pub accounts: Accounts,
+    sso: crate::sso::Flows,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
     /// Demande de redémarrage (réglages des services) : traitée par `main`.
-    pub restart: tokio::sync::Notify,
+    pub restart: Arc<tokio::sync::Notify>,
 }
 
 impl Core {
     pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
         let dir = layout.core_dir();
         let identity = Identity::load_or_create(&dir, "core")?;
-        Ok(Arc::new(Self { devices: Devices::new(&dir), identity, layout, hubs: Mutex::new(HashMap::new()), restart: tokio::sync::Notify::new() }))
+        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
     }
 
     /// Le profil en marche (démarré à la première demande).
@@ -90,15 +93,22 @@ impl Core {
                     tracing::warn!("appairage refusé : code faux ou expiré");
                     return refuse(&mut send, "Code faux ou expiré : demandez-en un nouveau au noyau.".into()).await;
                 }
-                let profile_id = match profile {
-                    ProfileChoice::Existing { id } if self.layout.get(&id).ok().flatten().is_some() => id,
-                    ProfileChoice::Existing { .. } => return refuse(&mut send, "Profil inconnu.".into()).await,
-                    ProfileChoice::New { nickname } => match self.layout.create(&nickname) {
-                        Ok(p) => p.id,
-                        Err(e) => return refuse(&mut send, e.to_string()).await,
-                    },
+                // noyau à comptes : l'appareil n'a accès à aucun profil avant la connexion de quelqu'un
+                let profile_id = if self.accounts.any() {
+                    String::new()
+                } else {
+                    match profile {
+                        ProfileChoice::Existing { id } if self.layout.get(&id).ok().flatten().is_some() => id,
+                        ProfileChoice::Existing { .. } => return refuse(&mut send, "Profil inconnu.".into()).await,
+                        ProfileChoice::New { nickname } => match self.layout.create(&nickname) {
+                            Ok(p) => p.id,
+                            Err(e) => return refuse(&mut send, e.to_string()).await,
+                        },
+                    }
                 };
-                if let Err(e) = self.hub(&profile_id).await {
+                if !profile_id.is_empty()
+                    && let Err(e) = self.hub(&profile_id).await
+                {
                     return refuse(&mut send, format!("profil indisponible : {e}")).await;
                 }
                 let d = self.devices.add(&device, &platform, &fp, &profile_id);
@@ -118,6 +128,26 @@ impl Core {
                 device.name = name;
                 device.platform = platform;
                 self.devices.seen(&device.id);
+                let required = self.accounts.any();
+                let account = Some(device.account.as_str()).filter(|a| !a.is_empty()).and_then(|a| self.accounts.get(a));
+                if required {
+                    match account.as_ref().filter(|a| a.status == ACTIVE) {
+                        Some(a) => {
+                            if device.profile != a.profile {
+                                self.devices.bind(&device.id, &a.id, &a.profile);
+                                device.profile = a.profile.clone();
+                            }
+                        }
+                        None => {
+                            // personne de connecté (ou compte en attente) : seulement la connexion au compte
+                            let welcome = ToClient::Welcome { version: VERSION, profile: String::new(), nickname: String::new(), onboarded: false, account: account.map(|a| a.info()), accounts_required: true };
+                            if transport::send(&mut send, &welcome).await.is_ok() {
+                                self.lobby(conn, send, recv, device).await;
+                            }
+                            return;
+                        }
+                    }
+                }
                 let hub = match self.hub(&device.profile).await {
                     Ok(h) => h,
                     Err(e) => return refuse(&mut send, format!("profil indisponible : {e}")).await,
@@ -128,6 +158,8 @@ impl Core {
                     profile: device.profile.clone(),
                     nickname: info.as_ref().map(|p| p.nickname.clone()).unwrap_or_default(),
                     onboarded: info.is_some_and(|p| p.onboarded),
+                    account: account.map(|a| a.info()),
+                    accounts_required: required,
                 };
                 if transport::send(&mut send, &welcome).await.is_err() {
                     return;
@@ -176,10 +208,18 @@ impl Core {
                 ToCore::Learned { steps } => crate::learn::received(steps),
                 ToCore::Acted { id, result } => crate::screen::screen_reply(id, result),
                 ToCore::Request { id, req } => {
-                    let (me, hub, device, tx) = (self.clone(), hub.clone(), device.clone(), tx.clone());
+                    let (me, hub, device, tx, conn) = (self.clone(), hub.clone(), device.clone(), tx.clone(), conn.clone());
                     tokio::spawn(async move {
-                        let result = me.request(&hub, &device, req).await;
+                        let (result, relink) = match me.account_request(&device, req).await {
+                            Ok(done) => done,
+                            Err(req) => (me.request(&hub, &device, req).await, false),
+                        };
                         let _ = tx.send(Out::Control(ToClient::Reply { id, result }));
+                        if relink {
+                            // le compte a changé : la liaison se rouvre sur le bon profil
+                            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                            conn.close(0u32.into(), b"compte");
+                        }
                     });
                 }
                 ToCore::Hello { .. } | ToCore::Pair { .. } => {}
@@ -188,6 +228,175 @@ impl Core {
         tracing::info!(appareil = %device.name, raison = ?conn.close_reason(), "fin de liaison");
         hub.detach(&device.id, &conn);
         writer.abort();
+    }
+
+    /// Appareil sans compte connecté : seules la connexion et, sur un noyau neuf, son réglage sont permis.
+    async fn lobby(self: Arc<Self>, conn: transport::Connection, mut send: transport::SendStream, mut recv: transport::RecvStream, device: Device) {
+        while let Ok(Some(msg)) = transport::recv::<ToCore>(&mut recv).await {
+            let ToCore::Request { id, req } = msg else { continue };
+            let (result, relink) = match self.account_request(&device, req).await {
+                Ok(done) => done,
+                Err(_) => (Err("Connectez-vous d'abord à votre compte Akastan.".into()), false),
+            };
+            if transport::send(&mut send, &ToClient::Reply { id, result }).await.is_err() {
+                break;
+            }
+            if relink {
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                conn.close(0u32.into(), b"compte");
+                break;
+            }
+        }
+    }
+
+    /// Administrateur : compte admin actif, ou n'importe quel appareil appairé tant que le noyau n'a aucun compte
+    /// (premier réglage, avant la première connexion).
+    fn is_admin(&self, device: &Device) -> bool {
+        !self.accounts.any() || self.accounts.get(&device.account).is_some_and(|a| a.is_admin())
+    }
+
+    async fn kick_everywhere(&self, ids: &[String]) {
+        for h in self.hubs.lock().await.values() {
+            for id in ids {
+                h.kick(id);
+            }
+        }
+    }
+
+    fn restart_soon(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let n = self.restart.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            n.notify_one();
+        }
+    }
+
+    fn new_profile(&self, nickname: &str) -> Result<String, String> {
+        let nick: String = nickname.trim().chars().take(40).collect();
+        self.layout.create(if nick.is_empty() { "Membre" } else { &nick }).map(|p| p.id).map_err(|e| e.to_string())
+    }
+
+    /// Comptes et connexion ; rend la requête si elle n'en est pas. Le booléen : la liaison doit se rouvrir.
+    async fn account_request(&self, device: &Device, req: Request) -> Result<(Result<Response, String>, bool), Request> {
+        let admin = |r: Result<Response, String>| if self.is_admin(device) { r } else { Err("Réservé à l'administrateur.".into()) };
+        Ok(match req {
+            Request::SsoProviders => {
+                let c = self.accounts.sso();
+                (Ok(Response::SsoProviders { google: c.client("google").is_some(), discord: c.client("discord").is_some() }), false)
+            }
+            Request::SsoStart { provider, port, purpose } => {
+                let r = (|| {
+                    let c = self.accounts.sso();
+                    let client = c.client(&provider).ok_or("Connexion non réglée sur le noyau : l'administrateur doit l'ouvrir (Administration → Connexion).")?;
+                    let (purpose, hint) = if purpose == "mail" {
+                        let a = self.accounts.get(&device.account).filter(|a| a.status == ACTIVE);
+                        // noyau sans comptes : l'appareil relie la boîte de son profil
+                        if a.is_none() && self.accounts.any() {
+                            return Err("Connectez-vous d'abord à votre compte.".to_string());
+                        }
+                        (crate::sso::Purpose::Mail, a.filter(|a| a.provider == "google").map(|a| a.email).unwrap_or_default())
+                    } else {
+                        (crate::sso::Purpose::SignIn, String::new())
+                    };
+                    let (url, state) = self.sso.start(&provider, client, purpose, &device.id, port, &hint)?;
+                    Ok(Response::SsoUrl { url, state })
+                })();
+                (r, false)
+            }
+            Request::SsoFinish { state, code } => match self.sso_finish(device, &state, &code).await {
+                Ok((resp, relink)) => (Ok(resp), relink),
+                Err(e) => (Err(e), false),
+            },
+            Request::SignOut => {
+                if device.account.is_empty() {
+                    (Ok(Response::Done), false)
+                } else {
+                    self.devices.bind(&device.id, "", "");
+                    tracing::info!(appareil = %device.name, "compte déconnecté de l'appareil");
+                    (Ok(Response::Done), true)
+                }
+            }
+            Request::Accounts => (admin(Ok(Response::Accounts { accounts: self.accounts.list().iter().map(|a| a.info()).collect(), invited: self.accounts.invited() })), false),
+            Request::Invite { email } => (admin(self.accounts.invite(&email).map(|_| Response::Done)), false),
+            Request::Uninvite { email } => {
+                let r = admin(Ok(Response::Done));
+                if r.is_ok() {
+                    self.accounts.uninvite(&email);
+                }
+                (r, false)
+            }
+            Request::AccountUpdate { id, role, active } => {
+                if !self.is_admin(device) {
+                    return Ok((Err("Réservé à l'administrateur.".into()), false));
+                }
+                let r = self.accounts.update(&id, role.as_deref(), active, |n| self.new_profile(n));
+                if let Ok(a) = &r {
+                    if a.status != ACTIVE {
+                        let ids = self.devices.unbind_account(&a.id);
+                        self.kick_everywhere(&ids).await;
+                    } else if !a.profile.is_empty()
+                        && let Err(e) = self.hub(&a.profile).await
+                    {
+                        tracing::warn!(erreur = %e, "profil du compte accepté");
+                    }
+                }
+                // un appareil en attente de ce compte se rouvre sur son profil à sa prochaine liaison
+                (r.map(|_| Response::Done), false)
+            }
+            Request::AccountRemove { id } => {
+                if !self.is_admin(device) {
+                    return Ok((Err("Réservé à l'administrateur.".into()), false));
+                }
+                let r = self.accounts.remove(&id);
+                if r.is_ok() {
+                    let ids = self.devices.unbind_account(&id);
+                    self.kick_everywhere(&ids).await;
+                }
+                (r.map(|_| Response::Done), false)
+            }
+            Request::SsoConfig => (admin(Ok(Response::SsoConfig { config: self.accounts.sso().info() })), false),
+            Request::PutSsoConfig { provider, client_id, client_secret } => {
+                if !self.is_admin(device) {
+                    return Ok((Err("Réservé à l'administrateur.".into()), false));
+                }
+                (self.accounts.put_sso(&provider, &client_id, client_secret.as_deref()).map(|_| Response::Done), false)
+            }
+            other => return Err(other),
+        })
+    }
+
+    /// Retour du navigateur : connexion au compte, ou droits Gmail et agenda pour le profil de l'appareil.
+    async fn sso_finish(&self, device: &Device, state: &str, code: &str) -> Result<(Response, bool), String> {
+        let flow = self.sso.take(state, &device.id)?;
+        let c = self.accounts.sso();
+        let client = c.client(&flow.provider).ok_or("connexion non réglée")?;
+        let (who, tokens) = crate::sso::finish(&flow, client, code).await?;
+        if let Some(tk) = tokens {
+            if device.profile.is_empty() {
+                return Err("Connectez-vous d'abord à votre compte.".into());
+            }
+            let hub = self.hub(&device.profile).await.map_err(|e| e.to_string())?;
+            let e = &hub.engine;
+            e.vault.set(akastan_core::secrets::names::GOOGLE_OAUTH, &serde_json::to_string(&tk).map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+            e.edit_settings(|s| s.mail.gmail_address = tk.email.clone()).await?;
+            tracing::info!(profil = %device.profile, "Gmail et agenda reliés par Google : redémarrage du noyau");
+            // les services se construisent au démarrage : redémarrage, la réponse partie (l'appareil se reconnecte)
+            let me = self.restart_soon();
+            tokio::spawn(me);
+            return Ok((Response::MailLinked { email: tk.email }, false));
+        }
+        let outcome = self.accounts.sign_in(&who, |n| self.new_profile(n))?;
+        let (a, profile) = match &outcome {
+            Outcome::Active(a) => (a.clone(), a.profile.clone()),
+            Outcome::Waiting(a) => (a.clone(), String::new()),
+        };
+        if !profile.is_empty() {
+            self.hub(&profile).await.map_err(|e| e.to_string())?;
+        }
+        let relink = device.account != a.id || device.profile != profile;
+        self.devices.bind(&device.id, &a.id, &profile);
+        tracing::info!(compte = %a.email, fournisseur = %a.provider, etat = %a.status, appareil = %device.name, "connexion au compte");
+        Ok((Response::SignedIn { account: a.info(), relink }, relink))
     }
 
     async fn request(&self, hub: &Arc<Hub>, device: &Device, req: Request) -> Result<Response, String> {
@@ -279,6 +488,8 @@ impl Core {
                 tokio::task::spawn_blocking(move || j.clear_now()).await.map_err(|x| err(&x))?.map_err(|x| err(&x))?;
                 Response::Done
             }
+            // traitées par `account_request` avant d'arriver ici
+            Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } => return Err("requête de compte inattendue".into()),
             Request::PairCode => {
                 let (code, invitation) = self.new_pairing();
                 Response::PairCode { code, invitation, expires_in_secs: 600 }
@@ -346,6 +557,25 @@ impl Core {
             Request::RestartCore => {
                 tracing::info!(appareil = %device.name, "redémarrage du noyau demandé");
                 self.restart.notify_one();
+                Response::Done
+            }
+            Request::TestCall { number } => {
+                let n: String = number.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+                if !n.starts_with('+') || n.len() < 11 {
+                    return Err("Ce numéro semble incomplet.".into());
+                }
+                e.edit_settings(|s| s.phone.mobile_to = n.clone()).await?;
+                if !e.phone.lines().await.iter().any(|l| l.name == "ovh") {
+                    return Err("Le noyau n'a pas encore de ligne téléphonique : l'administrateur la règle dans Réglages → Téléphone. Le numéro est gardé.".into());
+                }
+                tracing::info!(appareil = %device.name, "appel d'essai de l'accueil");
+                let phone = e.phone.clone();
+                tokio::spawn(async move {
+                    let mut a = akastan_core::domain::Alert::new("essai-accueil", akastan_core::domain::Level::Urgent, "accueil", "Appel d'essai", "Bonjour, c'est Alfred. Ceci est un appel d'essai : votre numéro fonctionne. À bientôt.");
+                    a.reason = "appel d'essai".into();
+                    a.public_title = Some("un appel d'essai".into());
+                    phone.alert_on(a, Some("ovh")).await;
+                });
                 Response::Done
             }
             Request::Onboarded => {

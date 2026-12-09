@@ -122,6 +122,25 @@ impl Imap {
         self.collect(&tag).await.map(|_| ()).map_err(|_| Error::Denied("identifiants Gmail refusés".into()))
     }
 
+    /// Connexion par jeton Google (SASL XOAUTH2, en une ligne : Gmail accepte la réponse initiale).
+    pub async fn login_xoauth2(&mut self, user: &str, token: &str) -> Result<()> {
+        use base64::Engine as _;
+        let tag = self.next_tag();
+        let sasl = base64::engine::general_purpose::STANDARD.encode(crate::google::xoauth2(user, token));
+        self.send(format!("{tag} AUTHENTICATE XOAUTH2 {sasl}\r\n").as_bytes()).await?;
+        // refus : Gmail envoie d'abord un défi (« + … ») ; une ligne vide le clôt avant la réponse finale
+        loop {
+            let r = self.read_response().await?;
+            if r.line.starts_with('+') {
+                self.send(b"\r\n").await?;
+                continue;
+            }
+            if let Some(rest) = r.line.strip_prefix(tag.as_str()) {
+                return if rest.trim_start().starts_with("OK") { Ok(()) } else { Err(Error::Denied("accès Gmail refusé : reliez Gmail de nouveau (Réglages → E-mails et agenda)".into())) };
+            }
+        }
+    }
+
     /// Dossiers spéciaux (`\All`, `\Drafts`…) → nom, indépendamment de la langue du compte.
     pub async fn special_folders(&mut self) -> Result<Vec<(String, String)>> {
         let mut out = Vec::new();
