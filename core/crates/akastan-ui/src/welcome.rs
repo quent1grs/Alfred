@@ -115,7 +115,7 @@ pub struct Welcome {
     /// Fond du parcours : le monde d'Alfred révélé par l'ouverture (gardé ensuite, ~1,5 Mo).
     /// Eau de la bienvenue (Metal, fenêtre fille sous l'accueil) ; essayée une fois, à la première image.
     #[cfg(target_os = "macos")]
-    water: Option<crate::water_metal::WaterSurface>,
+    water: std::rc::Rc<std::cell::RefCell<Option<crate::water_metal::WaterSurface>>>,
     water_tried: bool,
     /// Image fixe déjà rendue (« Réduire les animations ») : plus rien à dessiner ensuite.
     water_still_done: bool,
@@ -282,7 +282,7 @@ impl Welcome {
             appeared: [Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now); 5],
             focus,
             #[cfg(target_os = "macos")]
-            water: None,
+            water: Default::default(),
             water_tried: false,
             water_still_done: false,
             trail: Vec::new(),
@@ -298,22 +298,18 @@ impl Welcome {
     }
 
     /// Eau de la bienvenue : une image par image de GPUI tant que la bienvenue est visible ; cachée ailleurs et
-    /// pendant la sortie. « Réduire les animations » : une seule image fixe.
+    /// pendant la sortie. « Réduire les animations » : une seule image fixe. Le travail AppKit et Metal se fait dans
+    /// une tâche du fil principal, hors du rendu : AppKit y rappelle GPUI (redimensionnement), ce qui serait refusé
+    /// pendant le rendu et figerait la fenêtre.
     #[allow(unused_variables)]
-    fn draw_water(&mut self, scene_o: f32, exiting: bool, reduce: bool, vw: f32, vh: f32, window: &mut Window) {
+    fn draw_water(&mut self, scene_o: f32, exiting: bool, reduce: bool, (vw, vh): (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         {
             let show = scene_o > 0.01 && !exiting;
-            if show && self.water.is_none() && !self.water_tried {
-                self.water_tried = true;
-                match crate::water_metal::WaterSurface::attach(window) {
-                    Ok(w) => self.water = Some(w),
-                    Err(e) => eprintln!("akastan : eau de la bienvenue indisponible : {e}"),
-                }
+            if !show && self.water.borrow().is_none() {
+                return;
             }
-            let Some(water) = self.water.as_mut() else { return };
-            water.set_visible(show);
-            if !show || (reduce && self.water_still_done) {
+            if show && reduce && self.water_still_done {
                 return;
             }
             let t = self.opened.elapsed().as_secs_f32();
@@ -328,12 +324,40 @@ impl Welcome {
                     u.trail[k] = [x / vw.max(1.0), y / vh.max(1.0), age, 1.0];
                 }
             }
-            water.draw(u);
-            if reduce {
-                self.water_still_done = true;
+            let parent = if show && self.water.borrow().is_none() && !self.water_tried {
+                self.water_tried = true;
+                crate::water_metal::WaterSurface::parent_of(window)
             } else {
-                window.request_animation_frame();
+                None
+            };
+            let water = self.water.clone();
+            cx.foreground_executor()
+                .spawn(async move {
+                    if let Some(parent) = parent {
+                        match crate::water_metal::WaterSurface::attach(parent) {
+                            Ok(w) => *water.borrow_mut() = Some(w),
+                            Err(e) => eprintln!("akastan : eau de la bienvenue indisponible : {e}"),
+                        }
+                    }
+                    if let Some(w) = water.borrow_mut().as_mut() {
+                        w.set_visible(show);
+                        if show {
+                            w.draw(u);
+                        }
+                    }
+                })
+                .detach();
+            if show {
+                if reduce {
+                    self.water_still_done = true;
+                } else {
+                    window.request_animation_frame();
+                }
             }
+        }
+        #[cfg(not(target_os = "macos"))]
+        if scene_o > 0.01 && !exiting && !reduce {
+            window.request_animation_frame();
         }
     }
 
@@ -1565,7 +1589,7 @@ impl Render for Welcome {
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let ambience = div().absolute().inset_0().opacity(vanish * (1.0 - scene_o)).child(self.ambience.clone());
-        self.draw_water(scene_o, exiting, reduce, vw, vh, window);
+        self.draw_water(scene_o, exiting, reduce, (vw, vh), window, cx);
 
         // ---------------------------------------------------------- accueil plein écran (écran 0)
         let scene = (scene_o > 0.01).then(|| {
@@ -1913,7 +1937,19 @@ pub fn open(services: Services, backend: Option<Backend>, reconnect: bool, cx: &
         cx.new(|cx| Welcome::new(services, backend, reconnect, window, cx))
     })
     .ok()
-    .map(|(h, _)| h)
+    .map(|(h, _)| {
+        // le Root de gpui-kit peint le fond du thème (opaque) sous tout : transparent ici, pour laisser voir l'eau
+        // (fenêtre Metal dessous) et le bureau à la sortie
+        let _ = h.update(cx, |root, _, cx| {
+            if let Ok(root) = root.downcast::<gpui_kit::base::Root>() {
+                root.update(cx, |r, cx| {
+                    r.style().background = Some(gpui_kit::transparent_black().into());
+                    cx.notify();
+                });
+            }
+        });
+        h
+    })
 }
 
 /// Aperçu seul (`akastan --onboarding`) : maquettes, sans noyau. `AKASTAN_CLIENT_DIR` isole le profil d'essai.

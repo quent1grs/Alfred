@@ -53,14 +53,19 @@ pub struct WaterSurface {
 }
 
 impl WaterSurface {
-    /// Fenêtre fille sous la fenêtre GPUI `window`, avec sa couche Metal et le shader compilé (~50 ms, une fois).
-    pub fn attach(window: &Window) -> Result<Self, String> {
-        let mtm = MainThreadMarker::new().ok_or("hors du fil principal")?;
-        let handle = HasWindowHandle::window_handle(window).map_err(|e| e.to_string())?;
-        let RawWindowHandle::AppKit(h) = handle.as_raw() else { return Err("fenêtre non AppKit".into()) };
+    /// La fenêtre AppKit d'une fenêtre GPUI (lecture seule : sans effet sur AppKit, sûre pendant le rendu).
+    pub fn parent_of(window: &Window) -> Option<Retained<NSWindow>> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(h) = handle.as_raw() else { return None };
         // SAFETY : fenêtre GPUI vivante, fil principal.
         let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
-        let parent = view.window().ok_or("fenêtre absente")?;
+        view.window()
+    }
+
+    /// Fenêtre fille sous `parent`, avec sa couche Metal et le shader compilé (~50 ms, une fois). À appeler hors
+    /// du rendu GPUI : AppKit rappelle GPUI pendant ces opérations.
+    pub fn attach(parent: Retained<NSWindow>) -> Result<Self, String> {
+        let mtm = MainThreadMarker::new().ok_or("hors du fil principal")?;
 
         let device = MTLCreateSystemDefaultDevice().ok_or("pas de carte graphique Metal")?;
         let library = device.newLibraryWithSource_options_error(&NSString::from_str(SHADER), None).map_err(|e| format!("shader de l'eau : {}", e.localizedDescription()))?;
@@ -173,5 +178,52 @@ mod tests {
         for f in ["water_vertex", "water_fragment"] {
             assert!(library.newFunctionWithName(&NSString::from_str(f)).is_some(), "{f}");
         }
+    }
+}
+
+#[cfg(test)]
+mod render_check {
+    use super::*;
+    use objc2_metal::{MTLBuffer, MTLResourceOptions, MTLBlitCommandEncoder, MTLTextureDescriptor, MTLTextureUsage, MTLOrigin, MTLSize};
+
+    /// Rend une image 64×64 hors écran et vérifie qu'elle n'est pas noire.
+    #[test]
+    fn shader_draws_something() {
+        let Some(device) = MTLCreateSystemDefaultDevice() else { return };
+        let library = device.newLibraryWithSource_options_error(&NSString::from_str(SHADER), None).unwrap();
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(&library.newFunctionWithName(&NSString::from_str("water_vertex")).unwrap()));
+        desc.setFragmentFunction(Some(&library.newFunctionWithName(&NSString::from_str("water_fragment")).unwrap()));
+        unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        let pipeline = device.newRenderPipelineStateWithDescriptor_error(&desc).unwrap();
+        let td = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, 64, 64, false) };
+        td.setUsage(MTLTextureUsage::RenderTarget);
+        let tex = device.newTextureWithDescriptor(&td).unwrap();
+        let out = device.newBufferWithLength_options(64 * 64 * 4, MTLResourceOptions::StorageModeShared).unwrap();
+        let queue = device.newCommandQueue().unwrap();
+        let buffer = queue.commandBuffer().unwrap();
+        let pass = MTLRenderPassDescriptor::new();
+        let att = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        att.setTexture(Some(&tex));
+        att.setLoadAction(MTLLoadAction::Clear);
+        att.setStoreAction(MTLStoreAction::Store);
+        let enc = buffer.renderCommandEncoderWithDescriptor(&pass).unwrap();
+        enc.setRenderPipelineState(&pipeline);
+        let u = Uniforms { res: [64.0, 64.0], time: 3.0, drop: 1.0, ..Default::default() };
+        unsafe {
+            enc.setFragmentBytes_length_atIndex(NonNull::from(&u).cast(), std::mem::size_of::<Uniforms>(), 0);
+            enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        enc.endEncoding();
+        let blit = buffer.blitCommandEncoder().unwrap();
+        unsafe { blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(&tex, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 }, MTLSize { width: 64, height: 64, depth: 1 }, &out, 0, 256, 64 * 256) };
+        blit.endEncoding();
+        buffer.commit();
+        buffer.waitUntilCompleted();
+        let px = unsafe { std::slice::from_raw_parts(out.contents().as_ptr() as *const u8, 64 * 64 * 4) };
+        let centre = &px[(32 * 64 + 32) * 4..][..4];
+        let sum: u64 = px.iter().map(|&b| b as u64).sum();
+        eprintln!("centre BGRA {centre:?}, moyenne {}", sum / (64 * 64 * 4));
+        assert!(sum / (64 * 64 * 3) > 5, "image noire");
     }
 }
