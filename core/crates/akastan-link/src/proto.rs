@@ -112,6 +112,8 @@ pub enum Request {
     SsoConfig,
     /// Identifiants OAuth d'un fournisseur ; `client_secret` absent : inchangé.
     PutSsoConfig { provider: String, client_id: String, client_secret: Option<String> },
+    /// Règle d'inscription : ouverte à tous, domaines d'entreprise admis sans accord.
+    PutSignup { public_signup: bool, allowed_domains: Vec<String> },
     /// Nouveau code d'appairage (pour ajouter un appareil).
     PairCode,
     Devices,
@@ -321,6 +323,9 @@ pub struct SsoConfigInfo {
     /// Inscription ouverte (sans accord de l'administrateur).
     #[serde(default)]
     pub public_signup: bool,
+    /// Domaines d'entreprise admis sans accord (adresse vérifiée).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

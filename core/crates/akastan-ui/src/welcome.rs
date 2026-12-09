@@ -141,6 +141,10 @@ pub struct Welcome {
     /// Adresse du serveur ou invitation ; « Serveur personnalisé » au lieu du serveur par défaut.
     server: Entity<InputState>,
     custom_server: bool,
+    /// Serveur imposé par le service informatique (MDM), et s'il est verrouillé.
+    managed: Option<akastan_link::server_choice::Managed>,
+    /// Domaine reçu par un lien `akastan://server/…` : champ pré-rempli, la connexion attend un clic.
+    from_link: Option<String>,
     /// Serveur par défaut déjà tenté (pas de nouvel essai automatique après un échec).
     auto_joined: bool,
     /// « Votre cerveau » : choix, clé, adresse et modèle (cartes « Ollama » et « Autre »), résultat de l'essai.
@@ -216,6 +220,25 @@ impl Welcome {
             cx.notify();
         }));
         let ambience = profile.ambience;
+        let managed = akastan_link::server_choice::managed();
+        let no_default = managed.is_none() && transport_default().is_empty();
+        // lien d'invitation `akastan://server/…` (au lancement ou plus tard) : champ du serveur pré-rempli
+        {
+            let mut links = crate::server_links().subscribe();
+            let handle = window.window_handle();
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let d = links.borrow_and_update().clone();
+                    if let Some(d) = d {
+                        let _ = handle.update(cx, |_, window, cx| this.update(cx, |w, cx| w.link_opened(d, window, cx)));
+                    }
+                    if links.changed().await.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         // reprise là où l'on s'était arrêté ; reconnexion (empreinte changée, déconnexion) : droit au compte
         let account_at = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(1);
         let resume = if reconnect { account_at } else if profile.done { 0 } else { profile.step.min(SCREENS.len() - 1) };
@@ -261,7 +284,9 @@ impl Welcome {
             name,
             phone,
             server,
-            custom_server: transport_default().is_empty(),
+            custom_server: no_default,
+            managed,
+            from_link: None,
             auto_joined: false,
             brain: None,
             brain_key,
@@ -342,11 +367,33 @@ impl Welcome {
 
     /// Le serveur par défaut, rejoint d'office en arrivant sur le compte (une fois).
     fn auto_join(&mut self, cx: &mut Context<Self>) {
-        let d = transport_default();
+        let d = self.default_server();
         if self.backend.is_some() && !d.is_empty() && !self.custom_server && !self.auto_joined && !self.link().paired && self.busy.is_none() {
             self.auto_joined = true;
-            self.join_server(d.to_string(), false, cx);
+            self.join_server(d, false, cx);
         }
+    }
+
+    /// Serveur proposé sans saisie : celui du service informatique (MDM), sinon celui de la compilation.
+    fn default_server(&self) -> String {
+        self.managed.as_ref().map(|m| m.server.clone()).unwrap_or_else(|| transport_default().to_string())
+    }
+
+    /// Le service informatique interdit de choisir un autre serveur.
+    fn locked(&self) -> bool {
+        self.managed.as_ref().is_some_and(|m| m.locked)
+    }
+
+    /// Lien `akastan://server/<domaine>` : champ pré-rempli, jamais de connexion sans clic. Ignoré si le serveur
+    /// est verrouillé ou l'appareil déjà relié.
+    fn link_opened(&mut self, domain: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.locked() || self.link().paired {
+            return;
+        }
+        self.custom_server = true;
+        self.server.update(cx, |s, cx| s.set_value(domain.clone(), window, cx));
+        self.from_link = Some(domain);
+        cx.notify();
     }
 
     /// « Vérifier maintenant » : l'administrateur a-t-il accepté le compte ?
@@ -577,7 +624,7 @@ impl Welcome {
                 let st = self.link();
                 if self.backend.is_some() && !st.paired {
                     let typed = self.server.read(cx).value().trim().to_string();
-                    let target = if self.custom_server || typed.len() > 0 { typed } else { transport_default().to_string() };
+                    let target = if self.custom_server || typed.len() > 0 { typed } else { self.default_server() };
                     if !target.is_empty() {
                         self.join_server(target, false, cx);
                     }
@@ -845,15 +892,23 @@ impl Welcome {
                             w.join_server(domain.clone(), true, cx);
                         }))));
                 } else if live && !st.paired {
-                    let d = transport_default();
+                    let d = self.default_server();
                     if !d.is_empty() && !self.custom_server {
-                        c = c.child(body(format!("Serveur : {d}"), p)).child(div().flex().child(later_link("ob-custom", "Serveur personnalisé", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                            w.custom_server = true;
-                            w.server.read(cx).focus_handle(cx).focus(window, cx);
-                            cx.notify();
-                        }))));
+                        let who = if self.managed.is_some() { "Serveur de votre entreprise" } else { "Serveur" };
+                        c = c.child(body(format!("{who} : {d}"), p)).when(!self.locked(), |c| {
+                            c.child(div().flex().child(later_link("ob-custom", "Serveur d'entreprise ou personnalisé", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                w.custom_server = true;
+                                w.server.read(cx).focus_handle(cx).focus(window, cx);
+                                cx.notify();
+                            }))))
+                        });
                     } else {
-                        c = c.child(field(&self.server, true, p)).child(caption("L'adresse donnée par votre administrateur, ou une invitation reçue.", p));
+                        let typed = self.server.read(cx).value().trim().to_lowercase();
+                        let hint = match &self.from_link {
+                            Some(l) if *l == typed => "Reçu par un lien d'invitation : vérifiez l'adresse, puis « Rejoindre le serveur ».",
+                            _ => "L'adresse donnée par votre administrateur, ou une invitation reçue.",
+                        };
+                        c = c.child(field(&self.server, true, p)).child(caption(hint, p));
                         if !d.is_empty() {
                             c = c.child(div().flex().child(later_link("ob-default", "Serveur par défaut", p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                                 w.custom_server = false;
@@ -1046,7 +1101,7 @@ impl Welcome {
             Screen::Address => ("Continuer", self.profile.address.is_some()),
             Screen::Account if self.profile.account.is_some() => ("Continuer", true),
             Screen::Account if self.backend.is_some() && !self.link().identity_alert.is_empty() => ("Serveur bloqué", false),
-            Screen::Account if self.backend.is_some() && !self.link().paired => ("Rejoindre le serveur", !transport_default().is_empty() && !self.custom_server || !self.server.read(cx).value().trim().is_empty()),
+            Screen::Account if self.backend.is_some() && !self.link().paired => ("Rejoindre le serveur", !self.default_server().is_empty() && !self.custom_server || !self.server.read(cx).value().trim().is_empty()),
             Screen::Account if self.backend.is_some() && !self.link().connected => ("Connexion au serveur…", false),
             Screen::Account if self.pending() => ("Vérifier maintenant", true),
             Screen::Account if self.accounts_required() => ("Connectez-vous pour continuer", false),
@@ -1652,6 +1707,7 @@ impl Render for Welcome {
             .bg(alpha(gpui_kit::rgb(DEEP_BG), 1.0 - ex.reveal))
             .text_color(p.text)
             .on_key_down(cx.listener(|w, ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                "q" if ev.keystroke.modifiers.platform => cx.quit(),
                 "enter" => w.primary(window, cx),
                 // essais, hors des champs de saisie : R rejoue l'entrée, E la sortie (au dernier écran)
                 "r" if w.focus.is_focused(window) && w.closing.is_none() => {
@@ -1691,6 +1747,10 @@ impl Render for Welcome {
             .children(scene)
             .children(steps)
             .children(card)
+            // toujours une sortie : l'accueil est en plein écran, sans barre de titre (⌘Q fait de même)
+            .when(!exiting, |d| {
+                d.child(div().absolute().top(px(S6)).right(px(S8)).child(later_link("welcome-quit", "Quitter", &p).on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.quit()))))
+            })
             .when(exiting && !reduce, |d| {
                 // aperçu sans noyau (pas de HUD pour prendre le relais) : l'onde et le demi-cercle s'effacent dans
                 // les 150 dernières ms, la fenêtre ferme vide

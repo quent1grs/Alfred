@@ -15,6 +15,18 @@
 	<string>Alfred cherche dans vos contacts la personne que vous voulez appeler ou à qui écrire. Seuls les contacts demandés lui sont montrés.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Alfred envoie les messages que vous validez (Messages), règle le son et la musique à votre demande.</string>
+	<!-- liens d'invitation akastan://server/<domaine> : pré-remplissent le serveur, sans connexion automatique -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>fr.akastan.alfred.invitation</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>akastan</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

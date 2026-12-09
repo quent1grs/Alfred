@@ -407,10 +407,28 @@ impl Ui {
     }
 }
 
+/// Liens `akastan://server/<domaine>` ouverts par macOS : le dernier domaine reçu (l'accueil le reprend).
+pub fn server_links() -> &'static watch::Sender<Option<String>> {
+    static LINKS: std::sync::OnceLock<watch::Sender<Option<String>>> = std::sync::OnceLock::new();
+    LINKS.get_or_init(|| watch::channel(None).0)
+}
+
 /// Lance l'interface ; ne rend la main qu'à la fermeture d'Akastan.
 pub fn run(cfg: UiConfig) {
     let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
-    gpui_kit::application().run(move |cx: &mut App| {
+    let app = gpui_kit::application();
+    // lien d'invitation : seulement `akastan://server/<domaine>` ; le reste est ignoré
+    app.on_open_urls(|urls| {
+        for u in urls {
+            match akastan_link::server_choice::server_link(&u) {
+                Some(d) => {
+                    server_links().send_replace(Some(d));
+                }
+                None => eprintln!("akastan : lien akastan:// non reconnu, ignoré"),
+            }
+        }
+    });
+    app.run(move |cx: &mut App| {
         gpui_kit::init(cx);
         // Barlow Condensed (SIL OFL 1.1, assets/fonts/OFL.txt) : la police de tout le HUD ; sans elle, la police
         // du système prend le relais

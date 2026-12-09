@@ -41,7 +41,21 @@ impl SettingsWindow {
         }));
         let code = self.pair_code.clone();
         let mut rows = vec![row("Code d'appairage", "Sur le même Wi-Fi : à saisir dans Akastan sur le nouvel appareil.", match &code {
-            Some((c, _)) => div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(c.clone()).into_any_element(),
+            // le texte ne se sélectionne pas : bouton « Copier » à côté
+            Some((c, _)) => {
+                let typed = c.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(20.0)).font_weight(FontWeight::SEMIBOLD).child(c.clone()))
+                    .child(small_button("copy-code", "Copier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(typed.clone()));
+                        this.toast = Some(("Code copié.".into(), false));
+                        cx.notify();
+                    })))
+                    .into_any_element()
+            }
             None => add.into_any_element(),
         })];
         if let Some((_, inv)) = code.filter(|(_, i)| !i.is_empty()) {

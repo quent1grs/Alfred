@@ -433,6 +433,12 @@ impl Core {
                 }
                 (self.accounts.put_sso(&provider, &client_id, client_secret.as_deref()).map(|_| Response::Done), false)
             }
+            Request::PutSignup { public_signup, allowed_domains } => {
+                if !self.is_admin(device) {
+                    return Ok((Err("Réservé à l'administrateur.".into()), false));
+                }
+                (self.accounts.put_signup(public_signup, &allowed_domains).map(|_| Response::Done), false)
+            }
             other => return Err(other),
         })
     }
@@ -566,7 +572,7 @@ impl Core {
                 Response::Done
             }
             // traitées par `account_request` avant d'arriver ici
-            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } => return Err("requête de compte inattendue".into()),
+            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } | Request::PutSignup { .. } => return Err("requête de compte inattendue".into()),
             Request::PairCode => {
                 let (code, invitation) = self.new_pairing();
                 Response::PairCode { code, invitation, expires_in_secs: 600 }

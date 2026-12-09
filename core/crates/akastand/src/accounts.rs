@@ -82,9 +82,19 @@ pub struct SsoConfig {
     /// l'administrateur). Une ligne de `sso.json` : `"public_signup": true`.
     #[serde(default)]
     pub public_signup: bool,
+    /// Domaines d'entreprise (« boite.fr ») : une adresse vérifiée de l'un d'eux entre aussitôt, sans accord.
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
 }
 
 impl SsoConfig {
+    /// Adresse vérifiée par le fournisseur, d'un domaine autorisé (comparaison exacte, en minuscules).
+    pub fn domain_allowed(&self, email: &str, verified: bool) -> bool {
+        let e = norm(email);
+        let Some((local, domain)) = e.rsplit_once('@') else { return false };
+        verified && !local.is_empty() && self.allowed_domains.iter().any(|d| norm(d) == domain)
+    }
+
     pub fn client(&self, provider: &str) -> Option<&Client> {
         let c = match provider {
             "google" => &self.google,
@@ -102,6 +112,7 @@ impl SsoConfig {
             discord_secret_set: !self.discord.client_secret.is_empty(),
             callback_port: SSO_CALLBACK_PORT,
             public_signup: self.public_signup,
+            allowed_domains: self.allowed_domains.clone(),
         }
     }
 }
@@ -205,7 +216,8 @@ impl Accounts {
     }
 
     pub fn sign_in(&self, who: &Identity, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Outcome, String> {
-        let public = self.sso().public_signup;
+        let c = self.sso();
+        let (public, allowed) = (c.public_signup, c.domain_allowed(&who.email, who.email_verified));
         self.edit(|b| {
             let now = now_ms();
             if let Some(a) = b.accounts.iter_mut().find(|a| a.provider == who.provider && a.subject == who.subject) {
@@ -225,7 +237,7 @@ impl Accounts {
             let nickname = if who.name.trim().is_empty() { email.split('@').next().unwrap_or("Membre").to_string() } else { who.name.clone() };
             let (role, status, profile) = if first {
                 (ADMIN, ACTIVE, akastan_core::profiles::MAIN.to_string())
-            } else if invited || public {
+            } else if invited || allowed || public {
                 (MEMBER, ACTIVE, new_profile(&nickname)?)
             } else {
                 (MEMBER, PENDING, String::new())
@@ -330,6 +342,31 @@ impl Accounts {
         let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
         write_private(&self.dir.join("sso.json"), &bytes).map_err(|e| e.to_string())
     }
+
+    /// Règle d'inscription : ouverte à tous, et domaines d'entreprise admis sans accord.
+    pub fn put_signup(&self, public_signup: bool, allowed_domains: &[String]) -> Result<(), String> {
+        let mut domains = Vec::new();
+        for d in allowed_domains {
+            let t = norm(d);
+            let t = t.trim_start_matches('@');
+            if t.is_empty() {
+                continue;
+            }
+            // un domaine nu (pas d'adresse, de chemin ni de port)
+            if akastan_link::transport::server_domain(t).as_deref() != Some(t) {
+                return Err(format!("domaine invalide : {d}"));
+            }
+            if !domains.iter().any(|x| x == t) {
+                domains.push(t.to_string());
+            }
+        }
+        let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self.sso();
+        c.public_signup = public_signup;
+        c.allowed_domains = domains;
+        let bytes = serde_json::to_vec_pretty(&c).map_err(|e| e.to_string())?;
+        write_private(&self.dir.join("sso.json"), &bytes).map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +415,28 @@ mod tests {
         c.public_signup = true;
         std::fs::write(dir.join("sso.json"), serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(matches!(acc.sign_in(&who("5", "d@x.fr", true), &mut mk).unwrap(), Outcome::Active(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn allowed_domains_enter_only_verified_and_exact() {
+        let dir = std::env::temp_dir().join(format!("akastan-domains-{}", std::process::id()));
+        let acc = Accounts::new(&dir);
+        let mut n = 0;
+        let mut mk = |_: &str| {
+            n += 1;
+            Ok(format!("p{n}"))
+        };
+        acc.sign_in(&who("0", "admin@x.fr", true), &mut mk).unwrap();
+        assert!(acc.put_signup(false, &["boite.fr/x".into()]).is_err(), "pas d'adresse ni de chemin");
+        acc.put_signup(false, &[" @Boite.FR ".into(), "boite.fr".into()]).unwrap();
+        assert_eq!(acc.sso().allowed_domains, vec!["boite.fr".to_string()]);
+        // domaine admis, adresse vérifiée (casse indifférente) : actif aussitôt
+        assert!(matches!(acc.sign_in(&who("1", "Ana@BOITE.fr", true), &mut mk).unwrap(), Outcome::Active(_)));
+        // non vérifiée, sous-domaine, domaine voisin ou piégé : en attente
+        for (sub, email, v) in [("2", "b@boite.fr", false), ("3", "c@x.boite.fr", true), ("4", "d@fausseboite.fr", true), ("5", "e@boite.fr.pirate.com", true)] {
+            assert!(matches!(acc.sign_in(&who(sub, email, v), &mut mk).unwrap(), Outcome::Waiting(_)), "{email}");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

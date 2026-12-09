@@ -395,6 +395,7 @@ dependencies = [
  "iroh",
  "iroh-mdns-address-lookup",
  "n0-future",
+ "plist",
  "reqwest",
  "rustls",
  "serde",

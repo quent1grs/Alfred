@@ -55,6 +55,28 @@ impl SettingsWindow {
         );
         out.push(group(Some("Connexion des comptes"), rows, Some(footer.as_str())));
 
+        // inscription : ouverte à tous, ou domaines d'entreprise admis sans accord
+        let (public, domains) = (cfg.public_signup, cfg.allowed_domains.join(", "));
+        let save_signup = move |this: &mut Self, public: bool| {
+            let typed = this.admin_draft.get("domains").cloned().unwrap_or_else(|| domains.clone());
+            let list: Vec<String> = typed.split([',', ' ', ';']).map(str::trim).filter(|d| !d.is_empty()).map(String::from).collect();
+            this.send(Request::PutSignup { public_signup: public, allowed_domains: list });
+            this.send(Request::SsoConfig);
+        };
+        let save_toggle = save_signup.clone();
+        let rows = vec![
+            row("Inscription ouverte", "Toute personne qui se connecte entre aussitôt, sans votre accord.", toggle("signup-public", public).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                save_toggle(this, !public);
+                cx.notify();
+            }))),
+            row("Domaines de l'entreprise", "Une adresse vérifiée de ces domaines entre aussitôt. Exemple : boite.fr", div().flex().items_center().gap(px(8.0)).child(self.admin_input("domains", &cfg.allowed_domains.join(", "), "boite.fr, filiale.fr", false, window, cx)).child(small_button("domains-go", "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                save_signup(this, public);
+                this.toast = Some(("Domaines enregistrés.".into(), false));
+                cx.notify();
+            })))),
+        ];
+        out.push(group(Some("Inscription"), rows, Some("Les autres attendent votre accord, sauf si l'inscription est ouverte.")));
+
         // comptes
         let mut rows: Vec<AnyElement> = Vec::new();
         for a in accounts.iter() {

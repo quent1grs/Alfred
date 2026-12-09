@@ -25,3 +25,7 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt", "macros", "sync", "time", "io-util", "net"] }
 toml = "1.2.3"
 tracing = "0.1.44"
+
+# préférences gérées (MDM) : plist binaire ou XML, déjà dans l'arbre des dépendances
+[target.'cfg(target_os = "macos")'.dependencies]
+plist = "1.10"
