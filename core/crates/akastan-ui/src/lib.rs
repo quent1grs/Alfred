@@ -67,6 +67,11 @@ pub struct LinkState {
     pub identity_alert: String,
 }
 
+/// Il faut passer par l'écran du compte : empreinte du serveur à accepter, ou comptes exigés sans compte actif ici.
+fn needs_sign_in(s: &LinkState) -> bool {
+    !s.identity_alert.is_empty() || (s.connected && s.accounts_required && !s.account.as_ref().is_some_and(|a| a.status == "actif"))
+}
+
 /// Demande d'appairage venue de l'assistant.
 pub struct PairRequest {
     pub core: String,
@@ -346,8 +351,9 @@ impl Ui {
                 return;
             }
         // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
-        // empreinte du serveur changée : l'accueil, droit au compte, pour la faire accepter (ou non)
-        let reconnect = !self.state.borrow().identity_alert.is_empty();
+        // empreinte du serveur changée, ou serveur passé aux comptes sans personne de connecté ici : l'accueil, droit
+        // au compte (connexion), sans les questions
+        let reconnect = needs_sign_in(&self.state.borrow());
         self.wizard = if !services::Profile::load().done || reconnect {
             welcome::open(live::Live::services(self.remote.clone(), std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone()))), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone(), pair: self.pair.clone() }), reconnect, cx)
         } else if !self.state.borrow().paired {
@@ -507,7 +513,7 @@ pub fn run(cfg: UiConfig) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 let s = st.borrow_and_update().clone();
-                if !demo && (!s.paired || (s.connected && !s.onboarded) || !s.identity_alert.is_empty()) {
+                if !demo && (!s.paired || (s.connected && !s.onboarded) || needs_sign_in(&s)) {
                     cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
                 }
                 if st.changed().await.is_err() {

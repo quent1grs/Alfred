@@ -228,6 +228,7 @@ pub async fn provider_models(p: &akastan_core::settings::Provider, key: Option<S
     let (url, field, name) = match p.kind {
         ProviderKind::Ollama => (format!("{base}/api/tags"), "models", "name"),
         ProviderKind::OpenAi | ProviderKind::Anthropic => (format!("{base}/models"), "data", "id"),
+        ProviderKind::ClaudeCli if akastan_brain::claude::find_claude().is_none() => return Err("programme claude absent du serveur".into()),
         ProviderKind::ClaudeCli => return Ok(vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into(), "claude-haiku-5-5".into()]),
     };
     let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;

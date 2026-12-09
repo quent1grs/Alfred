@@ -372,9 +372,17 @@ impl Welcome {
         let Some(b) = self.backend.as_ref().filter(|b| b.state.borrow().connected) else { return };
         let remote = b.remote.clone();
         cx.spawn(async move |this, cx| {
-            let label = match remote.call(Request::Settings).await {
-                Ok(Response::Settings { settings, .. }) => settings.provider(&settings.brain.voice_provider).filter(|p| p.enabled).map(|p| format!("{} · {}", p.label, p.model)),
+            // proposé seulement s'il répond vraiment : Ollama en marche avec ce modèle, clé acceptée, programme présent
+            let current = match remote.call(Request::Settings).await {
+                Ok(Response::Settings { settings, .. }) => settings.provider(&settings.brain.voice_provider).filter(|p| p.enabled).cloned(),
                 _ => None,
+            };
+            let label = match current {
+                Some(p) => match remote.call(Request::ProviderModels { provider: Box::new(p.clone()), key: None }).await {
+                    Ok(Response::ProviderModels { models, .. }) if p.kind != akastan_core::settings::ProviderKind::Ollama || models.iter().any(|m| m == &p.model || m.split(':').next() == Some(p.model.as_str())) => Some(format!("{} · {}", p.label, p.model)),
+                    _ => None,
+                },
+                None => None,
             };
             let _ = this.update(cx, |w, cx| {
                 w.server_brain = label;
