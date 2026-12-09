@@ -27,9 +27,15 @@ pub struct McpView {
     pub tools: Tools,
     /// Outils autonomes par serveur (les autres demandent l'accord).
     pub autonomous: HashMap<String, Vec<String>>,
+    /// Serveurs dont les résultats sont marqués non sensibles (les autres sont pseudonymisés pour un cerveau cloud).
+    pub not_sensitive: Vec<String>,
 }
 
 impl McpView {
+    pub fn is_sensitive(&self, server: &str) -> bool {
+        !self.not_sensitive.iter().any(|s| s == server)
+    }
+
     pub fn is_autonomous(&self, server: &str, tool: &str) -> bool {
         self.autonomous.get(server).is_some_and(|t| t.iter().any(|x| x == tool))
     }
@@ -197,6 +203,7 @@ mod tests {
                 ("notion".into(), "create_page".into(), "Créer une page".into(), json!({"type": "object"})),
             ],
             autonomous: HashMap::from([("notion".to_string(), vec!["search".to_string()])]),
+            not_sensitive: vec![],
         }
     }
 

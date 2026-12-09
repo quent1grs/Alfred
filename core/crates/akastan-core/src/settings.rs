@@ -812,6 +812,14 @@ impl Settings {
         self.providers.iter().find(|p| p.id == id && p.enabled)
     }
 
+    /// La conversation (à la maison ou au téléphone) part vers un modèle hors de la machine : ni Ollama, ni
+    /// fournisseur marqué local. Fournisseur introuvable : compté comme cloud (prudence).
+    pub fn conversation_in_cloud(&self) -> bool {
+        [self.brain.voice_provider.as_str(), self.phone_provider_id()]
+            .iter()
+            .any(|id| self.provider(id).is_none_or(|p| !(p.kind == ProviderKind::Ollama || p.local)))
+    }
+
     pub fn tz(&self) -> chrono_tz::Tz {
         self.general.timezone.parse().unwrap_or(chrono_tz::Europe::Paris)
     }

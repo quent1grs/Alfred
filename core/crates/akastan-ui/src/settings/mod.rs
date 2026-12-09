@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use akastan_core::hud::HudEvent;
-use akastan_core::llm::SensitivePolicy;
 use akastan_core::journal::Episode;
 use akastan_core::notes::Note;
 use akastan_core::secrets::{self, names};

@@ -227,6 +227,8 @@ pub struct Engine {
     pub mcp_read_only: RwLock<std::collections::HashSet<(String, String)>>,
     pub phone: Arc<crate::phone::Phone>,
     pub ollama: crate::ollama::OnDemand,
+    /// Reconnaissance d'entités locale, pour pseudonymiser ce qui part vers un cerveau cloud.
+    pub ner: akastan_brain::tools::NerFn,
     pub notes: Notes,
     /// Mémoire de travail en blocs (tenue par Alfred, rangée la nuit).
     pub blocks: akastan_core::blocks::Blocks,
@@ -909,8 +911,13 @@ fn alarm_actions(alarms: &Arc<crate::alarms::Alarms>, settings: &Arc<RwLock<Sett
     ]
 }
 
-fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, autonomous: Vec<(String, Vec<String>)>) -> ActionSpec {
-    let policy_settings = settings.clone();
+/// Le résultat de ce serveur MCP partirait vers un modèle cloud alors qu'il est marqué sensible.
+fn to_cloud(s: &Settings, server: &str) -> bool {
+    s.conversation_in_cloud() && s.mcp.iter().find(|m| m.name == server).is_none_or(|m| m.sensitive)
+}
+
+fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>) -> ActionSpec {
+    let (policy_settings, summary_settings) = (settings.clone(), settings.clone());
     ActionSpec::new("mcp.call", "Appeler un outil d'un serveur MCP.", json!({"type": "object"}), move |p: Value| {
         let (settings, vault, hub) = (settings.clone(), vault.clone(), hub.clone());
         async move {
@@ -926,11 +933,21 @@ fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>, a
     .policy(move |p| {
         let (s, t) = (p["server"].as_str().unwrap_or_default(), p["tool"].as_str().unwrap_or_default());
         // réglages du moment (un serveur ajouté depuis le lancement compte aussi) ; en cas de doute, validation
-        let live = policy_settings.try_read().ok().map(|st| st.mcp.iter().any(|m| m.name == s && m.autonomous_tools.iter().any(|x| x == t)));
-        let ok = live.unwrap_or_else(|| autonomous.iter().any(|(name, tools)| name == s && tools.iter().any(|x| x == t)));
+        // réglages du moment (un serveur ajouté depuis le lancement compte aussi) ; en cas de doute, validation
+        let Ok(st) = policy_settings.try_read() else { return Policy::Approval };
+        // serveur sensible et conversation dans le cloud : son résultat n'y part qu'avec le feu vert de Monsieur
+        if to_cloud(&st, s) {
+            return Policy::Approval;
+        }
+        let ok = st.mcp.iter().any(|m| m.name == s && m.autonomous_tools.iter().any(|x| x == t));
         if ok { Policy::Autonomous } else { Policy::Approval }
     })
-    .summary(|p| format!("Outil {} du serveur {} : {}", p["tool"].as_str().unwrap_or(""), p["server"].as_str().unwrap_or(""), p["args"].to_string().chars().take(300).collect::<String>()))
+    .summary(move |p| {
+        let s = p["server"].as_str().unwrap_or("");
+        let cloud = summary_settings.try_read().map_or(true, |st| to_cloud(&st, s));
+        let note = if cloud { " (le résultat partira vers le modèle cloud)" } else { "" };
+        format!("Outil {} du serveur {}{note} : {}", p["tool"].as_str().unwrap_or(""), s, p["args"].to_string().chars().take(300).collect::<String>())
+    })
     .hidden()
 }
 
@@ -1065,8 +1082,7 @@ impl Engine {
         for a in crate::autonomy_tools::actions(db.clone(), service_cell.clone(), visible.clone()) {
             registry.register(a)?;
         }
-        let autonomous = settings.read().await.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect();
-        registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone(), autonomous))?;
+        registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone()))?;
         let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
         let _ = service_cell.set(actions.clone());
 
@@ -1081,7 +1097,7 @@ impl Engine {
         let recent_alerts = akastan_core::proactive::RecentAlerts::default();
         let prepared: Prepared = Default::default();
         let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone(), settings: settings.clone() });
-        let judge_router = router.clone();
+        let (judge_router, ner_router) = (router.clone(), router.clone());
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
         let on_demand = crate::ollama::OnDemand::new(&local.base_url);
         let wake = on_demand.clone();
@@ -1128,7 +1144,14 @@ impl Engine {
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
             mcp_read_only: RwLock::new(Default::default()),
             phone,
-            ollama: on_demand,
+            ollama: on_demand.clone(),
+            ner: {
+                let (router, ollama) = (ner_router, on_demand);
+                Arc::new(move |text: String| {
+                    let (router, ollama) = (router.clone(), ollama.clone());
+                    Box::pin(async move { if ollama.ensure().await { router.entities(&text).await } else { Vec::new() } })
+                })
+            },
             notes,
             blocks,
             journal,
@@ -1327,6 +1350,7 @@ impl Engine {
         crate::code_mode::McpView {
             tools: self.mcp_catalog.read().await.clone(),
             autonomous: s.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect(),
+            not_sensitive: s.mcp.iter().filter(|m| !m.sensitive).map(|m| m.name.clone()).collect(),
         }
     }
 
@@ -1454,6 +1478,7 @@ impl Engine {
         }
         let Some(provider) = s.provider(&s.brain.voice_provider).cloned() else { return };
         let tools = alfred::background_toolbox(self.actions.clone(), self.weather.clone());
+        tools.set_ner(self.ner.clone());
         let system = persona::watcher(Utc::now(), tz);
         let last = match (&w.last_at, w.last_said.is_empty()) {
             (Some(t), false) => format!("Ton dernier compte rendu ({}) : {}", t.with_timezone(&tz).format("%d/%m %H:%M"), w.last_said),
@@ -1812,6 +1837,7 @@ impl Engine {
     async fn open_home_session(self: &Arc<Self>, s: &Settings) -> Result<(Box<dyn akastan_brain::Session>, akastan_brain::tools::ToolBox), String> {
         let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
         let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, Some((self.settings.clone(), self.settings_path.clone())));
+        tools.set_ner(self.ner.clone());
         let tools = match self.heavy_tool(&tools, s) {
             Some(t) => tools.with(t),
             None => tools,
@@ -1852,6 +1878,7 @@ impl Engine {
                     }
                     let s = me.settings.read().await.clone();
                     let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_view().await, Some((me.settings.clone(), me.settings_path.clone())));
+                    tools.set_ner(me.ner.clone());
                     if ctx.tainted {
                         tools.taint();
                     }
@@ -2158,6 +2185,7 @@ impl Engine {
                 let id = s.phone_provider_id().to_string();
                 let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
                 let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_view().await, (!phone).then(|| (me.settings.clone(), me.settings_path.clone())));
+                tools.set_ner(me.ner.clone());
                 // à la maison, Alfred sait tout de suite ; au téléphone, rien avant la phrase secrète (voir call.rs)
                 let system = if phone {
                     persona::phone(&greeting, Utc::now(), s.tz())
@@ -2184,6 +2212,7 @@ impl Engine {
         let id = s.phone_provider_id().to_string();
         let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
         let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, None);
+        tools.set_ner(self.ner.clone());
         let (known, external) = self.knowledge().await;
         if external {
             tools.taint();
@@ -2487,6 +2516,18 @@ impl Engine {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn sensitive_mcp_goes_to_cloud_only_with_approval() {
+        use akastan_core::settings::{McpServer, McpTransport};
+        let mut s = Settings::default(); // conversation par « claude » : cloud
+        let srv = |name: &str, sensitive: bool| McpServer { name: name.into(), transport: McpTransport::Http { url: "http://x".into(), headers: vec![] }, sensitive, autonomous_tools: vec![], enabled: true, auth: Default::default() };
+        s.mcp = vec![srv("notes", true), srv("meteo", false)];
+        assert!(to_cloud(&s, "notes"));
+        assert!(!to_cloud(&s, "meteo"));
+        s.brain.voice_provider = "local".into(); // tout en local : plus rien ne sort
+        assert!(!to_cloud(&s, "notes"));
+    }
     use super::*;
 
     #[test]

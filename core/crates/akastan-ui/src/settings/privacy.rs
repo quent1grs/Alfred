@@ -13,11 +13,17 @@ impl SettingsWindow {
             sites.push(self.secret_row(format!("site:{site}:login"), &format!("{site} : identifiant"), window, cx));
             sites.push(self.secret_row(format!("site:{site}:password"), &format!("{site} : mot de passe"), window, cx));
         }
-        let pol = if s.brain.sensitive_policy == SensitivePolicy::Anonymize { "anonymize" } else { "ask" };
+        // la conversation part-elle vers un modèle cloud ? (cerveau de la maison ou du téléphone)
+        let cloud = s.conversation_in_cloud();
+        let (state, caption) = if cloud {
+            ("Active", "Votre cerveau de conversation est dans le cloud : mails, banque, agenda et serveurs MCP sensibles y partent pseudonymisés.")
+        } else {
+            ("Inutile", "Votre cerveau de conversation est local : rien ne quitte la maison.")
+        };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
-                self.segmented_row("policy", "Politique", "Mails, banque et outils sensibles.", &[("ask", "Demander"), ("anonymize", "Pseudonymiser")], pol, |s, v| s.brain.sensitive_policy = if v == "anonymize" { SensitivePolicy::Anonymize } else { SensitivePolicy::Ask }, cx),
-            ], Some("« Demander » bloque l'envoi jusqu'à votre accord. « Pseudonymiser » remplace noms, adresses et numéros en local avant l'envoi.")),
+                row("Pseudonymisation", caption, div().text_size(px(13.0)).text_color(c_muted()).child(state)),
+            ], Some("Noms, adresses, courriels, téléphones et IBAN sont remplacés en local (« [PERSON_1] ») avant l'envoi, puis remis dans les phrases d'Alfred. Les noms demandent le modèle local (Ollama) ; sans lui, seuls courriels, téléphones, IBAN et cartes sont masqués.")),
             group(Some("Identifiants de sites"), sites, Some("Pour le navigateur d'Alfred : le noyau les remplit lui-même sur ce site seulement ; le modèle ne les voit jamais. ⚠️ Pas de carte bancaire.")),
             div()
                 .id("to-map")

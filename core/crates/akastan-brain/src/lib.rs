@@ -64,8 +64,18 @@ pub trait Session: Send {
     }
 }
 
-/// Ouvre une conversation avec le fournisseur choisi.
+/// Ouvre une conversation avec le fournisseur choisi. Fournisseur cloud : les résultats sensibles des outils et les
+/// notes du moteur sont pseudonymisés en local, les phrases d'Alfred restaurées (voir [`tools`]).
 pub async fn open(provider: &Provider, vault: &Vault, system: String, tools: ToolBox) -> Result<Box<dyn Session>> {
+    if !(provider.kind == ProviderKind::Ollama || provider.local) {
+        tools.protect_for_cloud();
+    }
+    let system = tools.protect_quick(&system);
+    let inner = open_raw(provider, vault, system, tools.clone()).await?;
+    Ok(Box::new(Guarded { inner, tools }))
+}
+
+async fn open_raw(provider: &Provider, vault: &Vault, system: String, tools: ToolBox) -> Result<Box<dyn Session>> {
     Ok(match provider.kind {
         ProviderKind::ClaudeCli => Box::new(claude::ClaudeSession::start(&provider.model, &system, tools, vault.get(akastan_core::secrets::names::CLAUDE_TOKEN), &provider.reasoning_effort).await?),
         ProviderKind::OpenAi => {
@@ -80,4 +90,75 @@ pub async fn open(provider: &Provider, vault: &Vault, system: String, tools: Too
             Box::new(openai::OpenAiSession::new(&base, &provider.model, None, system, tools)?)
         }
     })
+}
+
+/// Au plus long, un jeton (`[ADDRESS_12]`) ; un « [ » plus ancien sans « ] » n'en est pas un.
+const MAX_TOKEN: usize = 24;
+
+/// Session enveloppée : notes pseudonymisées à l'aller, jetons restaurés dans les phrases d'Alfred au retour (un
+/// jeton coupé entre deux morceaux du flux attend le suivant).
+struct Guarded {
+    inner: Box<dyn Session>,
+    tools: ToolBox,
+}
+
+/// Coupe le flux avant un « [ » encore ouvert, qui peut être le début d'un jeton.
+fn split_open_token(text: &str) -> usize {
+    match text.rfind('[') {
+        Some(i) if !text[i..].contains(']') && text.len() - i < MAX_TOKEN => i,
+        _ => text.len(),
+    }
+}
+
+#[async_trait]
+impl Session for Guarded {
+    async fn say(&mut self, user: &str, out: UnboundedSender<String>, cancel: CancellationToken) -> Result<()> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tools = self.tools.clone();
+        let forward = tokio::spawn(async move {
+            let mut held = String::new();
+            while let Some(piece) = rx.recv().await {
+                held.push_str(&piece);
+                let cut = split_open_token(&held);
+                if cut > 0 {
+                    let _ = out.send(tools.restore(&held[..cut]));
+                    held.drain(..cut);
+                }
+            }
+            if !held.is_empty() {
+                let _ = out.send(tools.restore(&held));
+            }
+        });
+        let r = self.inner.say(user, tx, cancel).await;
+        // le fournisseur a lâché son envoyeur : la suite du flux arrive aussitôt
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), forward).await;
+        r
+    }
+
+    async fn note(&mut self, text: &str) {
+        let safe = self.tools.protect(text).await;
+        self.inner.note(&safe).await
+    }
+
+    async fn close(&mut self) {
+        self.inner.close().await
+    }
+
+    fn take_usage(&mut self) -> Usage {
+        self.inner.take_usage()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_tokens_wait_for_their_end() {
+        assert_eq!(split_open_token("Écrivez à [EMA"), "Écrivez à ".len());
+        assert_eq!(split_open_token("Écrivez à [EMAIL_1]"), "Écrivez à [EMAIL_1]".len());
+        assert_eq!(split_open_token("sans crochet"), "sans crochet".len());
+        let long = format!("[{}", "x".repeat(40));
+        assert_eq!(split_open_token(&long), long.len());
+    }
 }

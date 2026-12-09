@@ -76,6 +76,10 @@ impl Tokenizer {
         out
     }
 
+    pub fn mapping(&self) -> &Mapping {
+        &self.mapping
+    }
+
     pub fn into_mapping(self) -> Mapping {
         self.mapping
     }

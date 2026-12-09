@@ -3,18 +3,32 @@
 //! Chaque outil est une fermeture asynchrone. Les outils qui lisent du contenu externe (mail, GitHub, MCP…)
 //! « contaminent » la conversation : ensuite, toute action en écriture passe par la validation de Monsieur
 //! (voir `akastan_core::actions`).
+//!
+//! Les outils « sensibles » (mails, banque, agenda, serveurs MCP marqués sensibles) sont pseudonymisés en local
+//! quand la conversation part vers un modèle cloud : noms, adresses, numéros et IBAN deviennent `[PERSON_1]`,
+//! `[EMAIL_1]`… ; les arguments des outils et les phrases d'Alfred sont restaurés avant d'agir ou de parler.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::time::Duration;
 
+use akastan_core::anonymizer::{Tokenizer, restore};
 use akastan_core::llm::ToolSpec;
 use serde_json::Value;
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Value> + Send>>;
 pub type ToolFn = Arc<dyn Fn(Value, CallCtx) -> ToolFuture + Send + Sync>;
+/// Reconnaissance d'entités par le modèle local : (texte trouvé, PERSON | ORG | ADDRESS).
+pub type NerFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Vec<(String, String)>> + Send>> + Send + Sync>;
+/// Le résultat de cet appel (selon ses arguments) est-il sensible ?
+pub type SensitiveFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+
+/// Au-delà, la reconnaissance d'entités est abandonnée pour ce résultat (les expressions régulières restent).
+const NER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Contexte transmis à chaque appel d'outil.
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +45,8 @@ pub struct Tool {
     pub taints: bool,
     /// Fin de conversation après la dernière phrase (raccrocher, « merci Alfred »).
     pub ends_conversation: bool,
+    /// Résultat pseudonymisé avant d'aller vers un modèle cloud (`None` : jamais).
+    pub sensitive: Option<SensitiveFn>,
 }
 
 impl Tool {
@@ -44,7 +60,17 @@ impl Tool {
             run: Arc::new(move |v, c| Box::pin(f(v, c))),
             taints: false,
             ends_conversation: false,
+            sensitive: None,
         }
+    }
+    /// Résultat toujours sensible (mails, banque, agenda).
+    pub fn sensitive(self) -> Self {
+        self.sensitive_if(|_| true)
+    }
+    /// Résultat sensible selon les arguments (serveur MCP appelé, par exemple).
+    pub fn sensitive_if(mut self, f: impl Fn(&Value) -> bool + Send + Sync + 'static) -> Self {
+        self.sensitive = Some(Arc::new(f));
+        self
     }
     pub fn tainting(mut self) -> Self {
         self.taints = true;
@@ -83,9 +109,19 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+/// Pseudonymisation d'une conversation : une seule table pour toute la conversation (même valeur, même jeton).
+#[derive(Default)]
+struct Guard {
+    /// Une session cloud utilise cette boîte : les résultats sensibles sont pseudonymisés.
+    on: AtomicBool,
+    tok: Mutex<Tokenizer>,
+    ner: Mutex<Option<NerFn>>,
+}
+
 /// Ensemble d'outils d'une conversation, avec son état de contamination.
 #[derive(Clone, Default)]
 pub struct ToolBox {
+    guard: Arc<Guard>,
     tools: Arc<BTreeMap<String, Tool>>,
     tainted: Arc<AtomicBool>,
     ended: Arc<AtomicBool>,
@@ -126,6 +162,73 @@ impl ToolBox {
         self.tainted.store(true, Ordering::Relaxed);
     }
 
+    /// Reconnaissance d'entités locale pour la pseudonymisation (sans elle : expressions régulières seules).
+    pub fn set_ner(&self, ner: NerFn) {
+        *self.guard.ner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ner);
+    }
+
+    /// Une session cloud s'ouvre sur cette boîte : pseudonymisation des résultats sensibles et des notes.
+    pub fn protect_for_cloud(&self) {
+        self.guard.on.store(true, Ordering::Relaxed);
+    }
+
+    pub fn protected(&self) -> bool {
+        self.guard.on.load(Ordering::Relaxed)
+    }
+
+    /// Remet les vraies valeurs à la place des jetons (phrases d'Alfred, arguments d'outils).
+    pub fn restore(&self, text: &str) -> String {
+        if !text.contains('[') {
+            return text.to_string();
+        }
+        let tok = self.guard.tok.lock().unwrap_or_else(|e| e.into_inner());
+        restore(text, tok.mapping())
+    }
+
+    /// Pseudonymise un texte qui va vers le cloud (rien si aucune session cloud n'utilise cette boîte).
+    pub async fn protect(&self, text: &str) -> String {
+        if !self.protected() || text.trim().is_empty() {
+            return text.to_string();
+        }
+        let ner = self.guard.ner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let entities = match ner {
+            Some(f) => tokio::time::timeout(NER_TIMEOUT, f(text.to_string())).await.unwrap_or_else(|_| {
+                tracing::warn!("pseudonymisation : reconnaissance d'entités trop lente, expressions régulières seules");
+                Vec::new()
+            }),
+            None => Vec::new(),
+        };
+        let mut tok = self.guard.tok.lock().unwrap_or_else(|e| e.into_inner());
+        let out = tok.regex_pass(text);
+        let out = tok.entity_pass(vec![out], entities).pop().unwrap_or_default();
+        tracing::info!(target: "akastan::audit", jetons = tok.mapping().len(), "contenu sensible pseudonymisé avant le cloud");
+        out
+    }
+
+    fn restore_value(&self, v: Value) -> Value {
+        match v {
+            Value::String(t) => Value::String(self.restore(&t)),
+            Value::Array(a) => Value::Array(a.into_iter().map(|x| self.restore_value(x)).collect()),
+            Value::Object(o) => Value::Object(o.into_iter().map(|(k, x)| (k, self.restore_value(x))).collect()),
+            other => other,
+        }
+    }
+
+    /// Passe déterministe seule (courriels, téléphones, IBAN, cartes), sans attendre le modèle local : pour la
+    /// consigne de la conversation, sur le chemin du premier mot d'Alfred.
+    pub fn protect_quick(&self, text: &str) -> String {
+        if !self.protected() {
+            return text.to_string();
+        }
+        self.guard.tok.lock().unwrap_or_else(|e| e.into_inner()).regex_pass(text)
+    }
+
+    async fn protect_value(&self, v: Value) -> Value {
+        let raw = v.to_string();
+        let safe = self.protect(&raw).await;
+        if safe == raw { v } else { serde_json::from_str(&safe).unwrap_or(Value::String(safe)) }
+    }
+
     /// Un outil de fin de conversation a été appelé.
     pub fn ended(&self) -> bool {
         self.ended.load(Ordering::Relaxed)
@@ -137,9 +240,15 @@ impl ToolBox {
             return serde_json::json!({"erreur": format!("outil inconnu : {name}")});
         };
         let args = if args.is_object() { args } else { Value::Object(Default::default()) };
+        // le modèle cloud ne connaît que les jetons : l'outil reçoit les vraies valeurs
+        let args = if self.protected() { self.restore_value(args) } else { args };
         tracing::info!(outil = name, "appel d'outil");
         let _busy = Busy::start(&self.running, &self.busy_since);
-        let out = (tool.run)(args, CallCtx { tainted: self.tainted() }).await;
+        let sensitive = tool.sensitive.as_ref().is_some_and(|f| f(&args));
+        let mut out = (tool.run)(args, CallCtx { tainted: self.tainted() }).await;
+        if sensitive && self.protected() {
+            out = self.protect_value(out).await;
+        }
         if tool.taints {
             self.taint();
         }
@@ -185,5 +294,26 @@ mod tests {
         tb.call("lire", json!({})).await;
         assert_eq!(tb.call("ecrire", json!({})).await["tainted"], true);
         assert!(tb.call("absent", json!({})).await["erreur"].is_string());
+    }
+
+    #[tokio::test]
+    async fn sensitive_results_are_pseudonymised_only_for_the_cloud() {
+        let tb = ToolBox::new(vec![
+            Tool::new("mails", "", json!({}), |_, _| async { json!({"de": "jean@exemple.fr", "objet": "RDV"}) }).sensitive(),
+            Tool::new("meteo", "", json!({}), |_, _| async { json!({"contact": "meteo@exemple.fr"}) }),
+            Tool::new("ecrire", "", json!({}), |v, _| async move { v }),
+        ]);
+        // conversation locale : rien ne change
+        assert_eq!(tb.call("mails", json!({})).await["de"], "jean@exemple.fr");
+        tb.protect_for_cloud();
+        tb.set_ner(Arc::new(|t: String| Box::pin(async move { if t.contains("Jean") { vec![("Jean Dupont".into(), "PERSON".into())] } else { vec![] } })));
+        let out = tb.call("mails", json!({})).await;
+        assert_eq!(out["de"], "[EMAIL_1]"); // « jean » minuscule dans l'adresse : déjà un jeton
+        assert_eq!(out["objet"], "RDV");
+        assert_eq!(tb.call("meteo", json!({})).await["contact"], "meteo@exemple.fr"); // pas sensible
+        // l'outil reçoit la vraie adresse, la phrase d'Alfred aussi
+        assert_eq!(tb.call("ecrire", json!({"a": "[EMAIL_1]"})).await["a"], "jean@exemple.fr");
+        assert_eq!(tb.restore("Réponse à [EMAIL_1]."), "Réponse à jean@exemple.fr.");
+        assert!(tb.protect("Jean Dupont a écrit").await.contains("[PERSON_1]"));
     }
 }

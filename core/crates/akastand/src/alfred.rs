@@ -20,6 +20,11 @@ fn taints(action: &str) -> bool {
     action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("navigateur.") || action == "mac.lire" || action.starts_with("trajet.") || action.starts_with("lieu.") || action.starts_with("lieux.") || action == "mcp.call"
 }
 
+/// Les actions dont le résultat est personnel (mails, banque, agenda, messages) : pseudonymisé avant un cerveau cloud.
+fn sensitive(action: &str) -> bool {
+    ["gmail.", "mail.", "bank.", "calendar.", "message."].iter().any(|p| action.starts_with(p))
+}
+
 fn card_from(v: &Value) -> Card {
     let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
     let mut c = Card::new(if s("id").is_empty() { s("titre").to_lowercase() } else { s("id") }, CardKind::parse(&s("type")), s("titre")).meta(s("meta"));
@@ -396,7 +401,8 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 }
             },
         )
-        .tainting(),
+        .tainting()
+        .sensitive(),
     );
     tools.push(Tool::new(
         "hud_voir",
@@ -559,6 +565,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 }
             }
         });
+        let t = if sensitive(&name) { t.sensitive() } else { t };
         tools.push(if taints(&name) { t.tainting() } else { t });
     }
     // outils MCP : appelés au travers de l'action générique « mcp.call » (accord de Monsieur selon l'outil)
@@ -583,7 +590,12 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 let (a, view) = (a.clone(), view.clone());
                 async move { crate::code_mode::execute(a, view, v["script"].as_str().unwrap_or_default().to_string(), ctx.tainted).await }
             })
-            .tainting(),
+            .tainting()
+            // un script peut appeler n'importe quel serveur : sensible dès qu'un serveur l'est
+            .sensitive_if({
+                let any = mcp.tools.iter().any(|(server, ..)| mcp.is_sensitive(server));
+                move |_| any
+            }),
         );
         let a = actions.clone();
         tools.push(
@@ -591,7 +603,11 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 let a = a.clone();
                 call_mcp(a, v["serveur"].as_str().unwrap_or_default().to_string(), v["outil"].as_str().unwrap_or_default().to_string(), if v["arguments"].is_object() { v["arguments"].clone() } else { json!({}) }, ctx.tainted)
             })
-            .tainting(),
+            .tainting()
+            .sensitive_if({
+                let view = mcp.clone();
+                move |v| view.is_sensitive(v["serveur"].as_str().unwrap_or_default())
+            }),
         );
     }
     ToolBox::new(tools)

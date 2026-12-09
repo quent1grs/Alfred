@@ -143,7 +143,7 @@ impl SettingsWindow {
         let sensitive = m.sensitive;
         adv.push(row(
             "Contenu sensible",
-            "Ce qu'il renvoie ne part jamais vers un modèle cloud sans votre accord.",
+            "Avec un cerveau cloud, chaque appel demande votre accord et ce qu'il renvoie part pseudonymisé.",
             toggle(SharedString::from(key("sens")), sensitive).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let _ = this.edit(|s| if let Some(m) = at(s, i) { m.sensitive = !sensitive });
                 cx.notify();

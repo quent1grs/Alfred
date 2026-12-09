@@ -407,6 +407,11 @@ impl Router {
         (req, tok.into_mapping())
     }
 
+    /// Personnes, organisations et adresses du texte, trouvées par le modèle local (vide s'il ne répond pas).
+    pub async fn entities(&self, text: &str) -> Vec<(String, String)> {
+        self.local_ner(text).await
+    }
+
     async fn local_ner(&self, text: &str) -> Vec<(String, String)> {
         #[derive(Deserialize)]
         struct Entity {
