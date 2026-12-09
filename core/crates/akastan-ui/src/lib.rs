@@ -62,6 +62,9 @@ pub struct LinkState {
     pub account: Option<akastan_link::proto::AccountInfo>,
     /// Le noyau a des comptes : sans compte connecté (et actif), rien d'autre ne marche.
     pub accounts_required: bool,
+    /// Domaine du serveur dont le DNS annonce une autre empreinte que celle épinglée (vide : rien à signaler).
+    /// La liaison est bloquée jusqu'à ce que Monsieur accepte la nouvelle empreinte.
+    pub identity_alert: String,
 }
 
 /// Demande d'appairage venue de l'assistant.
@@ -69,6 +72,8 @@ pub struct PairRequest {
     pub core: String,
     pub code: String,
     pub profile: ProfileChoice,
+    /// Serveur dont l'empreinte a changé : accepter la nouvelle (réinstallation légitime), sur confirmation.
+    pub trust_new: bool,
     pub reply: oneshot::Sender<Result<String, String>>,
 }
 
@@ -341,8 +346,10 @@ impl Ui {
                 return;
             }
         // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
-        self.wizard = if !services::Profile::load().done {
-            welcome::open(live::Live::services(self.remote.clone(), std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone()))), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
+        // empreinte du serveur changée : l'accueil, droit au compte, pour la faire accepter (ou non)
+        let reconnect = !self.state.borrow().identity_alert.is_empty();
+        self.wizard = if !services::Profile::load().done || reconnect {
+            welcome::open(live::Live::services(self.remote.clone(), std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone()))), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone(), pair: self.pair.clone() }), reconnect, cx)
         } else if !self.state.borrow().paired {
             onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx)
         } else {
@@ -500,7 +507,7 @@ pub fn run(cfg: UiConfig) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 let s = st.borrow_and_update().clone();
-                if !demo && (!s.paired || (s.connected && !s.onboarded)) {
+                if !demo && (!s.paired || (s.connected && !s.onboarded) || !s.identity_alert.is_empty()) {
                     cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
                 }
                 if st.changed().await.is_err() {

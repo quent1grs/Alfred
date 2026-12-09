@@ -180,7 +180,7 @@ impl Wizard {
             ProfileChoice::Existing { id: akastan_core::profiles::MAIN.into() }
         };
         let (tx, rx) = oneshot::channel();
-        if self.pair.send(PairRequest { core, code, profile, reply: tx }).is_err() {
+        if self.pair.send(PairRequest { core, code, profile, trust_new: false, reply: tx }).is_err() {
             return;
         }
         self.busy = true;

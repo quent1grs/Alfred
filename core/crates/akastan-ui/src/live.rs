@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock};
 use akastan_link::client::Remote;
 use akastan_link::proto::{Request, Response};
 
-use crate::services::{AccountService, MailAccounts, MailProvider, Pending, Services, SignIn, Telephony, VoiceEnrollment};
+use crate::services::{AccountService, MailAccounts, MailProvider, Pending, Services, SignIn, SignedIn, Telephony, VoiceEnrollment};
 
 /// Exécuteur des connexions (port de retour du navigateur) : un fil, réveillé seulement pendant l'accueil.
 static RUNTIME: LazyLock<Option<tokio::runtime::Runtime>> =
@@ -35,7 +35,7 @@ impl Live {
 }
 
 impl AccountService for Live {
-    fn sign_in(&self, with: SignIn) -> Pending<String> {
+    fn sign_in(&self, with: SignIn) -> Pending<SignedIn> {
         let r = self.remote.clone();
         let provider = match with {
             SignIn::Google => "google",
@@ -44,9 +44,8 @@ impl AccountService for Live {
         on_runtime(async move {
             match akastan_link::client::sso(&r, provider, "signin", open_browser).await? {
                 Response::SignedIn { account, .. } => match account.status.as_str() {
-                    "en_attente" => Err(format!("Demande envoyée : l'administrateur du noyau doit accepter {}. Revenez ici ensuite.", account.email)),
                     "suspendu" => Err("Ce compte est suspendu par l'administrateur.".into()),
-                    _ => Ok(account.email),
+                    s => Ok(SignedIn { email: account.email, pending: s == "en_attente" }),
                 },
                 _ => Err("Réponse inattendue du noyau.".into()),
             }

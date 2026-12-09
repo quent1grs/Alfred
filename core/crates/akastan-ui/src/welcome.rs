@@ -15,7 +15,7 @@
 use std::time::{Duration, Instant};
 
 use akastan_link::Remote;
-use akastan_link::proto::{Request, Response};
+use akastan_link::proto::{ProfileChoice, Request, Response};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyElement, App, AppContext, Bounds, ClickEvent, Context, Entity, FocusHandle, Focusable as _, FontWeight,
@@ -42,9 +42,10 @@ use crate::voice_calib::{CalibrationDone, VoiceCalibration};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Screen {
     Welcome,
+    Account,
     Name,
     Address,
-    Account,
+    Brain,
     Mic,
     Voice,
     Mail,
@@ -52,7 +53,29 @@ enum Screen {
     Ready,
 }
 
-const SCREENS: [Screen; 9] = [Screen::Welcome, Screen::Name, Screen::Address, Screen::Account, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
+/// Le compte d'abord (connexion, ou inscription puis les questions) ; « Votre cerveau » avant le micro.
+const SCREENS: [Screen; 10] = [Screen::Welcome, Screen::Account, Screen::Name, Screen::Address, Screen::Brain, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
+
+/// Cartes de l'étape « Votre cerveau » (identifiants du catalogue des Réglages).
+const BRAIN_CARDS: [(&str, &str); 6] = [
+    ("anthropic", "Anthropic (Claude)"),
+    ("openai", "OpenAI"),
+    ("mistral", "Mistral"),
+    ("openrouter", "OpenRouter : tous les modèles, une seule clé"),
+    ("ollama", "Ollama ou serveur à vous"),
+    ("api", "Autre API compatible OpenAI"),
+];
+
+/// Choix de l'étape « Votre cerveau ».
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrainPick {
+    /// Une carte de `BRAIN_CARDS`.
+    Card(usize),
+    /// Le modèle déjà réglé sur le serveur.
+    Server,
+    /// Configurer plus tard : aucun cerveau pour l'instant.
+    Later,
+}
 
 impl Screen {
     /// Étape qu'on peut remettre à plus tard.
@@ -67,6 +90,7 @@ impl Screen {
             Screen::Name => "Prénom",
             Screen::Address => "Formule",
             Screen::Account => "Compte",
+            Screen::Brain => "Votre cerveau",
             Screen::Mic => "Micro",
             Screen::Voice => "Votre voix",
             Screen::Mail => "E-mails et agenda",
@@ -80,6 +104,8 @@ impl Screen {
 pub struct Backend {
     pub remote: Remote,
     pub state: watch::Receiver<LinkState>,
+    /// Rejoindre un serveur (domaine, invitation ou code) : traité par le client.
+    pub pair: tokio::sync::mpsc::UnboundedSender<crate::PairRequest>,
 }
 
 /// Autorisation du micro, vue depuis l'app.
@@ -112,6 +138,19 @@ pub struct Welcome {
     _world_task: Option<Task<()>>,
     name: Entity<InputState>,
     phone: Entity<InputState>,
+    /// Adresse du serveur ou invitation ; « Serveur personnalisé » au lieu du serveur par défaut.
+    server: Entity<InputState>,
+    custom_server: bool,
+    /// Serveur par défaut déjà tenté (pas de nouvel essai automatique après un échec).
+    auto_joined: bool,
+    /// « Votre cerveau » : choix, clé, adresse et modèle (cartes « Ollama » et « Autre »), résultat de l'essai.
+    brain: Option<BrainPick>,
+    brain_key: Entity<InputState>,
+    brain_url: Entity<InputState>,
+    brain_model: Entity<InputState>,
+    brain_test: Option<Result<String, String>>,
+    /// Fournisseur déjà réglé sur le serveur pour ce profil (libellé), proposé tel quel.
+    server_brain: Option<String>,
     mic: MicState,
     calib: Entity<VoiceCalibration>,
     busy: Option<&'static str>,
@@ -143,14 +182,18 @@ pub struct Welcome {
 }
 
 impl Welcome {
-    fn new(services: Services, backend: Option<Backend>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(services: Services, backend: Option<Backend>, reconnect: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profile = Profile::load();
+        let server = cx.new(|cx| InputState::new(window, cx).placeholder("akastan.exemple.fr, ou une invitation « akastan:… »"));
+        let brain_key = cx.new(|cx| InputState::new(window, cx).placeholder("Clé d'API").masked(true));
+        let brain_url = cx.new(|cx| InputState::new(window, cx).placeholder("https://…/v1"));
+        let brain_model = cx.new(|cx| InputState::new(window, cx).placeholder("Modèle"));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Votre prénom").default_value(profile.name.clone()));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("06 12 34 56 78").default_value(profile.phone.as_deref().map(format_french).unwrap_or_default()));
         let calib = cx.new(|_| VoiceCalibration::new(services.clone()));
         let mut subs = Vec::new();
         // Entrée dans un champ vaut « Continuer »
-        for input in [&name, &phone] {
+        for input in [&name, &phone, &server] {
             subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.primary(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -173,7 +216,22 @@ impl Welcome {
             cx.notify();
         }));
         let ambience = profile.ambience;
-        let resume = if profile.done { 0 } else { profile.step.min(SCREENS.len() - 1) };
+        // reprise là où l'on s'était arrêté ; reconnexion (empreinte changée, déconnexion) : droit au compte
+        let account_at = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(1);
+        let resume = if reconnect { account_at } else if profile.done { 0 } else { profile.step.min(SCREENS.len() - 1) };
+        // la liaison change (serveur rejoint, compte accepté…) : l'écran suit
+        if let Some(b) = &backend {
+            let mut st = b.state.clone();
+            cx.spawn(async move |this, cx| {
+                while st.changed().await.is_ok() {
+                    let s = st.borrow_and_update().clone();
+                    if this.update(cx, |w, cx| w.link_changed(&s, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         let reduce = cx.reduce_motion();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -202,7 +260,16 @@ impl Welcome {
             }),
             name,
             phone,
-            login: false,
+            server,
+            custom_server: transport_default().is_empty(),
+            auto_joined: false,
+            brain: None,
+            brain_key,
+            brain_url,
+            brain_model,
+            brain_test: None,
+            server_brain: None,
+            login: reconnect,
             mic: MicState::Unknown,
             calib,
             busy: None,
@@ -230,6 +297,156 @@ impl Welcome {
         self.opened = Instant::now();
         self.intro_done = false;
         cx.notify();
+    }
+
+    /// État de la liaison (aperçu sans noyau : rien).
+    fn link(&self) -> LinkState {
+        self.backend.as_ref().map(|b| b.state.borrow().clone()).unwrap_or_default()
+    }
+
+    /// Compte créé, en attente de l'accord de l'administrateur.
+    fn pending(&self) -> bool {
+        self.profile.account.is_none() && self.link().account.is_some_and(|a| a.status == "en_attente")
+    }
+
+    /// La liaison a changé : compte accepté entre-temps, serveur rejoint…
+    fn link_changed(&mut self, s: &LinkState, cx: &mut Context<Self>) {
+        if self.profile.account.is_none()
+            && let Some(a) = s.account.as_ref().filter(|a| a.status == "actif")
+        {
+            self.profile.account = Some(a.email.clone());
+            self.profile.save();
+            self.message = Some(("✓ Votre compte est accepté.".into(), false));
+            // compte existant : directement au HUD
+            if self.login && self.screen() == Screen::Account && s.onboarded {
+                return self.discover(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Rejoindre un serveur (domaine, invitation ou code du noyau). `trust_new` : accepter l'empreinte nouvelle.
+    fn join_server(&mut self, target: String, trust_new: bool, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let req = crate::PairRequest { core: String::new(), code: target, profile: ProfileChoice::Existing { id: akastan_core::profiles::MAIN.into() }, trust_new, reply: tx };
+        if b.pair.send(req).is_err() {
+            return;
+        }
+        let fut: Pending<String> = Box::pin(async move { rx.await.unwrap_or_else(|_| Err("client arrêté".into())) });
+        self.run("join", fut, cx, |w, r, _, _| match r {
+            Ok(_) => w.message = None,
+            Err(e) => w.message = Some((e, true)),
+        });
+    }
+
+    /// Le serveur par défaut, rejoint d'office en arrivant sur le compte (une fois).
+    fn auto_join(&mut self, cx: &mut Context<Self>) {
+        let d = transport_default();
+        if self.backend.is_some() && !d.is_empty() && !self.custom_server && !self.auto_joined && !self.link().paired && self.busy.is_none() {
+            self.auto_joined = true;
+            self.join_server(d.to_string(), false, cx);
+        }
+    }
+
+    /// « Vérifier maintenant » : l'administrateur a-t-il accepté le compte ?
+    fn check_account(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = &self.backend else { return };
+        let remote = b.remote.clone();
+        let fut: Pending<Response> = Box::pin(async move { remote.call(Request::Me).await });
+        self.run("check", fut, cx, |w, r, _, cx| match r {
+            Ok(Response::Me { account: Some(a) }) if a.status == "actif" => {
+                w.profile.account = Some(a.email);
+                w.message = Some(("✓ Votre compte est accepté.".into(), false));
+                if w.login {
+                    w.discover(cx);
+                }
+            }
+            Ok(_) => w.message = Some(("Toujours en attente de l'administrateur. Je vérifie aussi de moi-même.".into(), false)),
+            Err(e) => w.message = Some((e, true)),
+        });
+    }
+
+    /// Arrivée sur « Votre cerveau » : le serveur a-t-il déjà un modèle pour ce profil ?
+    fn load_server_brain(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = self.backend.as_ref().filter(|b| b.state.borrow().connected) else { return };
+        let remote = b.remote.clone();
+        cx.spawn(async move |this, cx| {
+            let label = match remote.call(Request::Settings).await {
+                Ok(Response::Settings { settings, .. }) => settings.provider(&settings.brain.voice_provider).filter(|p| p.enabled).map(|p| format!("{} · {}", p.label, p.model)),
+                _ => None,
+            };
+            let _ = this.update(cx, |w, cx| {
+                w.server_brain = label;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Fournisseur de la carte choisie, avec l'adresse et le modèle saisis.
+    fn brain_provider(&self, cx: &App) -> Option<akastan_core::settings::Provider> {
+        let Some(BrainPick::Card(i)) = self.brain else { return None };
+        let preset = crate::settings::CATALOGUE.iter().find(|c| c.id == BRAIN_CARDS[i].0)?;
+        let mut p = preset.provider(&[]);
+        let (url, model) = (self.brain_url.read(cx).value().trim().to_string(), self.brain_model.read(cx).value().trim().to_string());
+        if matches!(preset.id, "ollama" | "api") {
+            p.base_url = url;
+            p.model = model;
+            // serveur à vous : local s'il est sur votre réseau
+            p.local = akastan_core::llm::is_local_url(&p.base_url);
+        }
+        Some(p)
+    }
+
+    /// « Tester la connexion » : la liste des modèles, lue chez le fournisseur avec cette clé.
+    fn test_brain(&mut self, cx: &mut Context<Self>) {
+        let (Some(b), Some(p)) = (&self.backend, self.brain_provider(cx)) else { return };
+        let key = Some(self.brain_key.read(cx).value().trim().to_string()).filter(|k| !k.is_empty());
+        let remote = b.remote.clone();
+        let fut: Pending<Response> = Box::pin(async move { remote.call(Request::ProviderModels { provider: Box::new(p), key }).await });
+        self.brain_test = None;
+        self.run("test", fut, cx, |w, r, _, _| {
+            w.brain_test = Some(match r {
+                Ok(Response::ProviderModels { models, .. }) => Ok(format!("✓ Ça marche : {} modèles disponibles.", models.len())),
+                Ok(_) => Err("Réponse inattendue du serveur.".into()),
+                Err(e) => Err(e),
+            });
+        });
+    }
+
+    /// Enregistre le choix du cerveau sur le serveur (fournisseur, clé dans le coffre), puis passe à la suite.
+    fn save_brain(&mut self, cx: &mut Context<Self>) {
+        let Some(pick) = self.brain else { return };
+        let Some(b) = &self.backend else { return };
+        let remote = b.remote.clone();
+        let chosen = self.brain_provider(cx);
+        let key = self.brain_key.read(cx).value().trim().to_string();
+        let fut: Pending<()> = Box::pin(async move {
+            let Response::Settings { settings, .. } = remote.call(Request::Settings).await? else { return Err("Réponse inattendue du serveur.".into()) };
+            let mut s = *settings;
+            match pick {
+                BrainPick::Server => return Ok(()),
+                BrainPick::Later => s.brain.voice_provider.clear(),
+                BrainPick::Card(_) => {
+                    let mut p = chosen.ok_or("aucun fournisseur")?;
+                    // identifiant libre parmi ceux du serveur
+                    let id = (0..).map(|k| if k == 0 { p.id.clone() } else { format!("{}-{k}", p.id) }).find(|id| s.provider(id).is_none()).unwrap_or_default();
+                    p.id = id;
+                    if !key.is_empty() {
+                        remote.call(Request::SetSecret { name: akastan_core::secrets::provider_key(&p.id), value: key }).await?;
+                    }
+                    s.brain.voice_provider = p.id.clone();
+                    s.providers.push(p);
+                }
+            }
+            s.validate().map_err(|e| e.to_string())?;
+            remote.call(Request::PutSettings { settings: Box::new(s) }).await.map(|_| ())
+        });
+        self.run("brain", fut, cx, |w, r, window, cx| match r {
+            Ok(()) => w.next(window, cx),
+            Err(e) => w.message = Some((e, true)),
+        });
     }
 
     /// Le noyau a des comptes : il faut se connecter pour aller plus loin.
@@ -262,6 +479,11 @@ impl Welcome {
         self.profile.step = to;
         self.profile.save();
         // le champ de l'écran prend le focus, sinon la fenêtre (pour Entrée)
+        match self.screen() {
+            Screen::Account => self.auto_join(cx),
+            Screen::Brain => self.load_server_brain(cx),
+            _ => {}
+        }
         match self.screen() {
             Screen::Name => self.name.read(cx).focus_handle(cx).focus(window, cx),
             Screen::Phone => self.phone.read(cx).focus_handle(cx).focus(window, cx),
@@ -344,6 +566,18 @@ impl Welcome {
                 if self.profile.account.is_some() {
                     return if self.login { self.discover(cx) } else { self.next(window, cx) };
                 }
+                let st = self.link();
+                if self.backend.is_some() && !st.paired {
+                    let typed = self.server.read(cx).value().trim().to_string();
+                    let target = if self.custom_server || typed.len() > 0 { typed } else { transport_default().to_string() };
+                    if !target.is_empty() {
+                        self.join_server(target, false, cx);
+                    }
+                    return;
+                }
+                if self.pending() {
+                    return self.check_account(cx);
+                }
                 // sans compte : facultatif tant que le noyau n'en exige pas (premier Mac, avant tout réglage)
                 if !self.accounts_required() {
                     self.next(window, cx);
@@ -384,14 +618,28 @@ impl Welcome {
                     Err(e) => w.message = Some((e, true)),
                 });
             }
+            // aperçu sans noyau : rien à enregistrer
+            Screen::Brain if self.backend.is_none() => {
+                if self.brain.is_some() {
+                    self.next(window, cx);
+                }
+            }
+            Screen::Brain => match self.brain {
+                Some(BrainPick::Card(_)) if !matches!(self.brain_test, Some(Ok(_))) => self.test_brain(cx),
+                Some(_) => self.save_brain(cx),
+                None => {}
+            },
             Screen::Ready => self.discover(cx),
             _ => self.next(window, cx),
         }
     }
 
-    fn signed_in(&mut self, r: Result<String, String>, window: &mut Window, cx: &mut Context<Self>) {
+    fn signed_in(&mut self, r: Result<crate::services::SignedIn, String>, window: &mut Window, cx: &mut Context<Self>) {
         match r {
-            Ok(addr) => {
+            // compte créé, l'administrateur doit l'accepter : l'écran l'explique (la liaison se rouvre sur ce compte)
+            Ok(s) if s.pending => self.message = None,
+            Ok(s) => {
+                let addr = s.email;
                 self.profile.account = Some(addr);
                 // compte existant : pas de questions, la sortie animée tout de suite
                 if self.login {
@@ -570,13 +818,48 @@ impl Welcome {
                     .into_any_element()
             }
             Screen::Account => {
+                let st = self.link();
+                let live = self.backend.is_some();
                 let mut c = if self.login {
-                    col().child(head("Content de vous revoir", "Connectez-vous à votre compte Akastan : votre Alfred vous attend sur le noyau."))
+                    col().child(head("Content de vous revoir", "Connectez-vous : votre Alfred, vos réglages et votre mémoire vous attendent sur le serveur."))
                 } else {
-                    col().child(head("Votre compte Akastan", "Chacun de la famille a le sien, et son propre Alfred. Votre voix, elle, ne quitte jamais ce Mac."))
+                    col().child(head("Votre compte Akastan", "Chacun de la famille a le sien, et son propre Alfred. Votre voix, elle, ne quitte jamais cet ordinateur."))
                 };
                 if let Some(a) = &self.profile.account {
                     c = c.child(text(format!("✓ Connecté : {a}"), BODY, p.success));
+                } else if live && !st.identity_alert.is_empty() {
+                    // empreinte changée : bloqué, sauf confirmation explicite (serveur réinstallé)
+                    let domain = st.identity_alert.clone();
+                    c = c
+                        .child(body(format!("⚠ L'identité du serveur {domain} a changé."), p).font_weight(FontWeight::MEDIUM))
+                        .child(caption("Par sécurité, je ne m'y connecte plus. Si l'administrateur vient de réinstaller le serveur, acceptez la nouvelle empreinte ; sinon, n'allez pas plus loin et prévenez-le.", p))
+                        .child(div().flex().child(secondary_button("ob-trust", "Accepter la nouvelle empreinte", p).on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                            w.join_server(domain.clone(), true, cx);
+                        }))));
+                } else if live && !st.paired {
+                    let d = transport_default();
+                    if !d.is_empty() && !self.custom_server {
+                        c = c.child(body(format!("Serveur : {d}"), p)).child(div().flex().child(later_link("ob-custom", "Serveur personnalisé", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                            w.custom_server = true;
+                            w.server.read(cx).focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }))));
+                    } else {
+                        c = c.child(field(&self.server, true, p)).child(caption("L'adresse donnée par votre administrateur, ou une invitation reçue.", p));
+                        if !d.is_empty() {
+                            c = c.child(div().flex().child(later_link("ob-default", "Serveur par défaut", p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                                w.custom_server = false;
+                                cx.notify();
+                            }))));
+                        }
+                    }
+                } else if live && !st.connected {
+                    c = c.child(caption(if st.problem.is_empty() { "Connexion au serveur…".to_string() } else { st.problem.clone() }, p));
+                } else if self.pending() {
+                    let who = st.account.as_ref().map(|a| a.email.clone()).unwrap_or_default();
+                    c = c
+                        .child(text("Compte créé, en attente de validation par l'administrateur.", BODY, p.text).font_weight(FontWeight::MEDIUM))
+                        .child(caption(format!("{who} attend son accord. Je vérifie de moi-même et je continue dès qu'il accepte ; vous pouvez aussi fermer et revenir plus tard, je reprendrai ici."), p));
                 } else {
                     for (id, label, with, icon) in [("ob-google", "Continuer avec Google", SignIn::Google, Brand::Google), ("ob-discord", "Continuer avec Discord", SignIn::Discord, Brand::Discord)] {
                         let running = busy == Some(id);
@@ -594,11 +877,60 @@ impl Welcome {
                                 })),
                         );
                     }
-                    if !self.accounts_required() {
-                        c = c.child(caption("Le premier compte devient administrateur du noyau.", p));
-                    }
+                    c = c.child(caption(if self.login { "Le même compte qu'à l'inscription." } else if self.accounts_required() { "Nouveau ici : le compte se crée à la première connexion." } else { "Le premier compte devient administrateur du serveur." }, p));
                 }
                 c.into_any_element()
+            }
+            Screen::Brain => {
+                let mut c = col().child(head("Votre cerveau", "Le modèle qui fait penser Alfred, chez le fournisseur de votre choix. Vous pourrez en changer à tout moment."));
+                let grid = div().flex().flex_wrap().gap(px(S2)).children(BRAIN_CARDS.iter().enumerate().map(|(i, (_, label))| {
+                    choice_card(format!("ob-brain-{i}"), label, None, self.brain == Some(BrainPick::Card(i)), p).w(px(240.0)).on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                        w.brain = Some(BrainPick::Card(i));
+                        w.brain_test = None;
+                        if let Some(c) = crate::settings::CATALOGUE.iter().find(|c| c.id == BRAIN_CARDS[i].0) {
+                            let (u, m) = (c.url.to_string(), if c.id == "api" { String::new() } else { c.model.to_string() });
+                            w.brain_url.update(cx, |s, cx| s.set_value(u, window, cx));
+                            w.brain_model.update(cx, |s, cx| s.set_value(m, window, cx));
+                        }
+                        w.brain_key.read(cx).focus_handle(cx).focus(window, cx);
+                        cx.notify();
+                    }))
+                }));
+                c = c.child(grid);
+                if let Some(BrainPick::Card(i)) = self.brain {
+                    let id = BRAIN_CARDS[i].0;
+                    let preset = crate::settings::CATALOGUE.iter().find(|c| c.id == id);
+                    if matches!(id, "ollama" | "api") {
+                        c = c.child(field(&self.brain_url, false, p)).child(field(&self.brain_model, false, p));
+                    }
+                    if preset.is_some_and(|c| c.needs_key()) || id == "api" {
+                        c = c.child(field(&self.brain_key, true, p));
+                    }
+                    c = c.child(match &self.brain_test {
+                        Some(Ok(m)) => text(m.clone(), CAPTION, p.success),
+                        Some(Err(e)) => text(e.clone(), CAPTION, p.danger),
+                        None => caption(match id {
+                            "anthropic" => "Clé : console.anthropic.com → API Keys.",
+                            "openai" => "Clé : platform.openai.com → API keys.",
+                            "mistral" => "Clé : console.mistral.ai → API Keys.",
+                            "openrouter" => "Clé : openrouter.ai → Keys.",
+                            "ollama" => "Adresse de votre serveur (http://192.168.1.10:11434) et nom du modèle.",
+                            _ => "Adresse de l'API (…/v1), modèle et clé.",
+                        }, p),
+                    });
+                }
+                let mut others = div().flex().flex_col().gap(px(S2)).mt(px(S2));
+                if let Some(label) = &self.server_brain {
+                    others = others.child(choice_card("ob-brain-server".to_string(), "Garder le modèle du serveur", Some(label.as_str()), self.brain == Some(BrainPick::Server), p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                        w.brain = Some(BrainPick::Server);
+                        cx.notify();
+                    })));
+                }
+                others = others.child(choice_card("ob-brain-later".to_string(), "Configurer plus tard", Some("Dans Réglages → Cerveau. D'ici là, je ne peux pas converser."), self.brain == Some(BrainPick::Later), p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                    w.brain = Some(BrainPick::Later);
+                    cx.notify();
+                })));
+                c.child(others).into_any_element()
             }
             Screen::Mic => {
                 let c = col().child(head("Pour vous entendre, j'ai besoin du micro.", "Votre voix est comprise sur ce Mac ; le son n'est jamais envoyé."));
@@ -691,6 +1023,10 @@ impl Welcome {
             return (
                 match b {
                     "call" => "Appel en cours…",
+                    "join" => "Connexion au serveur…",
+                    "check" => "Vérification…",
+                    "test" => "Essai…",
+                    "brain" => "Enregistrement…",
                     _ => "Un instant…",
                 },
                 false,
@@ -701,8 +1037,19 @@ impl Welcome {
             Screen::Name => ("Continuer", !self.name.read(cx).value().trim().is_empty()),
             Screen::Address => ("Continuer", self.profile.address.is_some()),
             Screen::Account if self.profile.account.is_some() => ("Continuer", true),
+            Screen::Account if self.backend.is_some() && !self.link().identity_alert.is_empty() => ("Serveur bloqué", false),
+            Screen::Account if self.backend.is_some() && !self.link().paired => ("Rejoindre le serveur", !transport_default().is_empty() && !self.custom_server || !self.server.read(cx).value().trim().is_empty()),
+            Screen::Account if self.backend.is_some() && !self.link().connected => ("Connexion au serveur…", false),
+            Screen::Account if self.pending() => ("Vérifier maintenant", true),
             Screen::Account if self.accounts_required() => ("Connectez-vous pour continuer", false),
             Screen::Account => ("Plus tard", true),
+            Screen::Brain => match self.brain {
+                None => ("Choisissez une option", false),
+                Some(BrainPick::Later) => ("Continuer sans cerveau", true),
+                Some(BrainPick::Server) => ("Continuer", true),
+                Some(BrainPick::Card(_)) if matches!(self.brain_test, Some(Ok(_))) => ("Enregistrer et continuer", true),
+                Some(BrainPick::Card(_)) => ("Tester la connexion", true),
+            },
             Screen::Mic => match self.mic {
                 MicState::Granted => ("Continuer", true),
                 MicState::Asking => ("Continuer", true),
@@ -732,6 +1079,11 @@ pub(crate) fn alfred_mark(p: &Palette, scale: f32, breath: f32, phase: f32) -> i
             .absolute()
             .inset_0(),
     )
+}
+
+/// Serveur fixé à la compilation (`AKASTAN_DEFAULT_SERVER`), vide sinon.
+fn transport_default() -> &'static str {
+    akastan_link::transport::DEFAULT_SERVER
 }
 
 /// Largeur de la colonne de l'écran de bienvenue.
@@ -1213,7 +1565,7 @@ impl Render for Welcome {
                 .items_center()
                 .justify_end()
                 .gap(px(S3))
-                .when(screen.skippable() && !self.login, |d| d.child(later_link("welcome-later", "Plus tard", &p).mr(px(S2)).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.next(window, cx)))))
+                .when(screen.skippable() && !self.login && !(screen == Screen::Account && self.backend.is_some() && (self.accounts_required() || !self.link().paired)), |d| d.child(later_link("welcome-later", "Plus tard", &p).mr(px(S2)).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.next(window, cx)))))
                 .when(current > 0 && screen != Screen::Ready, |d| {
                     d.child(
                         secondary_button("welcome-back", "Retour", &p)
@@ -1344,7 +1696,8 @@ impl Render for Welcome {
 
 /// Fenêtre d'accueil, en plein écran sans bord : ni coins arrondis, ni Dock, ni barre de menu. Plein écran
 /// « simple » (pas d'espace macOS séparé, donc pas de glissement d'écran avant la goutte).
-pub fn open(services: Services, backend: Option<Backend>, cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
+/// `reconnect` : droit à l'écran du compte (empreinte du serveur changée, déconnexion), sans les questions.
+pub fn open(services: Services, backend: Option<Backend>, reconnect: bool, cx: &mut App) -> Option<gpui_kit::AnyWindowHandle> {
     // champs de saisie : thème sombre, curseur et sélection à l'accent (sinon texte sombre sur fond sombre)
     {
         use gpui_kit::component::theme::{Theme, ThemeMode};
@@ -1370,7 +1723,7 @@ pub fn open(services: Services, backend: Option<Backend>, cx: &mut App) -> Optio
     };
     gpui_kit::open_window(opts, cx, move |window, cx| {
         window.toggle_simple_fullscreen();
-        cx.new(|cx| Welcome::new(services, backend, window, cx))
+        cx.new(|cx| Welcome::new(services, backend, reconnect, window, cx))
     })
     .ok()
     .map(|(h, _)| h)
@@ -1380,7 +1733,7 @@ pub fn open(services: Services, backend: Option<Backend>, cx: &mut App) -> Optio
 pub fn run_preview() {
     gpui_kit::application().run(|cx: &mut App| {
         gpui_kit::init(cx);
-        if open(Services::mock(), None, cx).is_none() {
+        if open(Services::mock(), None, false, cx).is_none() {
             eprintln!("akastan : accueil impossible à ouvrir");
             cx.quit();
         }

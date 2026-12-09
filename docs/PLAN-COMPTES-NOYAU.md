@@ -88,6 +88,6 @@ Total : environ 10 jours de travail.
   - `"public_signup": true` dans `sso.json` ouvre l'inscription ;
   - la carte Anthropic passe par l'API Messages native ;
   - le serveur par défaut se fixe à la compilation : `AKASTAN_DEFAULT_SERVER`.
-- Lot 2 : accueil Connexion / Création, étape « Votre cerveau ».
+- **Lot 2 fait le 09/12** : accueil Goutte → Compte (serveur, empreinte à accepter, attente d’accord), Création → questions + « Votre cerveau » (essai de la clé) + voix → sortie ; « Configurer plus tard » renvoie vers Réglages → Cerveau.
 - Lot 3 : Réglages (Compte, Cerveau simple, Avancé).
 - Lot 4 : noyau sous Linux.

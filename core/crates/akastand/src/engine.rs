@@ -1841,6 +1841,9 @@ impl Engine {
     }
 
     async fn open_home_session(self: &Arc<Self>, s: &Settings) -> Result<(Box<dyn akastan_brain::Session>, akastan_brain::tools::ToolBox), String> {
+        if s.brain.voice_provider.is_empty() {
+            return Err(NO_BRAIN.into());
+        }
         let provider = s.provider(&s.brain.voice_provider).cloned().ok_or("fournisseur introuvable")?;
         let tools = alfred::toolbox(self.actions.clone(), self.hud.clone(), self.weather.clone(), self.mcp_view().await, Some((self.settings.clone(), self.settings_path.clone())));
         tools.set_ner(self.ner.clone());
@@ -2191,6 +2194,9 @@ impl Engine {
                     return Ok((session, tools));
                 }
                 let id = s.phone_provider_id().to_string();
+                if id.is_empty() {
+                    return Err(NO_BRAIN.into());
+                }
                 let provider = s.provider(&id).cloned().ok_or("fournisseur introuvable")?;
                 let tools = alfred::toolbox(me.actions.clone(), me.hud.clone(), me.weather.clone(), me.mcp_view().await, (!phone).then(|| (me.settings.clone(), me.settings_path.clone())));
                 tools.set_ner(me.ner.clone());
@@ -2594,6 +2600,9 @@ pub(crate) fn local_llm(s: &akastan_core::settings::Settings, vault: &Vault, tim
         _ => anyhow::bail!("le fournisseur local doit être un Ollama ou un serveur local compatible OpenAI"),
     })
 }
+
+/// Aucun cerveau choisi (« Configurer plus tard » à l'accueil).
+pub const NO_BRAIN: &str = "aucun cerveau choisi";
 
 struct LocalJudge {
     router: Arc<Router>,

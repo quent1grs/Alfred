@@ -582,6 +582,20 @@ impl RemoteHome {
             }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
+                // pas encore de cerveau (ou sa clé manque) : le dire, et ouvrir Réglages → Cerveau
+                let setup = e == crate::engine::NO_BRAIN || e.contains("clé d'API manquante");
+                let text = if e == crate::engine::NO_BRAIN {
+                    "Je n'ai pas encore de cerveau : choisissez un fournisseur dans Réglages → Cerveau, j'ouvre la page.".to_string()
+                } else if setup {
+                    format!("{e}. J'ouvre Réglages → Cerveau.")
+                } else {
+                    format!("Mon cerveau ne répond pas : {e}")
+                };
+                self.hud(HudCommand::Show(akastan_core::hud::Card::new("cerveau-absent", akastan_core::hud::CardKind::Info, "Cerveau d'Alfred").rows(vec![akastan_core::hud::Row::text(text.clone())])));
+                if setup {
+                    self.hud(HudCommand::OpenSettingsAt { page: "cerveau".into(), focus: String::new() });
+                    self.say_text(&text).await;
+                }
                 self.hud(HudCommand::Presence(Presence::Idle));
                 self.conversation(false);
                 None

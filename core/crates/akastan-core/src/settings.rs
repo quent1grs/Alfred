@@ -910,7 +910,8 @@ impl Settings {
                 return bad(format!("{} : modèle manquant", p.label));
             }
         }
-        if self.provider(&self.brain.voice_provider).is_none() {
+        // vide : aucun cerveau choisi pour l'instant (« Configurer plus tard ») ; Alfred renvoie alors vers les Réglages
+        if !self.brain.voice_provider.is_empty() && self.provider(&self.brain.voice_provider).is_none() {
             return bad(format!("fournisseur d'Alfred inconnu : {}", self.brain.voice_provider));
         }
         match self.provider(&self.brain.local_provider) {

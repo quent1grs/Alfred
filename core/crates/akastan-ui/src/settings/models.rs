@@ -90,8 +90,8 @@ impl SettingsWindow {
                         let c = &CATALOGUE[n];
                         this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                         let _ = this.edit(|st| {
-                            let id = (0..).map(|k| if k == 0 { c.id.to_string() } else { format!("{}-{k}", c.id) }).find(|id| !st.providers.iter().any(|p| p.id == *id)).unwrap_or_default();
-                            st.providers.push(Provider { id, label: c.name.into(), kind: c.kind, base_url: c.url.into(), model: c.model.into(), local: c.local, enabled: true, reasoning_effort: String::new() });
+                            let p = c.provider(&st.providers);
+                            st.providers.push(p);
                         });
                         cx.notify();
                     }))
@@ -198,21 +198,33 @@ impl SettingsWindow {
 }
 
 /// Fournisseurs proposés à l'ajout : adresse préremplie, le modèle se choisit ensuite dans la liste du fournisseur.
-struct Preset {
-    id: &'static str,
-    label: &'static str,
-    name: &'static str,
-    kind: ProviderKind,
-    url: &'static str,
-    model: &'static str,
-    local: bool,
+pub(crate) struct Preset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub name: &'static str,
+    pub kind: ProviderKind,
+    pub url: &'static str,
+    pub model: &'static str,
+    pub local: bool,
+}
+
+impl Preset {
+    /// Fournisseur prêt à enregistrer, sous un identifiant libre parmi `taken`.
+    pub fn provider(&self, taken: &[Provider]) -> Provider {
+        let id = (0..).map(|k| if k == 0 { self.id.to_string() } else { format!("{}-{k}", self.id) }).find(|id| !taken.iter().any(|p| p.id == *id)).unwrap_or_default();
+        Provider { id, label: self.name.into(), kind: self.kind, base_url: self.url.into(), model: self.model.into(), local: self.local, enabled: true, reasoning_effort: String::new() }
+    }
+
+    pub fn needs_key(&self) -> bool {
+        !self.local && self.kind != ProviderKind::ClaudeCli
+    }
 }
 
 const fn api(id: &'static str, label: &'static str, url: &'static str, model: &'static str) -> Preset {
     Preset { id, label, name: label, kind: ProviderKind::OpenAi, url, model, local: false }
 }
 
-const CATALOGUE: [Preset; 11] = [
+pub(crate) const CATALOGUE: [Preset; 11] = [
     Preset { id: "ferme", label: "Ferme sur site (vLLM, LM Studio, TGI…)", name: "Ferme de modèles", kind: ProviderKind::OpenAi, url: "http://192.168.1.10:8000/v1", model: "modele", local: true },
     Preset { id: "ollama", label: "Ollama sur un autre serveur", name: "Ollama du réseau", kind: ProviderKind::Ollama, url: "http://192.168.1.10:11434", model: "qwen3:8b", local: true },
     api("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4.1"),

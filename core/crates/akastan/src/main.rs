@@ -105,7 +105,7 @@ fn main() {
             Some(n) => ProfileChoice::New { nickname: n.clone() },
             None => ProfileChoice::Existing { id: args.iter().position(|a| a == "--profile").and_then(|i| args.get(i + 1)).cloned().unwrap_or_else(|| akastan_core::profiles::MAIN.into()) },
         };
-        let r = runtime.block_on(dev.pair(&core, &code, profile));
+        let r = runtime.block_on(dev.pair(&core, &code, profile, false));
         match r {
             Ok(n) => {
                 println!("Appairé au noyau {core}. Alfred vous appellera « {n} ».");

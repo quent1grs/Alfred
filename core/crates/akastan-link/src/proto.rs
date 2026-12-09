@@ -121,6 +121,9 @@ pub enum Request {
     Try { need: String },
     /// Fin de l'assistant de démarrage.
     Onboarded,
+    /// Compte connecté sur cet appareil, relu (compte en attente : l'administrateur l'a-t-il accepté ?). Accepté :
+    /// la liaison se rouvre sur son profil.
+    Me,
     /// Modèles proposés par ce fournisseur (lus chez lui) : réglage en cours d'édition, clé tout juste saisie ou, à
     /// défaut, celle du coffre (seulement si l'adresse n'a pas changé : la clé ne part jamais ailleurs).
     ProviderModels { provider: Box<akastan_core::settings::Provider>, key: Option<String> },
@@ -204,6 +207,7 @@ pub enum Response {
     /// Connexion faite. `status` « en_attente » : l'appareil attend l'accord de l'administrateur. `relink` : la
     /// liaison va se rouvrir sur le profil du compte.
     SignedIn { account: AccountInfo, relink: bool },
+    Me { account: Option<AccountInfo> },
     /// Modèles annoncés par un fournisseur.
     ProviderModels { id: String, models: Vec<String> },
     /// Droits Gmail et agenda accordés pour ce compte Google.

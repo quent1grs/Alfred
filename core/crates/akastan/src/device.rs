@@ -80,11 +80,11 @@ impl Device {
 
     /// Appairage : code court (noyau cherché sur le réseau local) ou invitation (noyau joint de partout), puis code
     /// à usage unique. `core` : adresse directe facultative.
-    pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice) -> Result<String, String> {
+    pub async fn pair(&self, core: &str, code: &str, profile: ProfileChoice, trust_new: bool) -> Result<String, String> {
         if transport::parse_pairing_code(code).is_none()
             && let Some(domain) = transport::server_domain(code)
         {
-            return self.join(&domain).await;
+            return self.join(&domain, trust_new).await;
         }
         let (_, expect) = transport::parse_pairing_code(code).ok_or("Saisissez l'adresse du serveur (akastan.exemple.fr), un code du noyau ou une invitation « akastan:… ».")?;
         let ep = self.endpoint().await?;
@@ -118,14 +118,18 @@ impl Device {
 
     /// Serveur hébergé : empreinte lue dans son DNS (épinglée ensuite), essai de connexion, puis l'appareil attend
     /// en salle d'attente qu'on se connecte à un compte (aucun code d'appairage).
-    async fn join(&self, domain: &str) -> Result<String, String> {
+    async fn join(&self, domain: &str, trust_new: bool) -> Result<String, String> {
         let id = transport::resolve_server(domain).await?;
         if let Some(old) = ClientConfig::load(&self.config_path)
             && old.server == domain
             && old.core_fingerprint != id
         {
-            tracing::warn!(serveur = %domain, "empreinte du serveur changée : connexion refusée");
-            return Err(akastan_link::client::identity_changed(domain));
+            if !trust_new {
+                tracing::warn!(serveur = %domain, "empreinte du serveur changée : connexion refusée");
+                self.set_state(|s| s.identity_alert = domain.to_string());
+                return Err(akastan_link::client::identity_changed(domain));
+            }
+            tracing::warn!(serveur = %domain, "nouvelle empreinte du serveur acceptée par Monsieur");
         }
         let ep = self.endpoint().await?;
         let conn = tokio::time::timeout(Duration::from_secs(20), ep.connect(&Expect::Pinned(id.clone()), None))
@@ -144,6 +148,7 @@ impl Device {
                 self.set_state(|s| {
                     s.paired = true;
                     s.problem.clear();
+                    s.identity_alert.clear();
                 });
                 self.paired.notify_waiters();
                 Ok(nickname)
@@ -163,7 +168,7 @@ impl Device {
         let Some(dir) = local_core_dir() else { return false };
         let Some(code) = local_pairing_code(&dir) else { return false };
         let core = format!("127.0.0.1:{}", akastan_link::proto::PORT);
-        match self.pair(&core, &code, ProfileChoice::Existing { id: akastan_core::profiles::MAIN.into() }).await {
+        match self.pair(&core, &code, ProfileChoice::Existing { id: akastan_core::profiles::MAIN.into() }, false).await {
             Ok(_) => {
                 tracing::info!("appairé au noyau local");
                 true
@@ -189,7 +194,7 @@ impl Device {
         let me = self.clone();
         tokio::spawn(async move {
             while let Some(p) = pairs.recv().await {
-                let r = me.pair(&p.core, &p.code, p.profile).await;
+                let r = me.pair(&p.core, &p.code, p.profile, p.trust_new).await;
                 let _ = p.reply.send(r);
             }
         });
@@ -276,6 +281,7 @@ impl Device {
                     backoff = Duration::from_secs(1);
                     failures = 0;
                     alert = false;
+                    self.set_state(|s| s.identity_alert.clear());
                     local_check(&self.local, "Liaison avec le noyau", Health::Ok, Some(t0.elapsed().as_millis() as u32), place);
                     self.session(conn).await;
                 }
@@ -291,6 +297,7 @@ impl Device {
                     self.set_state(|s| {
                         s.connected = false;
                         s.problem = if changed { akastan_link::client::identity_changed(&cfg.server) } else { "noyau injoignable : nouvel essai…".to_string() };
+                        s.identity_alert = if changed { cfg.server.clone() } else { String::new() };
                     });
                     if fresh {
                         tracing::warn!(serveur = %cfg.server, "le DNS annonce une autre empreinte que celle épinglée");

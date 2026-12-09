@@ -230,6 +230,7 @@ mod mcp;
 mod medic;
 mod memory;
 mod models;
+pub(crate) use models::CATALOGUE;
 mod phone;
 mod privacy;
 mod profile;
@@ -501,7 +502,7 @@ impl SettingsWindow {
                 self.models_loading.remove(&id);
                 self.provider_models.insert(id, models);
             }
-            Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
+            Ok(Response::Me { .. }) | Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
             Ok(Response::Done) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();

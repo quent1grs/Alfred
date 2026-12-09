@@ -140,10 +140,17 @@ pub enum SignIn {
     Discord,
 }
 
+/// Connexion faite : adresse du compte, et s'il attend encore l'accord de l'administrateur.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedIn {
+    pub email: String,
+    pub pending: bool,
+}
+
 /// Compte Akastan, tenu par le noyau : chaque membre de la famille a le sien (et son propre Alfred).
 pub trait AccountService: Send + Sync {
-    /// Connexion par Google ou Discord (navigateur) ; renvoie l'adresse du compte.
-    fn sign_in(&self, with: SignIn) -> Pending<String>;
+    /// Connexion ou inscription par Google ou Discord (navigateur).
+    fn sign_in(&self, with: SignIn) -> Pending<SignedIn>;
 }
 
 /// Résultat d'une phrase lue pour l'empreinte vocale.
@@ -209,11 +216,11 @@ fn later<T: Send + 'static>(ms: u64, f: impl FnOnce() -> Result<T, String> + Sen
 }
 
 impl AccountService for Mock {
-    fn sign_in(&self, with: SignIn) -> Pending<String> {
-        later(1200, move || Ok(match with {
+    fn sign_in(&self, with: SignIn) -> Pending<SignedIn> {
+        later(1200, move || Ok(SignedIn { email: match with {
             SignIn::Google => "vous@gmail.com".into(),
             SignIn::Discord => "vous@discord.fr".into(),
-        }))
+        }, pending: false }))
     }
 }
 

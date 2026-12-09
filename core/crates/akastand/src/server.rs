@@ -343,6 +343,15 @@ impl Core {
     async fn account_request(&self, device: &Device, req: Request) -> Result<(Result<Response, String>, bool), Request> {
         let admin = |r: Result<Response, String>| if self.is_admin(device) { r } else { Err("Réservé à l'administrateur.".into()) };
         Ok(match req {
+            Request::Me => {
+                let a = self.accounts.get(&device.account);
+                // accepté depuis : l'appareil passe sur le profil du compte
+                let relink = a.as_ref().is_some_and(|a| a.status == ACTIVE && device.profile != a.profile);
+                if let Some(a) = a.as_ref().filter(|_| relink) {
+                    self.devices.bind(&device.id, &a.id, &a.profile);
+                }
+                (Ok(Response::Me { account: a.map(|a| a.info()) }), relink)
+            }
             Request::SsoProviders => {
                 let c = self.accounts.sso();
                 (Ok(Response::SsoProviders { google: c.client("google").is_some(), discord: c.client("discord").is_some() }), false)
@@ -557,7 +566,7 @@ impl Core {
                 Response::Done
             }
             // traitées par `account_request` avant d'arriver ici
-            Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } => return Err("requête de compte inattendue".into()),
+            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } => return Err("requête de compte inattendue".into()),
             Request::PairCode => {
                 let (code, invitation) = self.new_pairing();
                 Response::PairCode { code, invitation, expires_in_secs: 600 }
