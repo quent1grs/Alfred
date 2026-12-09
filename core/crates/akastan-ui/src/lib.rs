@@ -531,7 +531,8 @@ pub fn run(cfg: UiConfig) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 let s = st.borrow_and_update().clone();
-                if !demo && (!s.paired || (s.connected && !s.onboarded) || needs_sign_in(&s)) {
+                // nouvel appareil sur un noyau déjà accueilli : son propre accueil (connexion) tant qu'il n'est pas fini
+                if !demo && (!s.paired || (s.connected && (!s.onboarded || !services::Profile::load().done)) || needs_sign_in(&s)) {
                     cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
                 }
                 if st.changed().await.is_err() {
