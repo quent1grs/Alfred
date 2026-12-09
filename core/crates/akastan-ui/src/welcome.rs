@@ -1,8 +1,8 @@
-//! Accueil grand public, en dix écrans après l'ouverture de la goutte : une question par écran, un bouton
+//! Accueil grand public, en neuf écrans après l'ouverture de la goutte : une question par écran, un bouton
 //! principal, « Retour », et « Plus tard » quand l'étape ne bloque pas. Entrée vaut « Continuer ».
 //!
-//! 1 Bienvenue · 2 Prénom · 3 Formule · 4 Âge · 5 Compte · 6 Micro · 7 Votre voix · 8 E-mails et agenda ·
-//! 9 Téléphone · 10 C'est prêt.
+//! 1 Bienvenue · 2 Prénom · 3 Formule · 4 Compte · 5 Micro · 6 Votre voix · 7 E-mails et agenda ·
+//! 8 Téléphone · 9 C'est prêt.
 //!
 //! Dès l'écran de bienvenue, deux chemins : « Créer un compte » ouvre ce parcours ; « Se connecter » mène
 //! directement à l'écran Compte, puis, une fois connecté, à la sortie animée (entrée, connexion, sortie, sans les
@@ -35,7 +35,7 @@ use crate::ambience::{AMBIENCES, Ambience};
 use crate::companion::{Card, companion_card};
 use crate::step_wave::StepWave;
 use gpui_kit::base::spring;
-use crate::services::{Address, AgeRange, MailAccount, MailProvider, Pending, Profile, Services, SignIn, format_french, international};
+use crate::services::{Address, MailAccount, MailProvider, Pending, Profile, Services, SignIn, format_french, international};
 use crate::voice_calib::{CalibrationDone, VoiceCalibration};
 
 /// Écrans, dans l'ordre.
@@ -44,7 +44,6 @@ enum Screen {
     Welcome,
     Name,
     Address,
-    Age,
     Account,
     Mic,
     Voice,
@@ -53,12 +52,12 @@ enum Screen {
     Ready,
 }
 
-const SCREENS: [Screen; 10] = [Screen::Welcome, Screen::Name, Screen::Address, Screen::Age, Screen::Account, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
+const SCREENS: [Screen; 9] = [Screen::Welcome, Screen::Name, Screen::Address, Screen::Account, Screen::Mic, Screen::Voice, Screen::Mail, Screen::Phone, Screen::Ready];
 
 impl Screen {
     /// Étape qu'on peut remettre à plus tard.
     fn skippable(self) -> bool {
-        matches!(self, Screen::Address | Screen::Age | Screen::Account | Screen::Mic | Screen::Voice | Screen::Mail | Screen::Phone)
+        matches!(self, Screen::Address | Screen::Account | Screen::Mic | Screen::Voice | Screen::Mail | Screen::Phone)
     }
 
     /// Nom de l'étape dans la colonne de gauche.
@@ -67,7 +66,6 @@ impl Screen {
             Screen::Welcome => "Bienvenue",
             Screen::Name => "Prénom",
             Screen::Address => "Formule",
-            Screen::Age => "Âge",
             Screen::Account => "Compte",
             Screen::Mic => "Micro",
             Screen::Voice => "Votre voix",
@@ -345,11 +343,6 @@ impl Welcome {
                     self.next(window, cx);
                 }
             }
-            Screen::Age => {
-                if self.profile.age.is_some() {
-                    self.next(window, cx);
-                }
-            }
             Screen::Account => {
                 if self.profile.account.is_some() {
                     return if self.login { self.discover(cx) } else { self.next(window, cx) };
@@ -594,16 +587,6 @@ impl Welcome {
                     })))
                     .into_any_element()
             }
-            Screen::Age => col()
-                .child(head("Quel âge avez-vous ?", "Pour régler la taille du texte et le débit de ma voix. Rien d'autre."))
-                .child(div().flex().flex_col().gap(px(S2)).children(AgeRange::ALL.into_iter().map(|a| {
-                    choice_card(format!("ob-age-{a:?}"), a.label(), None, self.profile.age == Some(a), p).min_h(px(52.0)).py(px(S2)).on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
-                        w.profile.age = Some(a);
-                        w.profile.save();
-                        cx.notify();
-                    }))
-                })))
-                .into_any_element(),
             Screen::Account => {
                 let mut c = if self.login {
                     col().child(head("Content de vous revoir", "Connectez-vous à votre compte Akastan : vos réglages vous suivent."))
@@ -736,7 +719,6 @@ impl Welcome {
             Screen::Welcome => ("Créer un compte", true),
             Screen::Name => ("Continuer", !self.name.read(cx).value().trim().is_empty()),
             Screen::Address => ("Continuer", self.profile.address.is_some()),
-            Screen::Age => ("Continuer", self.profile.age.is_some()),
             Screen::Account if self.profile.account.is_some() => ("Continuer", true),
             Screen::Account if self.code_sent_to.is_some() => ("Valider le code", self.code.read(cx).value().chars().filter(char::is_ascii_digit).count() == 6),
             Screen::Account => ("Recevoir un code", self.email.read(cx).value().contains('@')),

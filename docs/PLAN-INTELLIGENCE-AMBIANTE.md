@@ -241,7 +241,9 @@ local, sur le processeur, sans cloud.
   courte » à chaque conversation, alertes en cartes silencieuses, interruption au casque seulement sans empreinte.
   À l'activation, le panneau des modes du micro de macOS s'ouvre (« Isolation de la voix »).
 - Devant le Mac (`akastand/src/attention.rs`, `at_desk`) : clavier ou souris il y a moins de 2 min, ou open space →
-  alertes du Vigile, actions préparées et comptes rendus de veille en cartes silencieuses, sans voix.
+  alertes du Vigile, actions préparées et comptes rendus de veille en cartes silencieuses, sans voix ; briefing du
+  matin et fiche 30 min avant un rendez-vous composés en silence (`HomeCommand::AskQuiet`), la réponse en carte.
+- Accueil : écran « Âge » retiré (neuf écrans), tranche d'âge supprimée du profil (elle ne servait à rien).
 Non validé sur la voix de Monsieur (enrôlement, filtre « Alfred », parler en appuyant, casque, open space).
 
 ### 6.6 Ordre de réalisation

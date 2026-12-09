@@ -107,6 +107,9 @@ pub enum HomeCommand {
     Alert { urgent: bool, summary: String },
     /// Consigne du moteur traitée comme un tour (briefing, rappel) : Alfred répond à voix haute.
     Ask(String),
+    /// Comme [`HomeCommand::Ask`], mais en silence (Monsieur devant le Mac, ou open space) : la réponse d'Alfred
+    /// devient une carte du HUD intitulée `title`, sans un mot à voix haute.
+    AskQuiet { prompt: String, title: String },
     /// Phrase de Monsieur, transcrite sur son appareil ; `wake` : elle commençait par « Alfred ».
     Heard { text: String, wake: bool },
     /// Une alarme sonne : carillon, puis `text` dit à voix haute ; `context` (s'il y en a) est noté pour Alfred.

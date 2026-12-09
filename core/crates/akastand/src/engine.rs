@@ -99,6 +99,17 @@ async fn silent_cards(settings: &RwLock<Settings>) -> bool {
     settings.read().await.voice.open_space || crate::attention::at_desk()
 }
 
+/// Consigne proactive (briefing, fiche avant un rendez-vous) : dite à voix haute, ou montrée en carte silencieuse
+/// quand Monsieur est devant le Mac ou en open space.
+async fn quiet_or_spoken(settings: &RwLock<Settings>, prompt: String, title: &str) -> HomeCommand {
+    if silent_cards(settings).await {
+        tracing::info!(quoi = title, "consigne proactive en carte silencieuse");
+        HomeCommand::AskQuiet { prompt, title: title.into() }
+    } else {
+        HomeCommand::Ask(prompt)
+    }
+}
+
 impl Escalate {
     /// La phrase de l'alerte, sauf si elle doit rester une carte silencieuse.
     async fn announce(&self, urgent: bool, summary: String) {
@@ -1623,9 +1634,10 @@ impl Engine {
             }
             let ctx = self.snapshot().await;
             if let Some(h) = self.home.lock().await.as_ref() {
-                let _ = h.send(HomeCommand::Ask(format!(
+                let prompt = format!(
                     "Fais le briefing du matin de Monsieur, en quatre phrases au plus, chaleureux et direct : urgences, points mis de côté pour lui (a_signaler, regroupés en une phrase), agenda du jour, factures à payer (gmail.factures), anomalie bancaire s'il y en a une, mails restés sans réponse à relancer (gmail.boucles_ouvertes), puis une seule des propositions du jour (propositions) sous forme de question, le reste. Montre l'agenda et la météo sur le HUD sans les décrire. Données : {ctx}"
-                )));
+                );
+                let _ = h.send(quiet_or_spoken(&self.settings, prompt, "Briefing du matin").await);
                 // les points du résumé ne seront plus repris
                 let _ = self.pipeline.briefing_done().await;
             }
@@ -1659,11 +1671,12 @@ impl Engine {
                 }
                 let _ = self.db.kv_set(&key, &json!(true)).await;
                 if let Some(home) = self.home.lock().await.as_ref() {
-                    let _ = home.send(HomeCommand::Ask(format!(
+                    let prompt = format!(
                         "[Consigne d'Akastan] Rendez-vous « {} » dans 30 minutes avec {}. Prépare une carte d'une page avec hud_composer : derniers échanges avec ces personnes (gmail__search), actualité de leur entreprise si c'est utile (web), points à ne pas oublier. À voix haute, une phrase au plus.",
                         e["titre"].as_str().unwrap_or("?"),
                         people.join(", ")
-                    )));
+                    );
+                    let _ = home.send(quiet_or_spoken(&self.settings, prompt, "Rendez-vous dans 30 min").await);
                 }
             }
         }

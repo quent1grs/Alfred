@@ -395,7 +395,7 @@ impl RemoteHome {
                     }
                     // alertes récentes d'Alfred : rappelées avant chaque demande (même dans une nouvelle conversation)
                     self.remind_alerts(c).await;
-                    match self.turn(c, &said, &mut rx, &mut queue).await {
+                    match self.turn(c, &said, &mut rx, &mut queue, None).await {
                         TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
                         // une seule réponse, à la phrase entière (ou à la nouvelle demande)
                         TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
@@ -490,7 +490,7 @@ impl RemoteHome {
                     }
                     if let Some(c) = conv.as_mut() {
                         c.last_activity = Instant::now();
-                        match self.turn(c, &text, &mut rx, &mut queue).await {
+                        match self.turn(c, &text, &mut rx, &mut queue, None).await {
                             TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
                             TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
                             _ => {}
@@ -504,7 +504,21 @@ impl RemoteHome {
                     if let Some(c) = conv.as_mut() {
                         c.tools.taint();
                         let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt}");
-                        match self.turn(c, &p, &mut rx, &mut queue).await {
+                        match self.turn(c, &p, &mut rx, &mut queue, None).await {
+                            TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
+                            TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
+                            _ => {}
+                        }
+                    }
+                }
+                HomeCommand::AskQuiet { prompt, title } => {
+                    if conv.is_none() {
+                        conv = self.start(&mut hide_at).await;
+                    }
+                    if let Some(c) = conv.as_mut() {
+                        c.tools.taint();
+                        let p = format!("[Consigne d'Akastan, pas une phrase de Monsieur] {prompt} Monsieur est devant son écran : ta réponse sera affichée, pas dite.");
+                        match self.turn(c, &p, &mut rx, &mut queue, Some(&title)).await {
                             TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
                             TurnEnd::Superseded(next) => queue.insert(0, HomeCommand::Heard { text: next, wake: false }),
                             _ => {}
@@ -634,11 +648,16 @@ impl RemoteHome {
 
     /// Un tour : le cerveau écrit, la voix suit phrase par phrase ; une interruption ou « chut » coupe tout.
     /// Les autres messages reçus pendant le tour sont gardés pour après.
-    async fn turn(&self, c: &mut Conversation, said: &str, rx: &mut mpsc::UnboundedReceiver<HomeCommand>, queue: &mut Vec<HomeCommand>) -> TurnEnd {
+    /// `quiet` : réponse sans voix, montrée en carte du HUD sous ce titre (Monsieur devant le Mac).
+    async fn turn(&self, c: &mut Conversation, said: &str, rx: &mut mpsc::UnboundedReceiver<HomeCommand>, queue: &mut Vec<HomeCommand>, quiet: Option<&str>) -> TurnEnd {
         self.hud(HudCommand::Presence(Presence::Thinking));
         let cancel = CancellationToken::new();
         let (text_tx, mut text_rx) = mpsc::unbounded_channel::<String>();
-        let tts = self.tts().await;
+        let tts = if quiet.is_some() { None } else { self.tts().await };
+        let muted = quiet.is_some();
+        // en silence : les phrases d'Alfred, gardées pour la carte
+        let written = Arc::new(std::sync::Mutex::new(String::new()));
+        let written_s = written.clone();
         let voice = self.voice.clone();
         let hud = self.hud.clone();
         let cancel_v = cancel.clone();
@@ -669,6 +688,12 @@ impl RemoteHome {
                 for p in s.push(&chunk) {
                     if cancel_v.is_cancelled() {
                         break;
+                    }
+                    if muted {
+                        let mut w = written_s.lock().unwrap();
+                        w.push_str(&p);
+                        w.push(' ');
+                        continue;
                     }
                     if silent_after.is_some_and(|n| crate::screen::shown_count() > n) {
                         tracing::info!("affichage seul demandé : la voix se tait");
@@ -706,6 +731,10 @@ impl RemoteHome {
                         }
                     }
                 }
+            }
+            if muted && let Some(p) = s.finish() {
+                written_s.lock().unwrap().push_str(&p);
+                return;
             }
             if let Some(p) = s.finish()
                 && !cancel_v.is_cancelled()
@@ -747,7 +776,7 @@ impl RemoteHome {
         // (une fois par tour ; jamais pour un simple affichage, que Monsieur voit)
         let (tools, voice_a, started_a, cancel_a, engine) = (c.tools.clone(), self.voice.clone(), started.clone(), cancel.clone(), self.engine.clone());
         let acknowledge = async move {
-            if silent_after.is_some() {
+            if silent_after.is_some() || muted {
                 return;
             }
             while !thought.load(std::sync::atomic::Ordering::Relaxed) && !cancel_a.is_cancelled() {
@@ -800,6 +829,14 @@ impl RemoteHome {
             let _ = (&mut work).await; // la session se termine proprement (annulée)
         }
         tracing::info!(ms = t0.elapsed().as_millis() as u64, parle = started.load(std::sync::atomic::Ordering::Relaxed), "minutage : fin du tour");
+        // en silence : ce qu'Alfred aurait dit devient une carte
+        if let Some(title) = quiet {
+            let text = written.lock().unwrap().trim().to_string();
+            if !text.is_empty() {
+                let id = format!("silence-{}", title.to_lowercase().replace(' ', "-"));
+                self.hud(HudCommand::Show(akastan_core::hud::Card::new(id, akastan_core::hud::CardKind::Info, title.to_string()).rows(vec![akastan_core::hud::Row::text(text)])));
+            }
+        }
         c.last_activity = Instant::now();
         self.hud(HudCommand::Presence(Presence::Listening));
         end

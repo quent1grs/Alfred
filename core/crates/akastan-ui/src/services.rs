@@ -47,30 +47,6 @@ impl Address {
     }
 }
 
-/// Tranche d'âge : sert à régler la taille du texte et le débit de la voix, jamais à autre chose.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub enum AgeRange {
-    Under30,
-    From30To49,
-    From50To69,
-    Over70,
-    NoAnswer,
-}
-
-impl AgeRange {
-    pub const ALL: [AgeRange; 5] = [AgeRange::Under30, AgeRange::From30To49, AgeRange::From50To69, AgeRange::Over70, AgeRange::NoAnswer];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            AgeRange::Under30 => "Moins de 30 ans",
-            AgeRange::From30To49 => "30 à 49 ans",
-            AgeRange::From50To69 => "50 à 69 ans",
-            AgeRange::Over70 => "70 ans et plus",
-            AgeRange::NoAnswer => "Je préfère ne pas répondre",
-        }
-    }
-}
-
 /// Compte e-mail et agenda relié.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MailProvider {
@@ -105,7 +81,6 @@ pub struct MailAccount {
 pub struct Profile {
     pub name: String,
     pub address: Option<Address>,
-    pub age: Option<AgeRange>,
     /// Adresse du compte Akastan (facultatif).
     pub account: Option<String>,
     /// Empreinte vocale enregistrée (date, JJ/MM/AAAA) ; elle reste sur ce Mac.
