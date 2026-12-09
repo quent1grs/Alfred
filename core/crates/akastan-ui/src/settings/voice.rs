@@ -19,6 +19,7 @@ impl SettingsWindow {
                 self.stepper_row("idle", "Fin de conversation", "Après ce silence.", s.voice.local_idle_secs as f64, 5.0, 120.0, 5.0, " s", |s, v| s.voice.local_idle_secs = v as u32, cx),
             ], Some("Transcription et fin de parole : Modèles par besoin.")),
             self.voice_id_group(cx),
+            self.open_space_group(cx),
             adv,
         ]
     }
@@ -35,6 +36,17 @@ impl SettingsWindow {
             rows.push(div().px(px(ds::S4)).py(px(ds::S3)).child(c.clone()).into_any_element());
         }
         group(Some("Votre voix"), rows, Some("Quatre phrases lues à voix haute, environ 15 s. Sert à ne répondre qu'à vous dans un bureau partagé."))
+    }
+
+    /// Mode open space : il demande l'empreinte de la voix (sinon un collègue pourrait parler à Alfred).
+    fn open_space_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let known = self.secrets.contains(names::VOICE_ID);
+        let row = if known || self.draft.voice.open_space {
+            self.toggle_row("openspace", "Mode open space", "Alfred ne répond qu'à votre voix, reste bref à voix haute et montre ses alertes en cartes silencieuses.", self.draft.voice.open_space, |s, v| s.voice.open_space = v, cx)
+        } else {
+            row("Mode open space", "Enregistrez d'abord votre voix ci-dessus : Alfred ne doit répondre qu'à vous.", div())
+        };
+        group(Some("Bureau partagé"), vec![row], Some("Maintenez ⌥ Espace pour parler à voix basse sans dire « Alfred » ; relâchez pour envoyer. Un appui bref ouvre simplement la conversation."))
     }
 
     fn start_voice_id(&mut self, cx: &mut Context<Self>) {

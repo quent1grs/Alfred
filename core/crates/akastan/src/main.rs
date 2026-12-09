@@ -89,6 +89,7 @@ fn main() {
         barge_in: Arc::new(AtomicBool::new(false)),
         wake_word: Arc::new(AtomicBool::new(true)),
         voice_id: Arc::default(),
+        open_space: Arc::default(),
         smart_turn: Arc::new(AtomicBool::new(true)),
         unload_idle: Arc::new(AtomicBool::new(false)),
         scribe: Arc::new(AtomicBool::new(false)),

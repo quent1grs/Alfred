@@ -57,6 +57,9 @@ type Prepared = Arc<std::sync::Mutex<std::collections::HashMap<String, Alert>>>;
 /// Délai de sécurité entre l'apparition de la carte de confirmation et la prise en compte d'un « oui » vocal.
 const CONFIRM_ARM: Duration = Duration::from_millis(900);
 /// Une action préparée reste proposée 30 minutes au plus (moins si son échéance est plus proche).
+/// Carte « Bureau bruyant » et jour de sa dernière proposition.
+const OPEN_SPACE_SURFACE: &str = "open-space";
+const OPEN_SPACE_OFFER_KEY: &str = "offre_open_space";
 const PREPARED_TTL: chrono::Duration = chrono::Duration::minutes(30);
 
 /// Mise de côté d'une action préparée (« plus tard », carte expirée) : la carte se retire, le point repasse au
@@ -86,9 +89,28 @@ struct Escalate {
     recent: akastan_core::proactive::RecentAlerts,
     home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
     phone: Arc<crate::phone::Phone>,
+    settings: Arc<RwLock<Settings>>,
+}
+
+/// Monsieur est devant le Mac (clavier ou souris il y a moins de 2 min) ou en mode open space : une alerte
+/// proactive ou une action préparée reste une carte silencieuse du HUD, sans un mot. Alfred répond toujours à
+/// voix haute dès que Monsieur lui parle.
+async fn silent_cards(settings: &RwLock<Settings>) -> bool {
+    settings.read().await.voice.open_space || crate::attention::at_desk()
 }
 
 impl Escalate {
+    /// La phrase de l'alerte, sauf si elle doit rester une carte silencieuse.
+    async fn announce(&self, urgent: bool, summary: String) {
+        if silent_cards(&self.settings).await {
+            tracing::info!(urgent, "alerte en carte silencieuse (Monsieur devant le Mac ou open space)");
+            return;
+        }
+        if let Some(h) = self.home.lock().await.as_ref() {
+            let _ = h.send(HomeCommand::Alert { urgent, summary });
+        }
+    }
+
     /// Carte d'alerte + tampon des alertes récentes + annonce concrète ; `urgent` : phrase d'excuse en tête.
     async fn show(&self, a: &Alert, urgent: bool, meta: &str) {
         let kind = match a.source.as_str() {
@@ -111,9 +133,7 @@ impl Escalate {
                         let done = format!("{} : c'est fait", crate::remote_home::lower_first(&p.summary));
                         let _ = self.hud.send(HudCommand::Show(Card::new(format!("fait-{}", a.topic), kind, a.title.clone()).meta("fait seul").rows(vec![Row::text(p.summary.clone())])));
                         self.recent.push(a, &summary, Some(done.clone())).await;
-                        if let Some(h) = self.home.lock().await.as_ref() {
-                            let _ = h.send(HomeCommand::Alert { urgent, summary: format!("{summary} ; {done}") });
-                        }
+                        self.announce(urgent, format!("{summary} ; {done}")).await;
                         return;
                     }
                     // échec : on retombe sur la carte à valider
@@ -127,9 +147,7 @@ impl Escalate {
                 Ok(id) => {
                     self.prepared.lock().unwrap().insert(id.clone(), a.clone());
                     self.recent.push(a, &summary, Some(p.summary.clone())).await;
-                    if let Some(h) = self.home.lock().await.as_ref() {
-                        let _ = h.send(HomeCommand::Alert { urgent, summary: format!("{summary} ; {} : c'est prêt", crate::remote_home::lower_first(&p.summary)) });
-                    }
+                    self.announce(urgent, format!("{summary} ; {} : c'est prêt", crate::remote_home::lower_first(&p.summary))).await;
                     let (actions, db, prepared) = (self.actions.clone(), self.db.clone(), self.prepared.clone());
                     tokio::spawn(async move {
                         tokio::time::sleep(ttl.to_std().unwrap_or_default()).await;
@@ -144,9 +162,7 @@ impl Escalate {
         }
         let _ = self.hud.send(HudCommand::Show(Card::new(format!("alerte-{}", a.topic), kind, a.title.clone()).meta(meta).rows(vec![Row::text(summary.clone())])));
         self.recent.push(a, &summary, None).await;
-        if let Some(h) = self.home.lock().await.as_ref() {
-            let _ = h.send(HomeCommand::Alert { urgent, summary });
-        }
+        self.announce(urgent, summary).await;
     }
 }
 
@@ -1053,7 +1069,7 @@ impl Engine {
         let home = Arc::new(Mutex::new(None));
         let recent_alerts = akastan_core::proactive::RecentAlerts::default();
         let prepared: Prepared = Default::default();
-        let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone() });
+        let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone(), settings: settings.clone() });
         let judge_router = router.clone();
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
         let on_demand = crate::ollama::OnDemand::new(&local.base_url);
@@ -1494,7 +1510,10 @@ impl Engine {
         let quiet = self.settings.read().await.alarms.silenced(Utc::now());
         if self.presence.is_home() && self.devices_online.load(std::sync::atomic::Ordering::Relaxed) > 0 && !quiet {
             let _ = self.hud.send(HudCommand::Show(Card::new(format!("veille-{}", &w.id[..8]), CardKind::Info, "Veille").meta(short.clone()).rows(vec![Row::text(text.to_string())])));
-            if let Some(h) = self.home.lock().await.as_ref() {
+            // devant le Mac ou en open space : la carte seule, sans un mot
+            if silent_cards(&self.settings).await {
+                tracing::info!("compte rendu de veille en carte silencieuse");
+            } else if let Some(h) = self.home.lock().await.as_ref() {
                 let _ = h.send(HomeCommand::Announce { text: text.to_string(), context: format!("[Note d'Akastan] Compte rendu de ta veille « {} » : {text}", w.instruction) });
             }
         } else {
@@ -2317,6 +2336,52 @@ impl Engine {
         }
     }
 
+    /// Réglages de la voix modifiés et enregistrés (fichier relu : une modification faite dans la fenêtre des
+    /// réglages n'est pas écrasée).
+    async fn edit_voice(&self, f: impl FnOnce(&mut akastan_core::settings::Voice)) -> Result<(), String> {
+        let mut s = Settings::load(&self.settings_path).map_err(|e| e.to_string())?;
+        f(&mut s.voice);
+        s.save(&self.settings_path).map_err(|e| e.to_string())?;
+        *self.settings.write().await = s;
+        Ok(())
+    }
+
+    /// Bruit ambiant continu depuis 5 min près d'un appareil : une carte discrète propose le mode open space, une
+    /// fois par jour au plus, jamais en heures calmes ni s'il est déjà actif. Pas un mot à voix haute.
+    pub async fn offer_open_space(&self, dba: f32) {
+        let s = self.settings.read().await.clone();
+        let now = Utc::now();
+        let h = chrono::Timelike::hour(&now.with_timezone(&s.tz())) as u8;
+        let (qs, qe) = (s.general.quiet_start, s.general.quiet_end);
+        let quiet = if qs > qe { h >= qs || h < qe } else { h >= qs && h < qe };
+        if s.voice.open_space || quiet || !self.presence.is_home() {
+            return;
+        }
+        let today = now.with_timezone(&s.tz()).format("%Y-%m-%d").to_string();
+        if self.db.kv_get(OPEN_SPACE_OFFER_KEY).await.ok().flatten().and_then(|v| v.as_str().map(str::to_string)).as_deref() == Some(today.as_str()) {
+            return;
+        }
+        let _ = self.db.kv_set(OPEN_SPACE_OFFER_KEY, &json!(today)).await;
+        tracing::info!(dba = format!("{dba:.0}"), "bruit ambiant : mode open space proposé");
+        let msg = json!({"version": "1.0", "createSurface": {"surfaceId": OPEN_SPACE_SURFACE, "hud": {"zone": "haut_droite", "largeur": 340, "duree": 300},
+            "components": [
+                {"id": "root", "component": "Column", "children": ["k", "t", "b"]},
+                {"id": "k", "component": "Text", "text": "Bureau bruyant", "variant": "label"},
+                {"id": "t", "component": "Text", "text": "Passer en mode open space ? Je ne réponds qu'à votre voix, je reste bref, et vous pouvez me parler bas en maintenant ⌥ Espace."},
+                {"id": "b", "component": "Row", "justify": "end", "children": ["non", "oui"]},
+                {"id": "non", "component": "Button", "child": "non_t", "action": {"event": {"name": "akastan.open_space.non"}}},
+                {"id": "non_t", "component": "Text", "text": "Non merci"},
+                {"id": "oui", "component": "Button", "variant": "primary", "child": "oui_t", "action": {"event": {"name": "akastan.open_space.activer"}}},
+                {"id": "oui_t", "component": "Text", "text": "Activer"}
+            ]}});
+        match akastan_core::ui::UiMessage::from_a2ui(&msg) {
+            Ok(m) => {
+                let _ = self.hud.send(HudCommand::Ui(m));
+            }
+            Err(e) => tracing::warn!(erreur = %e, "carte open space"),
+        }
+    }
+
     /// Boutons des surfaces d'Akastan lui-même (`akastan.…`) : alarme qui sonne, rappels.
     async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
         let note = match name {
@@ -2364,6 +2429,20 @@ impl Engine {
                 {
                     let _ = h.send(HomeCommand::Ask(format!("Monsieur a touché « Modifier » sur l'action en attente « {summary} » (id {id}). Demande-lui en une phrase courte ce qu'il veut changer, puis appelle action__modifier avec cet id et seulement les champs changés. Ne la valide jamais toi-même.")));
                 }
+                None
+            }
+            "akastan.open_space.activer" => {
+                // proposé au bruit : mode open space pris en compte tout de suite (l'appareil l'applique de son côté)
+                let r = self.edit_voice(|v| v.open_space = true).await;
+                let _ = self.hud.send(HudCommand::Ui(akastan_core::ui::UiMessage::Delete { surface_id: OPEN_SPACE_SURFACE.into() }));
+                match r {
+                    Ok(()) => tracing::info!("mode open space activé depuis le HUD"),
+                    Err(e) => tracing::warn!(erreur = %e, "mode open space"),
+                }
+                None
+            }
+            "akastan.open_space.non" => {
+                let _ = self.hud.send(HudCommand::Ui(akastan_core::ui::UiMessage::Delete { surface_id: OPEN_SPACE_SURFACE.into() }));
                 None
             }
             "akastan.alerte.pas_pertinent" => {

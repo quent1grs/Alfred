@@ -683,6 +683,10 @@ impl SettingsWindow {
         };
         let restart = services(&next) != services(&self.settings) || secrets.keys().chain(deletes.iter()).any(|n| service_secret(n));
         if next != self.settings {
+            // mode open space qui s'active : le panneau des modes du micro de macOS (« Isolation de la voix »)
+            if next.voice.open_space && !self.settings.voice.open_space {
+                crate::mic_modes::show();
+            }
             self.send(Request::PutSettings { settings: Box::new(next.clone()) });
         }
         for (name, value) in secrets {

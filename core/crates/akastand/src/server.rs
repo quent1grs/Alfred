@@ -165,6 +165,10 @@ impl Core {
                 }
                 ToCore::Interrupt => hub.interrupt(),
                 ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
+                ToCore::Noisy { dba } => {
+                    let engine = hub.engine.clone();
+                    tokio::spawn(async move { engine.offer_open_space(dba).await });
+                }
                 ToCore::Playback { .. } => {}
                 ToCore::Screen { id, context } => crate::screen::screen_reply(id, context),
                 ToCore::Learned { steps } => crate::learn::received(steps),

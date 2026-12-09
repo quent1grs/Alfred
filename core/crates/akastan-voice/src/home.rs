@@ -371,6 +371,8 @@ pub enum Heard {
     Audio { pcm: Vec<f32>, wake: bool },
     /// Monsieur reprend la parole pendant qu'Alfred parle (le haut-parleur est déjà vidé).
     Interrupt,
+    /// Bruit ambiant continu depuis 5 minutes (dB(A) estimés) : le noyau peut proposer le mode open space.
+    Noisy { dba: f32 },
 }
 
 /// Écoute de l'appareil : micro → détection de voix → fin de parole (Smart Turn) → « Alfred » (petit modèle)
@@ -397,6 +399,8 @@ pub struct Ears {
     pub wake_word: Arc<std::sync::atomic::AtomicBool>,
     /// Empreinte de la voix de Monsieur (Réglages → Voix) : avec elle, « Alfred » dit par une autre voix est ignoré.
     pub voice_id: Arc<std::sync::RwLock<Option<crate::speaker::VoiceId>>>,
+    /// Mode open space : sans empreinte, l'interruption n'est permise qu'au casque ; pas de proposition au bruit.
+    pub open_space: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Son pris pour reconnaître la voix au mot « Alfred » (le début de la phrase).
@@ -419,9 +423,11 @@ impl Ears {
             Ok(Ok(e)) => id.score(&e),
             _ => return true,
         };
+        // au casque, la voix arrive plus nette mais plus basse : seuil abaissé de 0,05
+        let threshold = id.threshold - if crate::headset::on() { 0.05 } else { 0.0 };
         // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
-        tracing::info!(score = format!("{score:.2}"), seuil = format!("{:.2}", id.threshold), moment = why, "voix de Monsieur ?");
-        score >= id.threshold
+        tracing::info!(score = format!("{score:.2}"), seuil = format!("{threshold:.2}"), moment = why, "voix de Monsieur ?");
+        score >= threshold
     }
 
     async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
@@ -496,6 +502,10 @@ impl Ears {
         // interruption refusée (autre voix que celle de Monsieur) : la phrase en cours est ignorée
         let mut stranger = false;
         let confirm = ((PRE_ROLL + BARGE_IN_SPEECH) * RATE as f32) as usize;
+        // ⌥ Espace maintenu, et bruit ambiant continu
+        let mut hold = crate::ptt::Hold::default();
+        let mut ambient = crate::ambient::Ambient::default();
+        crate::headset::start();
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
             let want = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
@@ -507,14 +517,60 @@ impl Ears {
                 tracing::info!("transcription libérée (repos)");
             }
             let _ = level(&block);
+            // parler en appuyant : prioritaire sur l'écoute habituelle (ni mot « Alfred », ni détection de voix)
+            match hold.feed(&block, crate::ptt::held(), RATE) {
+                crate::ptt::Step::Idle => {}
+                crate::ptt::Step::Began => {
+                    seg.reset();
+                    early = None;
+                    barging = false;
+                    stranger = false;
+                    ambient.pause();
+                    // geste explicite de Monsieur : Alfred se tait
+                    if self.speaker.pending_secs() > 0.05 {
+                        self.speaker.flush();
+                        let _ = out.send(Heard::Interrupt);
+                    }
+                    crate::audio::echo_processing(true);
+                    continue;
+                }
+                crate::ptt::Step::Holding | crate::ptt::Step::Tap => continue,
+                crate::ptt::Step::Done(rec) => {
+                    seg.reset();
+                    last_use = std::time::Instant::now();
+                    tracing::info!(parole_s = format!("{:.1}", rec.len() as f32 / RATE as f32), "parler en appuyant");
+                    // la conversation est déjà ouverte par l'appui ; « Alfred » en tête au cas où elle ne le serait plus
+                    if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                    } else {
+                        let said = self.full(rec).await;
+                        if !said.trim().is_empty() {
+                            let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
+                            let _ = out.send(Heard::Utterance { text, wake: true });
+                        }
+                    }
+                    continue;
+                }
+            }
             let talking = self.speaker.pending_secs() > 0.05;
-            crate::audio::echo_processing(talking || *conversation.borrow());
-            let barge_in = self.barge_in.load(std::sync::atomic::Ordering::Relaxed) || crate::audio::echo_cancelled();
+            let active = *conversation.borrow();
+            crate::audio::echo_processing(talking || active);
+            // bruit ambiant : seulement au repos (traitement de la voix coupé, Alfred muet)
+            if talking || active {
+                ambient.pause();
+            } else if ambient.feed(&block, RATE) && !self.open_space.load(std::sync::atomic::Ordering::Relaxed) {
+                let dba = ambient.last_dba.unwrap_or_default();
+                tracing::info!(dba = format!("{dba:.0}"), "bruit ambiant continu depuis 5 min");
+                let _ = out.send(Heard::Noisy { dba });
+            }
+            let headset = crate::headset::on();
+            // open space sans empreinte : un collègue pourrait couper Alfred ; interruption au casque seulement
+            let locked = self.open_space.load(std::sync::atomic::Ordering::Relaxed) && self.voice_id.read().unwrap().is_none() && !headset;
+            let barge_in = !locked && (self.barge_in.load(std::sync::atomic::Ordering::Relaxed) || crate::audio::echo_cancelled() || headset);
             if talking && !barge_in {
                 seg.reset(); // sans annulation d'écho ni casque, Alfred s'entendrait lui-même
                 continue;
             }
-            let active = *conversation.borrow();
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
             let pushed = seg.push(&block);
             gate.feed(&block, !seg.current().is_empty());

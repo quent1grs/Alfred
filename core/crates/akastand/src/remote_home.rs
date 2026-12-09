@@ -559,6 +559,11 @@ impl RemoteHome {
                 if soon && let Some(c) = crate::engine::reminders_card(&self.engine.reminders, tz).await {
                     self.hud(HudCommand::Show(c));
                 }
+                let mut session = session;
+                // open space : des collègues autour ; à voix haute, le strict nécessaire
+                if self.engine.settings.read().await.voice.open_space {
+                    session.note("[Note d'Akastan] Mode open space : Monsieur est dans un bureau partagé. À voix haute, une phrase courte au plus ; le détail va sur le HUD.").await;
+                }
                 Some(Conversation { session, tools, last_activity: Instant::now(), alerts_seen: 0 })
             }
             Err(e) => {

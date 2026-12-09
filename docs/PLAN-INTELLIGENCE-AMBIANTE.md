@@ -228,7 +228,21 @@ local, sur le processeur, sans cloud.
 - Écart au plan : sans enrôlement, l'interruption reste comme avant (pas réservée au casque) ; ce verrou viendra
   avec le mode open space (étape 5).
 - Coût : ≈ 30 Mo de mémoire en plus une fois le modèle chargé (seulement avec une empreinte enregistrée).
-Non validé sur la voix de Monsieur. Restent les étapes 4 (parler en appuyant) et 5 (casque, bruit, mode open space).
+Étapes 4 et 5 codées le 09/12 (même jour) :
+- Parler en appuyant (`akastan-voice/src/ptt.rs`) : ⌥ Espace maintenu au moins 0,4 s, tout est gardé (30 s au plus),
+  sans mot « Alfred » ni détection de voix, transcrit au relâchement. L'appui coupe Alfred s'il parlait. Un appui
+  bref ouvre la conversation comme avant.
+- Casque (`headset.rs`) : écouteurs CoreAudio sur la sortie par défaut et la prise casque, sans boucle. Bluetooth,
+  USB ou prise casque. Au casque : seuil de l'empreinte −0,05, interruption permise. Limite : une enceinte
+  Bluetooth ou USB compte comme un casque.
+- Bruit ambiant (`ambient.rs`) : médiane des blocs par fenêtre de 10 s, au repos seulement ; 5 min au-dessus de
+  55 dB(A) estimés (dBFS + 90, sans étalonnage) → carte « Bureau bruyant » une fois par jour, hors heures calmes.
+- Mode open space (Réglages → Voix → « Bureau partagé », proposé seulement avec une empreinte) : note « une phrase
+  courte » à chaque conversation, alertes en cartes silencieuses, interruption au casque seulement sans empreinte.
+  À l'activation, le panneau des modes du micro de macOS s'ouvre (« Isolation de la voix »).
+- Devant le Mac (`akastand/src/attention.rs`, `at_desk`) : clavier ou souris il y a moins de 2 min, ou open space →
+  alertes du Vigile, actions préparées et comptes rendus de veille en cartes silencieuses, sans voix.
+Non validé sur la voix de Monsieur (enrôlement, filtre « Alfred », parler en appuyant, casque, open space).
 
 ### 6.6 Ordre de réalisation
 

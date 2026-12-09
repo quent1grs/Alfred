@@ -12,6 +12,8 @@
 //!   répétitions exclues) lu une fois toutes les 10 s (30 s au repos) : une soustraction, jamais une touche ni son
 //!   contenu, rien n'est journalisé sinon l'entrée et la sortie du flow. Aucune API sans permission ne prévient
 //!   touche par touche ; ce relevé lent coûte un appel système toutes les 10 s.
+//! - Devant le Mac ([`at_desk`]) : secondes depuis la dernière action au clavier, à la souris ou au pavé
+//!   (`CGEventSourceSecondsSinceLastEventType`, sans permission), lues seulement quand une alerte part.
 
 use tokio::sync::watch;
 
@@ -23,6 +25,32 @@ pub fn watch() -> watch::Receiver<bool> {
     #[cfg(target_os = "macos")]
     tokio::spawn(typing());
     rx
+}
+
+/// Monsieur a touché le clavier, la souris ou le pavé tactile de ce Mac il y a moins de 2 minutes : il est devant
+/// l'écran, une alerte s'y affiche en silence. Un appel système, seulement au moment d'une alerte (aucun relevé).
+pub fn at_desk() -> bool {
+    idle_secs().is_some_and(|s| s < AT_DESK_SECS)
+}
+
+/// En deçà, Monsieur est devant le Mac.
+const AT_DESK_SECS: f64 = 120.0;
+
+#[cfg(target_os = "macos")]
+fn idle_secs() -> Option<f64> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    // 1 = kCGEventSourceStateHIDSystemState (le matériel, pas les événements simulés) ; ~0 = kCGAnyInputEventType
+    // SAFETY : fonction de CoreGraphics sans argument pointeur ni effet de bord.
+    let s = unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) };
+    (s.is_finite() && s >= 0.0).then_some(s)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn idle_secs() -> Option<f64> {
+    None
 }
 
 /// Relevé de la cadence de frappe : flow après 2 min à 2 frappes/s ou plus en moyenne (et au moins 1/s sur 10 des

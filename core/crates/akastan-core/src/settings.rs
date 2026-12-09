@@ -615,6 +615,9 @@ pub struct Voice {
     /// Libérer le gros modèle de transcription de l'appareil après 10 min sans conversation (≈ 1 Go rendu,
     /// ≈ 1 s de plus sur la demande suivante).
     pub unload_idle: bool,
+    /// Mode open space (phase 6.4) : mot « Alfred » soumis à l'empreinte de la voix, réponses vocales courtes,
+    /// alertes en cartes silencieuses, interruption au casque seulement sans empreinte.
+    pub open_space: bool,
 }
 
 impl Default for Voice {
@@ -630,6 +633,7 @@ impl Default for Voice {
             stt_device: "auto".into(),
             endpoint: "smart_turn".into(),
             unload_idle: false,
+            open_space: false,
         }
     }
 }

@@ -43,6 +43,8 @@ pub enum ToCore {
     Playback { pending_ms: u32 },
     /// Secondes depuis la dernière action de Monsieur sur cet appareil (clavier, souris) ; `None` : inconnu.
     Activity { idle_secs: Option<u32> },
+    /// Bruit ambiant continu depuis 5 minutes près de cet appareil (dB(A) estimés) : proposition du mode open space.
+    Noisy { dba: f32 },
     /// Question avec réponse ([`ToClient::Reply`] de même `id`).
     Request { id: u64, req: Request },
     /// Réponse à [`ToClient::ReadScreen`] : ce qui est au premier plan sur l'appareil (app, fenêtre, sélection,

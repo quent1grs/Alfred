@@ -33,6 +33,8 @@ pub struct Device {
     pub wake_word: Arc<AtomicBool>,
     /// Empreinte de la voix de Monsieur (coffre du noyau), relue à chaque changement.
     pub voice_id: Arc<std::sync::RwLock<Option<akastan_voice::speaker::VoiceId>>>,
+    /// Mode open space (Réglages → Voix, ou carte proposée au bruit).
+    pub open_space: Arc<AtomicBool>,
     pub smart_turn: Arc<AtomicBool>,
     pub unload_idle: Arc<AtomicBool>,
     pub scribe: Arc<AtomicBool>,
@@ -127,9 +129,16 @@ impl Device {
             }
         });
         // clics, menu, raccourci → noyau
-        let (remote, mouth) = (self.remote.clone(), self.mouth.clone());
+        let (remote, mouth, open_space) = (self.remote.clone(), self.mouth.clone(), self.open_space.clone());
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
+                // mode open space accepté sur la carte du HUD : appliqué ici tout de suite, panneau des modes du micro
+                if let HudEvent::Action { name, .. } = &ev
+                    && name == "akastan.open_space.activer"
+                    && !open_space.swap(true, Ordering::Relaxed)
+                {
+                    akastan_ui::mic_modes::show();
+                }
                 // « chut » : silence immédiat sur l'appareil, sans attendre le noyau
                 if ev == HudEvent::Hush
                     && let Some(m) = &mouth {
@@ -261,7 +270,7 @@ impl Device {
         });
         // réglages d'écoute
         let remote = self.remote.clone();
-        let flags = (self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone());
+        let flags = self.flags();
         tokio::spawn(async move {
             if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                 apply_listening(&settings, &flags);
@@ -288,7 +297,7 @@ impl Device {
                 }
                 Ok(Some(ToClient::Reply { id, result })) => {
                     if let Ok(Response::Settings { settings, .. }) = &result {
-                        apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone()));
+                        apply_listening(settings, &self.flags());
                         // clé MapTiler peut-être ajoutée ou retirée dans les réglages
                         let remote = self.remote.clone();
                         tokio::spawn(async move {
@@ -353,6 +362,10 @@ impl Device {
         if let Some(v) = voice {
             v.abort();
         }
+    }
+
+    fn flags(&self) -> Flags {
+        (self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone(), self.open_space.clone())
     }
 
     /// Écoute : modèles (téléchargés une fois), puis boucle ; le texte part au noyau.
@@ -423,6 +436,9 @@ impl Device {
                         m.flush(0);
                         remote.send(ToCore::Interrupt);
                     }
+                    Heard::Noisy { dba } => {
+                        remote.send(ToCore::Noisy { dba });
+                    }
                 }
             }
         });
@@ -440,6 +456,7 @@ impl Device {
             barge_in: self.barge_in.clone(),
             wake_word: self.wake_word.clone(),
             voice_id: self.voice_id.clone(),
+            open_space: self.open_space.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
         local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });
@@ -449,7 +466,7 @@ impl Device {
     }
 }
 
-type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>, Arc<AtomicBool>);
+type Flags = (Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>, watch::Sender<Option<String>>, Arc<AtomicBool>, Arc<AtomicBool>);
 
 /// Clé MapTiler du noyau : la carte du HUD passe en sombre avec elle, en OpenStreetMap standard sans elle.
 async fn refresh_map_key(remote: &Remote) {
@@ -464,6 +481,7 @@ fn apply_listening(s: &Settings, f: &Flags) {
     f.2.store(s.voice.endpoint != "silence", Ordering::Relaxed);
     f.3.store(s.voice.unload_idle, Ordering::Relaxed);
     f.5.store(s.voice.stt_device == "scribe", Ordering::Relaxed);
+    f.6.store(s.voice.open_space, Ordering::Relaxed);
     f.4.send_if_modified(|c| {
         let new = Some(s.voice.stt_device.clone());
         if *c == new {

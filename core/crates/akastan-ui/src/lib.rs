@@ -23,6 +23,7 @@ pub mod design;
 pub mod gallery;
 pub mod services;
 pub mod voice_calib;
+pub mod mic_modes;
 pub(crate) mod enroll;
 mod drop_intro;
 mod ambience;

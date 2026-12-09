@@ -1,5 +1,6 @@
 //! Icône de barre de menu (macOS), de zone de notification (Windows) ou AppIndicator (Linux),
-//! et raccourci global ⌥ Espace. Les événements arrivent par rappel : aucun sondage.
+//! et raccourci global ⌥ Espace (appui bref : parler à Alfred ; maintenu : parler en appuyant, voir
+//! [`akastan_voice::ptt`]). Les événements arrivent par rappel : aucun sondage.
 
 use akastan_core::hud::HudEvent;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
@@ -96,11 +97,14 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
         m.register(HotKey::new(Some(Modifiers::ALT), Code::Space)).ok()?;
         Some(m)
     });
+    // appui : la conversation s'ouvre (comme avant) ; maintenu : parler en appuyant, envoyé au relâchement
     let tx = events;
-    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| {
-        if e.state == HotKeyState::Pressed {
+    GlobalHotKeyEvent::set_event_handler(Some(move |e: GlobalHotKeyEvent| match e.state {
+        HotKeyState::Pressed => {
+            akastan_voice::ptt::press();
             let _ = tx.send(HudEvent::Summon);
         }
+        HotKeyState::Released => akastan_voice::ptt::release(),
     }));
 
     Ok(Tray { _icon: icon, _hotkeys: hotkeys })

@@ -28,3 +28,6 @@ pub mod speaker;
 pub mod media;
 pub mod scribe;
 pub mod sip;
+pub mod ptt;
+pub mod headset;
+pub mod ambient;

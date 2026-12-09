@@ -1,7 +1,7 @@
 //! Profil : qui vous êtes, où vous êtes, le rythme de la journée, l'apprentissage, la discrétion.
 
 use super::*;
-use crate::services::{Address, AgeRange};
+use crate::services::Address;
 
 impl SettingsWindow {
     pub(super) fn general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -56,20 +56,11 @@ impl SettingsWindow {
                 cx.notify();
             }))
         }));
-        let age = self.profile.age;
-        let ages = div().flex().flex_wrap().justify_end().gap(px(ds::S2)).max_w(px(320.0)).children(AgeRange::ALL.into_iter().map(|a| {
-            chip(SharedString::from(format!("p-age-{a:?}")), a.label(), age == Some(a)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.profile.age = Some(a);
-                this.profile.save();
-                cx.notify();
-            }))
-        }));
         vec![group(
             Some("Vous"),
             vec![
                 row("Prénom", "", div().w(px(260.0)).child(name_field)),
                 row("Comment dois-je m'adresser à vous ?", "", forms),
-                row("Votre âge", "", ages),
             ],
             Some("Gardé sur ce Mac ; rien n'en part."),
         )]
