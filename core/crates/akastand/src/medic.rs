@@ -54,7 +54,17 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
         None => checks.push(check("cerveau", "Conversation", false, Health::Down, None, "aucun fournisseur choisi")),
     }
     let ollama_up = ollama_up(&s).await;
-    checks.push(check("cerveau", "Vigile (tri local)", false, if ollama_up.is_some() { Health::Ok } else { Health::Off }, ollama_up, format!("{} · {}", s.brain.vigile_model, if ollama_up.is_some() { "Ollama en marche" } else { "Ollama arrêté (lancé à la demande)" })));
+    let farm = s.provider(&s.brain.local_provider).filter(|p| p.kind != akastan_core::settings::ProviderKind::Ollama);
+    let detail = match &farm {
+        Some(p) => format!("{} · {} · {}", p.label, p.model, if ollama_up.is_some() { "serveur en marche" } else { "serveur injoignable" }),
+        None => format!("{} · {}", s.brain.vigile_model, if ollama_up.is_some() { "Ollama en marche" } else { "Ollama arrêté (lancé à la demande)" }),
+    };
+    let health = match (ollama_up.is_some(), farm.is_some()) {
+        (true, _) => Health::Ok,
+        (false, true) => Health::Down,
+        (false, false) => Health::Off,
+    };
+    checks.push(check("cerveau", "Vigile (tri local)", false, health, ollama_up, detail));
 
     // voix
     let voice_ok = e.vault.has(names::ELEVENLABS_API_KEY) && !s.voice.elevenlabs_voice_id.is_empty();
@@ -201,10 +211,44 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
 }
 
 async fn ollama_up(s: &akastan_core::settings::Settings) -> Option<u32> {
-    let base = s.provider(&s.brain.local_provider)?.base_url.trim_end_matches('/').to_string();
+    let p = s.provider(&s.brain.local_provider)?;
+    let base = p.base_url.trim_end_matches('/').to_string();
+    // Ollama : sa version ; serveur compatible OpenAI : la liste des modèles (répond sans clé sur la plupart)
+    let path = if p.kind == akastan_core::settings::ProviderKind::Ollama { "/api/version" } else { "/models" };
     let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_millis(800)).no_proxy().build().ok()?;
     let t0 = Instant::now();
-    http.get(format!("{base}/api/version")).send().await.ok().filter(|r| r.status().is_success()).map(|_| t0.elapsed().as_millis() as u32)
+    http.get(format!("{base}{path}")).send().await.ok().filter(|r| r.status().is_success() || r.status().as_u16() == 401).map(|_| t0.elapsed().as_millis() as u32)
+}
+
+/// Modèles proposés par un fournisseur (son API) : `GET /models` (compatible OpenAI) ou `/api/tags` (Ollama).
+pub async fn provider_models(p: &akastan_core::settings::Provider, key: Option<String>) -> Result<Vec<String>, String> {
+    use akastan_core::settings::ProviderKind;
+    let base = p.base_url.trim_end_matches('/');
+    let (url, field, name) = match p.kind {
+        ProviderKind::Ollama => (format!("{base}/api/tags"), "models", "name"),
+        ProviderKind::OpenAi => (format!("{base}/models"), "data", "id"),
+        ProviderKind::ClaudeCli => return Ok(vec!["claude-opus-5-5".into(), "claude-sonnet-5-5".into(), "claude-haiku-5-5".into()]),
+    };
+    let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_secs(10)).build().map_err(|e| e.to_string())?;
+    let mut req = http.get(url);
+    if let Some(k) = key.filter(|k| !k.is_empty()) {
+        // Anthropic (couche compatible OpenAI) lit `x-api-key` ; les autres, `Authorization`
+        req = req.bearer_auth(&k).header("x-api-key", k).header("anthropic-version", "2023-06-01");
+    }
+    let r = req.send().await.map_err(|e| format!("fournisseur injoignable : {e}"))?;
+    match r.status().as_u16() {
+        401 | 403 => return Err("clé refusée par le fournisseur (enregistrez-la d'abord)".into()),
+        s if s >= 400 => return Err(format!("le fournisseur répond {s}")),
+        _ => {}
+    }
+    let v: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+    let mut out: Vec<String> = v[field].as_array().into_iter().flatten().filter_map(|m| m[name].as_str().map(String::from)).collect();
+    out.sort();
+    out.dedup();
+    if out.is_empty() {
+        return Err("aucun modèle annoncé : saisissez son identifiant".into());
+    }
+    Ok(out)
 }
 
 /// Mémoire du noyau et place libre sur son disque.

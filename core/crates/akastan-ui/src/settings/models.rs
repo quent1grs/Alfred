@@ -25,7 +25,8 @@ impl SettingsWindow {
                 self.choice_row("m-home", "Conversation à la maison", if self.is_cloud(&s.brain.voice_provider) { "En ligne : ce que vous dites part chez ce fournisseur." } else { "Local." }, self.providers(|_| true), &s.brain.voice_provider, |s, v| s.brain.voice_provider = v, cx),
                 self.choice_row("m-phone", "Conversation au téléphone", "Peut différer (un modèle plus rapide).", phone, &s.brain.phone_provider, |s, v| s.brain.phone_provider = v, cx),
                 self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions de la journée partent chez ce fournisseur." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
-                row("Vigile (tri des mails, de la banque…)", "Toujours local : il lit tout ce qui arrive. Modèle Ollama dans « Cerveau ».", div().text_size(px(12.0)).text_color(c_muted()).child(s.brain.vigile_model.clone())),
+                self.choice_row("m-local", "Modèle local (Vigile, données sensibles)", "Ollama du noyau ou serveur de votre réseau compatible OpenAI (vLLM, LM Studio, ferme de modèles…). Il lit tout ce qui arrive : jamais en ligne.", self.providers(|p| p.kind == ProviderKind::Ollama || p.local), &s.brain.local_provider, |s, v| s.brain.local_provider = v, cx),
+                row("Vigile (tri des mails, de la banque…)", "Modèle du fournisseur local (pour Ollama : réglable dans « Cerveau »).", div().text_size(px(12.0)).text_color(c_muted()).child(match s.provider(&s.brain.local_provider) { Some(p) if p.kind != ProviderKind::Ollama => p.model.clone(), _ => s.brain.vigile_model.clone() })),
                 self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
                 self.stepper_row("m-budget", "Plafond mensuel", "Au-delà, les veilles s'arrêtent jusqu'au mois suivant ; les conversations continuent. 0 = aucun. Coûts dans Alfred Medic.", s.brain.monthly_budget_usd, 0.0, 500.0, 5.0, " $", |s, v| s.brain.monthly_budget_usd = v, cx),
             ], None),
@@ -79,34 +80,21 @@ impl SettingsWindow {
         out.push(
             div()
                 .flex()
-                .justify_end()
+                .flex_wrap()
+                .items_center()
                 .gap(px(8.0))
-                .child(small_button("add-openrouter", "Ajouter OpenRouter (des centaines de modèles)", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    // préréglé : il ne reste que la clé d'OpenRouter à coller ; « openrouter/auto » choisit le modèle
-                    this.open_dialog(Dialog::Provider(this.draft.providers.len()));
-                    let _ = this.edit(|st| {
-                        let id = if st.providers.iter().any(|p| p.id == "openrouter") { format!("openrouter-{}", st.providers.len()) } else { "openrouter".into() };
-                        st.providers.push(Provider { id, label: "OpenRouter".into(), kind: ProviderKind::OpenAi, base_url: "https://openrouter.ai/api/v1".into(), model: "openrouter/auto".into(), local: false, enabled: true, reasoning_effort: String::new() });
-                    });
-                    cx.notify();
-                })))
-                .child(small_button("add-provider", "Ajouter un fournisseur compatible OpenAI…", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.open_dialog(Dialog::Provider(this.draft.providers.len()));
-                    let _ = this.edit(|st| {
-                        let n = (1..).find(|n| !st.providers.iter().any(|p| p.id == format!("api-{n}"))).unwrap_or(1);
-                        st.providers.push(Provider {
-                            id: format!("api-{n}"),
-                            label: format!("Fournisseur {n}"),
-                            kind: ProviderKind::OpenAi,
-                            base_url: "https://api.exemple.com/v1".into(),
-                            model: "modele".into(),
-                            local: false,
-                            enabled: true,
-                            reasoning_effort: String::new(),
+                .child(div().text_size(px(12.0)).text_color(c_muted()).child("Ajouter :"))
+                .children(CATALOGUE.iter().enumerate().map(|(n, c)| {
+                    small_button(SharedString::from(format!("add-prov-{n}")), c.label, n == 0).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        let c = &CATALOGUE[n];
+                        this.open_dialog(Dialog::Provider(this.draft.providers.len()));
+                        let _ = this.edit(|st| {
+                            let id = (0..).map(|k| if k == 0 { c.id.to_string() } else { format!("{}-{k}", c.id) }).find(|id| !st.providers.iter().any(|p| p.id == *id)).unwrap_or_default();
+                            st.providers.push(Provider { id, label: c.name.into(), kind: c.kind, base_url: c.url.into(), model: c.model.into(), local: c.local, enabled: true, reasoning_effort: String::new() });
                         });
-                    });
-                    cx.notify();
-                })))
+                        cx.notify();
+                    }))
+                }))
                 .into_any_element(),
         );
         out
@@ -122,7 +110,8 @@ impl SettingsWindow {
             ProviderKind::Ollama => "Ollama · sur cette machine",
         };
         let id = p.id.clone();
-        let builtin = matches!(p.id.as_str(), "claude" | "local");
+        // seul le modèle local en service reste : le Vigile en a besoin (en choisir un autre dans « Modèles par besoin »)
+        let builtin = p.id == self.draft.brain.local_provider;
         let header = div()
             .flex()
             .items_center()
@@ -136,12 +125,7 @@ impl SettingsWindow {
                 d.child(small_button(SharedString::from(format!("rm-{id}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let id = id.clone();
                     this.delete_secret(&secrets::provider_key(&id));
-                    let _ = this.edit(|s| {
-                        s.providers.retain(|p| p.id != id);
-                        if s.brain.voice_provider == id {
-                            s.brain.voice_provider = "claude".into();
-                        }
-                    });
+                    let _ = this.edit(|s| s.forget_provider(&id));
                     cx.notify();
                 })))
             })
@@ -155,7 +139,35 @@ impl SettingsWindow {
             rows.push(row("Adresse de l'API", "HTTPS pour un service distant.", div().w(px(240.0)).child(self.input(&key("url"), &p.base_url, "https://…/v1", false, c, window, cx))));
         }
         let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.model = v.trim().into() }));
-        rows.push(row("Modèle", "Identifiant exact chez ce fournisseur.", div().w(px(240.0)).child(self.input(&key("model"), &p.model, "", false, c, window, cx))));
+        let loading = self.models_loading.contains(&p.id);
+        let fetch = {
+            let pid = p.id.clone();
+            small_button(SharedString::from(key("list")), if loading { "Lecture…" } else { "Voir les modèles" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let Some(p) = this.draft.provider(&pid).cloned() else { return };
+                let key = this.pending_secrets.get(&secrets::provider_key(&pid)).cloned();
+                this.models_loading.insert(pid.clone());
+                this.send(Request::ProviderModels { provider: Box::new(p), key });
+                cx.notify();
+            }))
+        };
+        rows.push(row("Modèle", "Identifiant exact chez ce fournisseur, ou choisi dans sa liste.", div().flex().items_center().gap(px(8.0)).child(div().w(px(240.0)).child(self.input(&key("model"), &p.model, "", false, c, window, cx))).child(fetch)));
+        if let Some(list) = self.provider_models.get(&p.id) {
+            let q = p.model.to_lowercase();
+            let near: Vec<&String> = list.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).collect();
+            let shown: Vec<&String> = if near.len() > 1 { near } else { list.iter().collect() };
+            let more = shown.len().saturating_sub(30);
+            let chips = div().flex().flex_wrap().gap(px(6.0)).children(shown.into_iter().take(30).enumerate().map(|(n, m)| {
+                let (m, on) = (m.clone(), *m == p.model);
+                small_button(SharedString::from(format!("{}-m{n}", key("chip"))), &m.clone(), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let m = m.clone();
+                    this.fields.remove(&format!("prov:{}:model", this.draft.providers.get(i).map(|p| p.id.clone()).unwrap_or_default()));
+                    let _ = this.edit(|s| if let Some(p) = at(s, i) { p.model = m });
+                    cx.notify();
+                }))
+            }));
+            let hint = if more > 0 { format!("{} modèles ; {more} de plus : tapez une partie du nom pour filtrer.", list.len()) } else { format!("{} modèles chez ce fournisseur.", list.len()) };
+            rows.push(row("", &hint, chips));
+        }
         if p.kind == ProviderKind::OpenAi {
             let local = p.local;
             rows.push(row(
@@ -179,3 +191,32 @@ impl SettingsWindow {
         self.draft.provider(id).is_some_and(|p| !(p.kind == ProviderKind::Ollama || p.local))
     }
 }
+
+/// Fournisseurs proposés à l'ajout : adresse préremplie, le modèle se choisit ensuite dans la liste du fournisseur.
+struct Preset {
+    id: &'static str,
+    label: &'static str,
+    name: &'static str,
+    kind: ProviderKind,
+    url: &'static str,
+    model: &'static str,
+    local: bool,
+}
+
+const fn api(id: &'static str, label: &'static str, url: &'static str, model: &'static str) -> Preset {
+    Preset { id, label, name: label, kind: ProviderKind::OpenAi, url, model, local: false }
+}
+
+const CATALOGUE: [Preset; 11] = [
+    Preset { id: "ferme", label: "Ferme sur site (vLLM, LM Studio, TGI…)", name: "Ferme de modèles", kind: ProviderKind::OpenAi, url: "http://192.168.1.10:8000/v1", model: "modele", local: true },
+    Preset { id: "ollama", label: "Ollama sur un autre serveur", name: "Ollama du réseau", kind: ProviderKind::Ollama, url: "http://192.168.1.10:11434", model: "qwen3:8b", local: true },
+    api("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4.1"),
+    api("anthropic", "Anthropic (API)", "https://api.anthropic.com/v1", "claude-sonnet-5-5"),
+    api("mistral", "Mistral", "https://api.mistral.ai/v1", "mistral-large-latest"),
+    api("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash"),
+    api("groq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
+    api("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "openrouter/auto"),
+    api("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+    api("api", "Autre API compatible OpenAI", "https://api.exemple.com/v1", "modele"),
+    Preset { id: "claude", label: "Abonnement Claude (programme claude)", name: "Claude (abonnement)", kind: ProviderKind::ClaudeCli, url: "", model: "claude-sonnet-5-5", local: false },
+];

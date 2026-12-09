@@ -121,6 +121,9 @@ pub enum Request {
     Try { need: String },
     /// Fin de l'assistant de démarrage.
     Onboarded,
+    /// Modèles proposés par ce fournisseur (lus chez lui) : réglage en cours d'édition, clé tout juste saisie ou, à
+    /// défaut, celle du coffre (seulement si l'adresse n'a pas changé : la clé ne part jamais ailleurs).
+    ProviderModels { provider: Box<akastan_core::settings::Provider>, key: Option<String> },
     /// Accueil : retient ce numéro (format international) et y passe un court appel d'essai par la ligne OVH.
     TestCall { number: String },
     /// Redémarrer le noyau (services modifiés) ; les appareils se reconnectent seuls.
@@ -201,6 +204,8 @@ pub enum Response {
     /// Connexion faite. `status` « en_attente » : l'appareil attend l'accord de l'administrateur. `relink` : la
     /// liaison va se rouvrir sur le profil du compte.
     SignedIn { account: AccountInfo, relink: bool },
+    /// Modèles annoncés par un fournisseur.
+    ProviderModels { id: String, models: Vec<String> },
     /// Droits Gmail et agenda accordés pour ce compte Google.
     MailLinked { email: String },
     Accounts { accounts: Vec<AccountInfo>, invited: Vec<String> },

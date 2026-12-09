@@ -19,12 +19,23 @@ struct State {
 #[derive(Clone)]
 pub struct OnDemand {
     base: String,
+    /// Serveur tenu par quelqu'un d'autre (ferme de modèles, autre machine) : jamais lancé ni arrêté ici.
+    external: bool,
     state: Arc<Mutex<State>>,
 }
 
 impl OnDemand {
     pub fn new(base: &str) -> Self {
-        let me = Self { base: base.trim_end_matches('/').into(), state: Arc::default() };
+        Self::with(base, false)
+    }
+
+    /// Modèle local hors Ollama (serveur compatible OpenAI) : supposé en marche, rien à lancer.
+    pub fn external(base: &str) -> Self {
+        Self::with(base, true)
+    }
+
+    fn with(base: &str, external: bool) -> Self {
+        let me = Self { base: base.trim_end_matches('/').into(), external, state: Arc::default() };
         let m = me.clone();
         tokio::spawn(async move {
             loop {
@@ -55,6 +66,9 @@ impl OnDemand {
 
     /// Garantit qu'Ollama répond ; `false` s'il n'est pas installé.
     pub async fn ensure(&self) -> bool {
+        if self.external {
+            return true;
+        }
         let mut s = self.state.lock().await;
         s.last_use = Some(Instant::now());
         if self.up().await {

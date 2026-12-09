@@ -399,7 +399,8 @@ pub struct Brain {
 impl Default for Brain {
     fn default() -> Self {
         Self {
-            voice_provider: "claude".into(),
+            // rien d'imposé : tout reste local tant que l'administrateur n'a pas choisi un fournisseur en ligne
+            voice_provider: "local".into(),
             local_provider: "local".into(),
             vigile_model: "qwen3:8b".into(),
             sensitive_policy: SensitivePolicy::Ask,
@@ -772,6 +773,32 @@ impl Settings {
         Ok(())
     }
 
+    /// Fournisseur en ligne choisi par l'administrateur : celui de la conversation s'il l'est déjà, sinon le
+    /// premier actif de la liste (aucun nom de fournisseur imposé).
+    pub fn cloud_choice(&self) -> Option<String> {
+        let cloud = |p: &Provider| p.enabled && p.kind != ProviderKind::Ollama && !p.local;
+        if self.provider(&self.brain.voice_provider).is_some_and(cloud) {
+            return Some(self.brain.voice_provider.clone());
+        }
+        self.providers.iter().find(|p| cloud(p)).map(|p| p.id.clone())
+    }
+
+    /// Un fournisseur retiré : chaque besoin qui s'en servait revient au modèle local.
+    pub fn forget_provider(&mut self, id: &str) {
+        self.providers.retain(|p| p.id != id);
+        let local = self.brain.local_provider.clone();
+        for need in [&mut self.brain.voice_provider, &mut self.brain.night_provider] {
+            if need == id {
+                *need = local.clone();
+            }
+        }
+        for need in [&mut self.brain.phone_provider, &mut self.brain.heavy_provider] {
+            if need == id {
+                need.clear();
+            }
+        }
+    }
+
     /// Préréglages : `local` (rien ne sort, sauf la voix ElevenLabs si elle est choisie), `equilibre`
     /// (réglage d'origine), `qualite` (meilleurs modèles en ligne). Chaque besoin reste modifiable ensuite.
     pub fn apply_preset(&mut self, preset: &str) {
@@ -784,7 +811,9 @@ impl Settings {
                 self.voice.stt_device = "auto".into();
             }
             "qualite" => {
-                self.brain.voice_provider = "claude".into();
+                if let Some(p) = self.cloud_choice() {
+                    self.brain.voice_provider = p;
+                }
                 self.brain.phone_provider = String::new();
                 self.brain.night_provider = self.brain.local_provider.clone();
                 self.voice.stt_after_unlock = SttMode::Elevenlabs;
@@ -792,7 +821,9 @@ impl Settings {
                 self.brain.warm_session = true;
             }
             _ => {
-                self.brain.voice_provider = "claude".into();
+                if let Some(p) = self.cloud_choice() {
+                    self.brain.voice_provider = p;
+                }
                 self.brain.phone_provider = String::new();
                 self.brain.night_provider = self.brain.local_provider.clone();
                 self.voice.stt_after_unlock = SttMode::Local;

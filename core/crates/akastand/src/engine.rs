@@ -1095,9 +1095,8 @@ impl Engine {
 
         // Vigile local + pipeline
         let s = settings.read().await.clone();
-        let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
-        let ollama = Ollama::new(&local.base_url, &s.brain.vigile_model, false, Duration::from_secs(s.brain.timeout_secs))?;
-        let router = Arc::new(Router::new(Arc::new(ollama), None, s.brain.sensitive_policy));
+        let (local, local_model) = local_provider(&s);
+        let router = Arc::new(Router::new(Arc::from(local_llm(&s, &vault, Duration::from_secs(s.brain.timeout_secs))?), None, s.brain.sensitive_policy));
         let memory = Memory::new(db.clone(), Cooldowns { notify: chrono::Duration::minutes(s.antispam.notify_cooldown_min as i64), call: chrono::Duration::minutes(s.antispam.call_cooldown_min as i64) });
         let presence = Presence::new(home_now);
         let home = Arc::new(Mutex::new(None));
@@ -1106,10 +1105,10 @@ impl Engine {
         let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone(), settings: settings.clone() });
         let (judge_router, ner_router) = (router.clone(), router.clone());
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
-        let on_demand = crate::ollama::OnDemand::new(&local.base_url);
+        let on_demand = if local.kind == akastan_core::settings::ProviderKind::Ollama { crate::ollama::OnDemand::new(&local.base_url) } else { crate::ollama::OnDemand::external(&local.base_url) };
         let wake = on_demand.clone();
         let pipeline = Arc::new(
-            Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(s.brain.vigile_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end))
+            Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(local_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end))
                 .with_wake(Arc::new(move || {
                     let w = wake.clone();
                     Box::pin(async move { w.ensure().await })
@@ -1173,7 +1172,7 @@ impl Engine {
             browser,
         });
         engine.phone.set_engine(&engine);
-        engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: s.brain.vigile_model.clone() }));
+        engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: local_model.clone() }));
         engine.clone().spawn_background();
         Ok(engine)
     }
@@ -1943,9 +1942,9 @@ impl Engine {
             tokio::time::sleep(Duration::from_secs(600)).await;
             let (tz, night, model, timeout) = {
                 let s = self.settings.read().await;
-                let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
+                let (local, local_model) = local_provider(&s);
                 let night = s.provider(&s.brain.night_provider).cloned().unwrap_or(local);
-                (s.tz(), night, s.brain.vigile_model.clone(), s.brain.timeout_secs.max(120))
+                (s.tz(), night, local_model, s.brain.timeout_secs.max(120))
             };
             let now = Utc::now().with_timezone(&tz);
             let today = now.date_naive().to_string();
@@ -1964,7 +1963,8 @@ impl Engine {
                         }
                         akastan_core::settings::ProviderKind::OpenAi => {
                             let key = self.vault.get(&akastan_core::secrets::provider_key(&night.id)).map(|k| k.expose().to_string()).unwrap_or_default();
-                            akastan_core::llm::OpenAiCompatible::new(&night.base_url, key, &night.model, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _)
+                            let m = if night.id == self.settings.read().await.brain.local_provider { model.clone() } else { night.model.clone() };
+                            akastan_core::llm::OpenAiCompatible::new(&night.base_url, key, &m, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _)
                         }
                         akastan_core::settings::ProviderKind::ClaudeCli => None,
                     };
@@ -1998,15 +1998,12 @@ impl Engine {
         let me = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            let (url, model, timeout) = {
-                let s = me.settings.read().await;
-                let local = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
-                (local.base_url, s.brain.vigile_model.clone(), s.brain.timeout_secs.max(60))
-            };
+            let s = me.settings.read().await.clone();
             if me.ollama.ensure().await
-                && let Ok(llm) = Ollama::new(&url, &model, false, Duration::from_secs(timeout))
+                && let Ok(llm) = local_llm(&s, &me.vault, Duration::from_secs(s.brain.timeout_secs.max(60)))
             {
-                let n = me.journal.summarize_ended(&llm, 20_000).await;
+                let llm = llm.as_ref();
+                let n = me.journal.summarize_ended(llm, 20_000).await;
                 if n > 0 {
                     tracing::info!(resumes = n, "mémoire courte");
                 }
@@ -2532,7 +2529,8 @@ mod tests {
     #[test]
     fn sensitive_mcp_goes_to_cloud_only_with_approval() {
         use akastan_core::settings::{McpServer, McpTransport};
-        let mut s = Settings::default(); // conversation par « claude » : cloud
+        let mut s = Settings::default();
+        s.brain.voice_provider = "claude".into(); // conversation en ligne
         let srv = |name: &str, sensitive: bool| McpServer { name: name.into(), transport: McpTransport::Http { url: "http://x".into(), headers: vec![] }, sensitive, autonomous_tools: vec![], enabled: true, auth: Default::default() };
         s.mcp = vec![srv("notes", true), srv("meteo", false)];
         assert!(to_cloud(&s, "notes"));
@@ -2572,6 +2570,27 @@ fn keep_awake_on_ac() {
 
 /// Juge « était-ce demandé ? », sur le modèle local (rien ne sort de la maison). Il ne voit que les paroles de
 /// Monsieur et le résumé de l'action. Dans le doute, sans Ollama ou au-delà de 12 s : non (la carte s'affiche).
+/// Fournisseur local (Vigile, nuit, mémoire courte, entités) et le modèle à lui demander : celui du Vigile pour un
+/// Ollama du noyau, le sien pour un serveur du réseau compatible OpenAI (vLLM, LM Studio, ferme de modèles…).
+fn local_provider(s: &akastan_core::settings::Settings) -> (akastan_core::settings::Provider, String) {
+    let p = s.provider(&s.brain.local_provider).cloned().unwrap_or_else(|| akastan_core::settings::Provider::defaults()[1].clone());
+    let model = if p.kind == akastan_core::settings::ProviderKind::Ollama { s.brain.vigile_model.clone() } else { p.model.clone() };
+    (p, model)
+}
+
+/// Client du modèle local, quel que soit le serveur.
+pub(crate) fn local_llm(s: &akastan_core::settings::Settings, vault: &Vault, timeout: Duration) -> anyhow::Result<Box<dyn akastan_core::llm::Backend>> {
+    let (p, model) = local_provider(s);
+    Ok(match p.kind {
+        akastan_core::settings::ProviderKind::Ollama => Box::new(Ollama::new(&p.base_url, &model, false, timeout)?),
+        akastan_core::settings::ProviderKind::OpenAi if p.local => {
+            let key = vault.get(&akastan_core::secrets::provider_key(&p.id)).map(|k| k.expose().to_string()).unwrap_or_default();
+            Box::new(akastan_core::llm::OpenAiCompatible::new(&p.base_url, key, &model, timeout)?)
+        }
+        _ => anyhow::bail!("le fournisseur local doit être un Ollama ou un serveur local compatible OpenAI"),
+    })
+}
+
 struct LocalJudge {
     router: Arc<Router>,
     ollama: crate::ollama::OnDemand,

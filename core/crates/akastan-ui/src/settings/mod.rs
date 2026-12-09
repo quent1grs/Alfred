@@ -335,6 +335,9 @@ pub struct SettingsWindow {
     sso_cfg: Option<akastan_link::proto::SsoConfigInfo>,
     /// Saisies de la page Administration (identifiants OAuth, invitation), envoyées par leur bouton.
     admin_draft: HashMap<String, String>,
+    /// Modèles annoncés par chaque fournisseur (lus chez lui à la demande), et ceux en cours de lecture.
+    provider_models: HashMap<String, Vec<String>>,
+    models_loading: std::collections::HashSet<String>,
     /// Lignes d'Alfred Medic propres à cet appareil (micro, modèles, transcription).
     local: LocalChecks,
     /// Cartes de services dépliées, options avancées ouvertes, secrets en cours de remplacement.
@@ -446,6 +449,8 @@ impl SettingsWindow {
             accounts_cache: None,
             sso_cfg: None,
             admin_draft: HashMap::new(),
+            provider_models: HashMap::new(),
+            models_loading: Default::default(),
             local,
             open: Default::default(),
             saved_at: None,
@@ -484,6 +489,7 @@ impl SettingsWindow {
             }
             Err(e) => {
                 self.mcp_busy.clear();
+                self.models_loading.clear();
                 self.toast = Some((e, true));
             }
             Ok(Response::SsoConfig { config }) => {
@@ -491,6 +497,10 @@ impl SettingsWindow {
                 self.sso_cfg = Some(config);
             }
             Ok(Response::Accounts { accounts, invited }) => self.accounts_cache = Some((accounts, invited)),
+            Ok(Response::ProviderModels { id, models }) => {
+                self.models_loading.remove(&id);
+                self.provider_models.insert(id, models);
+            }
             Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
             Ok(Response::Done) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {

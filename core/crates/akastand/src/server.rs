@@ -559,6 +559,11 @@ impl Core {
                 self.restart.notify_one();
                 Response::Done
             }
+            Request::ProviderModels { provider, key } => {
+                let same_url = e.settings.read().await.provider(&provider.id).is_some_and(|p| p.base_url == provider.base_url);
+                let key = key.or_else(|| same_url.then(|| e.vault.get(&akastan_core::secrets::provider_key(&provider.id)).map(|k| k.expose().to_string())).flatten());
+                Response::ProviderModels { models: crate::medic::provider_models(&provider, key).await?, id: provider.id.clone() }
+            }
             Request::TestCall { number } => {
                 let n: String = number.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
                 if !n.starts_with('+') || n.len() < 11 {
