@@ -66,6 +66,28 @@ pub const KWS_EMB: Model = Model {
     sha256: Some("70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
 };
 
+/// Empreinte du locuteur : WeSpeaker ResNet34 (VoxCeleb, CC BY 4.0, ≈ 26 Mo), révision et empreinte figées.
+pub const SPEAKER: Model = Model {
+    file: "wespeaker-resnet34-lm.onnx",
+    url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/f0c48c298fd835726c27956a5d617bad7115627e/voxceleb_resnet34_LM.onnx",
+    min_bytes: 25_000_000,
+    sha256: Some("7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068"),
+};
+
+static SPEAKER_LOADED: tokio::sync::OnceCell<std::sync::Arc<crate::speaker::Speaker>> = tokio::sync::OnceCell::const_new();
+
+/// Modèle d'empreinte du locuteur, téléchargé si besoin et chargé une fois (≈ 30 Mo de mémoire).
+pub async fn speaker() -> Result<std::sync::Arc<crate::speaker::Speaker>> {
+    SPEAKER_LOADED
+        .get_or_try_init(|| async {
+            let path = ensure(SPEAKER).await?;
+            let s = tokio::task::spawn_blocking(move || crate::speaker::Speaker::load(&path)).await.map_err(|e| Error::Model(e.to_string()))??;
+            Ok(std::sync::Arc::new(s))
+        })
+        .await
+        .cloned()
+}
+
 /// Les deux modèles du détecteur « Alfred », téléchargés si besoin.
 pub async fn kws_features() -> Result<crate::kws::Features> {
     let (mel, emb) = (ensure(KWS_MEL).await?, ensure(KWS_EMB).await?);

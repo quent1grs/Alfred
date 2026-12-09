@@ -187,8 +187,11 @@ pub enum PhraseCheck {
 
 /// Empreinte vocale, calculée et gardée sur ce Mac.
 pub trait VoiceEnrollment: Send + Sync {
-    /// Juge une phrase lue : `voiced` secondes de parole, `noise` niveau du fond (0 à 1).
-    fn check_phrase(&self, voiced: f32, noise: f32) -> Pending<PhraseCheck>;
+    /// Oublie les phrases déjà jugées (nouveau calibrage).
+    fn reset(&self) {}
+    /// Juge une phrase lue (`pcm` : son à 16 kHz, oublié ensuite) : `voiced` secondes de parole, `noise` niveau du
+    /// fond (0 à 1).
+    fn check_phrase(&self, pcm: Vec<f32>, voiced: f32, noise: f32) -> Pending<PhraseCheck>;
     /// Calcule et enregistre l'empreinte une fois les phrases lues.
     fn finish(&self) -> Pending<()>;
 }
@@ -251,7 +254,7 @@ impl AccountService for Mock {
 }
 
 impl VoiceEnrollment for Mock {
-    fn check_phrase(&self, voiced: f32, noise: f32) -> Pending<PhraseCheck> {
+    fn check_phrase(&self, _pcm: Vec<f32>, voiced: f32, noise: f32) -> Pending<PhraseCheck> {
         later(350, move || Ok(if noise > 0.35 { PhraseCheck::Noisy } else if voiced < 1.0 { PhraseCheck::TooShort } else { PhraseCheck::Good }))
     }
     fn finish(&self) -> Pending<()> {

@@ -188,6 +188,7 @@ impl Core {
         let e = &hub.engine;
         let err = |x: &dyn std::fmt::Display| x.to_string();
         Ok(match req {
+            Request::VoiceId => Response::VoiceId { id: e.vault.get(akastan_core::secrets::names::VOICE_ID).map(|k| k.expose().to_string()) },
             Request::MapKey => Response::MapKey { key: e.vault.get(akastan_core::secrets::names::MAPTILER_KEY).map(|k| k.expose().to_string()) },
             Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
             Request::PutSettings { settings } => {

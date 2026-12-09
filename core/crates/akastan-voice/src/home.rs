@@ -395,9 +395,35 @@ pub struct Ears {
     pub barge_in: Arc<std::sync::atomic::AtomicBool>,
     /// Le mot « Alfred » est exigé hors conversation.
     pub wake_word: Arc<std::sync::atomic::AtomicBool>,
+    /// Empreinte de la voix de Monsieur (Réglages → Voix) : avec elle, « Alfred » dit par une autre voix est ignoré.
+    pub voice_id: Arc<std::sync::RwLock<Option<crate::speaker::VoiceId>>>,
 }
 
+/// Son pris pour reconnaître la voix au mot « Alfred » (le début de la phrase).
+const VOICE_CHECK_SECS: f32 = 3.0;
+
 impl Ears {
+    /// Ce son vient-il de Monsieur ? Toujours oui sans empreinte enregistrée (ou modèle indisponible).
+    /// ≈ 50 ms de processeur, seulement au mot « Alfred » ou à une interruption candidate.
+    async fn is_monsieur(&self, rec: &[f32], why: &'static str) -> bool {
+        let Some(id) = self.voice_id.read().unwrap().clone() else { return true };
+        let model = match crate::models::speaker().await {
+            Ok(m) => m,
+            Err(e) => {
+                tracing::warn!(erreur = %e, "empreinte vocale indisponible : toute voix acceptée");
+                return true;
+            }
+        };
+        let head = rec[..rec.len().min((VOICE_CHECK_SECS * RATE as f32) as usize)].to_vec();
+        let score = match tokio::task::spawn_blocking(move || model.embed(&head)).await {
+            Ok(Ok(e)) => id.score(&e),
+            _ => return true,
+        };
+        // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
+        tracing::info!(score = format!("{score:.2}"), seuil = format!("{:.2}", id.threshold), moment = why, "voix de Monsieur ?");
+        score >= id.threshold
+    }
+
     async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
         let w = w.clone();
         whisper(w, audio, prompt).await.unwrap_or_default()
@@ -467,6 +493,8 @@ impl Ears {
         // parole commencée pendant qu'Alfred parlait : elle ne l'interrompt qu'une fois confirmée
         let mut barging = false;
         let mut gate = BargeGate::default();
+        // interruption refusée (autre voix que celle de Monsieur) : la phrase en cours est ignorée
+        let mut stranger = false;
         let confirm = ((PRE_ROLL + BARGE_IN_SPEECH) * RATE as f32) as usize;
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
@@ -494,6 +522,7 @@ impl Ears {
                 Seg::Started => {
                     early = None;
                     barging = talking;
+                    stranger = false;
                 }
                 Seg::Pause(so_far) => {
                     let free = !self.scribe.load(std::sync::atomic::Ordering::Relaxed) && !barging && early.as_ref().is_none_or(|e| e.task.is_finished());
@@ -521,6 +550,10 @@ impl Ears {
                         let _ = out.send(Heard::Interrupt);
                     }
                 }
+                Seg::Done(_) if stranger => {
+                    stranger = false;
+                    tracing::info!("phrase d'une autre voix pendant qu'Alfred parlait : ignorée");
+                }
                 Seg::Done(rec) => {
                     barging = false;
                     last_use = std::time::Instant::now();
@@ -544,7 +577,7 @@ impl Ears {
                         let score = tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY);
                         // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
                         tracing::info!(score = format!("{score:.3}"), seuil = format!("{threshold:.3}"), "mot « Alfred »");
-                        if score > threshold {
+                        if score > threshold || !self.is_monsieur(&rec, "mot").await {
                             continue;
                         }
                         // confirmation par le petit modèle, puis transcription complète
@@ -575,6 +608,9 @@ impl Ears {
                         // « Alfred » : petit modèle d'abord ; le grand seulement si une demande suit le mot d'appel
                         let heard = Self::transcribe(&self.wake, rec.clone(), WAKE_PROMPT).await;
                         let Some(rest) = wake_request(&heard) else { continue };
+                        if !self.is_monsieur(&rec, "mot").await {
+                            continue;
+                        }
                         if rest.split_whitespace().count() >= 2 && self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
                             let _ = out.send(Heard::Audio { pcm: rec, wake: true });
                             continue;
@@ -584,7 +620,7 @@ impl Ears {
                     } else if rec.len() as f32 / RATE as f32 <= MAX_SEGMENT {
                         // phrase longue : « Alfred, … » suivi d'une vraie demande
                         let heard = Self::transcribe(&self.wake, rec[..(RATE as usize * MAX_WAKE_SEGMENT as usize).min(rec.len())].to_vec(), WAKE_PROMPT).await;
-                        if wake_request(&heard).is_some() {
+                        if wake_request(&heard).is_some() && self.is_monsieur(&rec, "mot").await {
                             if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
                                 let _ = out.send(Heard::Audio { pcm: rec, wake: true });
                                 continue;
@@ -599,7 +635,10 @@ impl Ears {
             // interruption : assez de parole continue, et proche du micro (12 dB au-dessus du bruit de fond)
             if barging && seg.current().len() >= confirm && gate.loud() {
                 barging = false;
-                if self.speaker.pending_secs() > 0.05 {
+                // avec l'empreinte : seule la voix de Monsieur coupe Alfred (pas un collègue)
+                if self.speaker.pending_secs() > 0.05 && !self.is_monsieur(seg.current(), "interruption").await {
+                    stranger = true;
+                } else if self.speaker.pending_secs() > 0.05 {
                     self.speaker.flush();
                     let _ = out.send(Heard::Interrupt);
                 }

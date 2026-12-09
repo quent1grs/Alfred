@@ -80,6 +80,8 @@ pub mod names {
     /// Litière PetKit : compte (de préférence dédié à Alfred, la litière lui étant partagée).
     pub const PETKIT_EMAIL: &str = "petkit_email";
     pub const PETKIT_PASSWORD: &str = "petkit_password";
+    /// Empreinte de la voix de Monsieur (JSON : moyenne et seuil ; jamais le son).
+    pub const VOICE_ID: &str = "voice_id";
 
     /// Liste affichée dans les réglages (nom, libellé).
     pub const KNOWN: &[(&str, &str)] = &[

@@ -23,6 +23,7 @@ pub mod design;
 pub mod gallery;
 pub mod services;
 pub mod voice_calib;
+pub(crate) mod enroll;
 mod drop_intro;
 mod ambience;
 mod companion;
@@ -335,7 +336,7 @@ impl Ui {
             }
         // accueil grand public d'abord ; l'ancien assistant ne sert plus qu'à l'appairage manuel (noyau distant)
         self.wizard = if !services::Profile::load().done {
-            welcome::open(services::Services::mock(), Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
+            welcome::open(services::Services { voice: std::sync::Arc::new(enroll::LocalEnrollment::new(self.remote.clone())), ..services::Services::mock() }, Some(welcome::Backend { remote: self.remote.clone(), state: self.state.clone() }), cx)
         } else if !self.state.borrow().paired {
             onboarding::open(self.remote.clone(), self.state.clone(), self.pair.clone(), self.local.clone(), cx)
         } else {

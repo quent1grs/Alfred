@@ -70,6 +70,8 @@ pub enum Request {
     Settings,
     /// Clé MapTiler, pour dessiner la carte sombre sur l'appareil (appareils appairés seulement).
     MapKey,
+    /// Empreinte de la voix de Monsieur, pour l'écoute de l'appareil.
+    VoiceId,
     PutSettings { settings: Box<Settings> },
     SetSecret { name: String, value: String },
     DeleteSecret { name: String },
@@ -160,6 +162,8 @@ pub enum ToClient {
 pub enum Response {
     Done,
     MapKey { key: Option<String> },
+    /// JSON de `akastan_voice::speaker::VoiceId`, `None` sans enrôlement.
+    VoiceId { id: Option<String> },
     Settings { settings: Box<Settings>, secrets: Vec<String> },
     Memory {
         notes: Vec<Note>,

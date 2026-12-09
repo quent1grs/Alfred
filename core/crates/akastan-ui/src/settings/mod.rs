@@ -332,6 +332,10 @@ pub struct SettingsWindow {
     profile: crate::services::Profile,
     aurora: Entity<crate::design::aurora::Aurora>,
     dark_applied: bool,
+    /// Lien au noyau, pour l'enregistrement de la voix (ses phrases se jugent sur ce Mac).
+    remote: Remote,
+    /// Enregistrement de la voix en cours (Réglages → Voix).
+    calib: Option<(Entity<crate::voice_calib::VoiceCalibration>, Subscription)>,
     _search_sub: Subscription,
     _pump: gpui_kit::Task<()>,
 }
@@ -343,6 +347,7 @@ impl SettingsWindow {
     fn new(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalChecks, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // une seule file vers le noyau : réponses appliquées à la fenêtre, erreurs affichées en bas
         let (outbox, mut rx) = tokio::sync::mpsc::unbounded_channel::<Request>();
+        let link = remote.clone();
         let pump = cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
             while let Some(req) = rx.recv().await {
                 let try_need = if let Request::Try { need } = &req { Some(need.clone()) } else { None };
@@ -428,6 +433,8 @@ impl SettingsWindow {
             profile: crate::services::Profile::load(),
             aurora: cx.new(crate::design::aurora::Aurora::new),
             dark_applied: false,
+            remote: link,
+            calib: None,
             _search_sub: sub,
             _pump: pump,
         }
@@ -453,7 +460,7 @@ impl SettingsWindow {
                 self.mcp_busy.clear();
                 self.toast = Some((e, true));
             }
-            Ok(Response::Done) | Ok(Response::MapKey { .. }) => {}
+            Ok(Response::Done) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();
                 self.pending_secrets.clear();
@@ -954,6 +961,13 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_lowercase();
         let page = self.page;
+        // micro fermé dès qu'on quitte la page Voix en plein enregistrement
+        if page != Page::Voice
+            && let Some((c, _)) = &self.calib
+            && c.read(cx).listening()
+        {
+            c.update(cx, |c, _| c.stop());
+        }
         let sidebar = div()
             .w(px(236.0))
             .h_full()

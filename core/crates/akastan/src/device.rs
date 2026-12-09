@@ -31,6 +31,8 @@ pub struct Device {
     /// Réglages d'écoute reçus du noyau.
     pub barge_in: Arc<AtomicBool>,
     pub wake_word: Arc<AtomicBool>,
+    /// Empreinte de la voix de Monsieur (coffre du noyau), relue à chaque changement.
+    pub voice_id: Arc<std::sync::RwLock<Option<akastan_voice::speaker::VoiceId>>>,
     pub smart_turn: Arc<AtomicBool>,
     pub unload_idle: Arc<AtomicBool>,
     pub scribe: Arc<AtomicBool>,
@@ -265,6 +267,7 @@ impl Device {
                 apply_listening(&settings, &flags);
             }
             refresh_map_key(&remote).await;
+            let _ = remote.call(Request::VoiceId).await; // réponse appliquée à la réception
         });
         tracing::info!("liaison avec le noyau établie");
         let eyes = tokio::spawn(eyes(self.remote.clone(), self.conversation.subscribe()));
@@ -288,7 +291,16 @@ impl Device {
                         apply_listening(settings, &(self.barge_in.clone(), self.wake_word.clone(), self.smart_turn.clone(), self.unload_idle.clone(), self.stt_choice.clone(), self.scribe.clone()));
                         // clé MapTiler peut-être ajoutée ou retirée dans les réglages
                         let remote = self.remote.clone();
-                        tokio::spawn(async move { refresh_map_key(&remote).await });
+                        tokio::spawn(async move {
+                            refresh_map_key(&remote).await;
+                            let _ = remote.call(Request::VoiceId).await;
+                        });
+                    }
+                    // empreinte de la voix : relue à la connexion, aux réglages et après chaque enregistrement
+                    if let Ok(Response::VoiceId { id }) = &result {
+                        let parsed = id.as_deref().and_then(|j| serde_json::from_str::<akastan_voice::speaker::VoiceId>(j).ok());
+                        tracing::info!(enregistree = parsed.is_some(), "empreinte de la voix");
+                        *self.voice_id.write().unwrap() = parsed;
                     }
                     self.remote.resolve(id, result);
                 }
@@ -427,6 +439,7 @@ impl Device {
             speaker: mouth.speaker().clone(),
             barge_in: self.barge_in.clone(),
             wake_word: self.wake_word.clone(),
+            voice_id: self.voice_id.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
         local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });

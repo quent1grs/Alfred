@@ -1,9 +1,8 @@
 //! Calibrage de la voix : trois phrases lues à voix haute, en gros caractères. L'onde d'Alfred suit le vrai niveau
 //! du micro ; un anneau se remplit pendant la lecture puis devient ✓. Trop de bruit : « on recommence cette phrase ? ».
 //!
-//! Le son ne quitte jamais ce Mac : le micro est ouvert seulement pendant le calibrage, seul le niveau (et la durée
-//! de parole) sert à juger chaque phrase. Le calcul de l'empreinte passe par [`VoiceEnrollment`] (maquette pour
-//! l'instant). Sans autorisation du micro, macOS livre du silence : au bout de 3 s de zéros parfaits, l'écran propose
+//! Le son ne quitte jamais ce Mac : le micro est ouvert seulement pendant le calibrage ; chaque phrase est passée à
+//! [`VoiceEnrollment`], qui en calcule l'empreinte puis oublie le son. Sans autorisation du micro, macOS livre du silence : au bout de 3 s de zéros parfaits, l'écran propose
 //! d'ouvrir la bonne page des Réglages du Mac.
 
 use std::f32::consts::{PI, TAU};
@@ -19,12 +18,16 @@ use crate::design::components::*;
 use crate::design::*;
 use crate::services::{PhraseCheck, Services, today};
 
-/// Phrases à lire : courtes, naturelles, avec les sons du mot « Alfred ».
-pub const PHRASES: [&str; 3] = [
+/// Phrases à lire : courtes, naturelles, avec les sons du mot « Alfred » (≈ 15 s en tout).
+pub const PHRASES: [&str; 4] = [
     "« Alfred, quel temps fera-t-il demain ? »",
     "« Rappelle-moi d'appeler le médecin à dix heures. »",
     "« Alfred, lis-moi mes nouveaux e-mails, s'il te plaît. »",
+    "« Décale mon rendez-vous de jeudi à quinze heures. »",
 ];
+const N: usize = PHRASES.len();
+/// Son gardé avant le premier bloc parlé (début de mot doux), en secondes.
+const PRE_ROLL: f32 = 0.3;
 
 /// Seuil minimal d'un bloc « parlé » (niveau de 0 à 1 d'`akastan_voice::audio::level`).
 const VOICE_MIN: f32 = 0.08;
@@ -56,7 +59,7 @@ pub struct VoiceCalibration {
     phase: Phase,
     index: usize,
     /// Phrases réussies.
-    done: [bool; 3],
+    done: [bool; N],
     message: Option<(String, bool)>,
     /// Niveau lissé, bruit de fond, parole et silence cumulés pour la phrase en cours.
     level: f32,
@@ -65,6 +68,8 @@ pub struct VoiceCalibration {
     voiced: f32,
     silence: f32,
     zeros: f32,
+    /// Son de la phrase en cours (oublié dès qu'elle est jugée).
+    pcm: Vec<f32>,
     started: Instant,
     _mic: Option<akastan_voice::audio::Mic>,
     _reader: Option<Task<()>>,
@@ -78,7 +83,7 @@ impl VoiceCalibration {
             services,
             phase: Phase::Idle,
             index: 0,
-            done: [false; 3],
+            done: [false; N],
             message: None,
             level: 0.0,
             noise: 0.0,
@@ -86,6 +91,7 @@ impl VoiceCalibration {
             voiced: 0.0,
             silence: 0.0,
             zeros: 0.0,
+            pcm: Vec::new(),
             started: Instant::now(),
             _mic: None,
             _reader: None,
@@ -123,16 +129,16 @@ impl VoiceCalibration {
             }
         };
         self._mic = Some(mic);
+        if !self.done.iter().any(|d| *d) {
+            self.services.voice.reset();
+        }
         self.phase = Phase::Measuring;
         self.noise_samples.clear();
         self.reset_phrase();
         self.message = None;
         self._reader = Some(cx.spawn(async move |this, cx| {
             while let Some(block) = rx.recv().await {
-                let secs = block.len() as f32 / akastan_voice::audio::RATE as f32;
-                let silent = block.iter().all(|s| *s == 0.0);
-                let level = akastan_voice::audio::level(&block);
-                if this.update(cx, |c, cx| c.feed(level, silent, secs, cx)).is_err() {
+                if this.update(cx, |c, cx| c.feed(&block, cx)).is_err() {
                     break;
                 }
             }
@@ -143,10 +149,15 @@ impl VoiceCalibration {
     fn reset_phrase(&mut self) {
         self.voiced = 0.0;
         self.silence = 0.0;
+        self.pcm.clear();
     }
 
     /// Un bloc de micro (≈ 20 ms).
-    fn feed(&mut self, level: f32, silent: bool, secs: f32, cx: &mut Context<Self>) {
+    fn feed(&mut self, block: &[f32], cx: &mut Context<Self>) {
+        let rate = akastan_voice::audio::RATE as f32;
+        let secs = block.len() as f32 / rate;
+        let silent = block.iter().all(|s| *s == 0.0);
+        let level = akastan_voice::audio::level(block);
         // lissage : monte vite, retombe doucement, comme un vumètre
         self.level = if level > self.level { level } else { self.level * 0.86 + level * 0.14 };
         self.zeros = if silent { self.zeros + secs } else { 0.0 };
@@ -169,6 +180,14 @@ impl VoiceCalibration {
             }
             Phase::Listening => {
                 let threshold = VOICE_MIN.max(self.noise * 2.2);
+                self.pcm.extend_from_slice(block);
+                if self.voiced == 0.0 {
+                    // avant la parole : seulement un court tampon
+                    let keep = (PRE_ROLL * rate) as usize;
+                    if self.pcm.len() > keep {
+                        self.pcm.drain(..self.pcm.len() - keep);
+                    }
+                }
                 if level > threshold {
                     self.voiced += secs;
                     self.silence = 0.0;
@@ -187,7 +206,11 @@ impl VoiceCalibration {
     /// Phrase finie : jugement par le service d'empreinte.
     fn judge(&mut self, cx: &mut Context<Self>) {
         self.phase = Phase::Checking;
-        let fut = self.services.voice.check_phrase(self.voiced, self.noise);
+        // le silence de fin ne dit rien de la voix
+        let tail = ((self.silence - 0.2).max(0.0) * akastan_voice::audio::RATE as f32) as usize;
+        let mut pcm = std::mem::take(&mut self.pcm);
+        pcm.truncate(pcm.len().saturating_sub(tail));
+        let fut = self.services.voice.check_phrase(pcm, self.voiced, self.noise);
         cx.spawn(async move |this, cx| {
             let r = fut.await;
             let _ = this.update(cx, |c, cx| {
@@ -199,7 +222,7 @@ impl VoiceCalibration {
                         if c.done.iter().all(|d| *d) {
                             c.finish(cx);
                         } else {
-                            c.index = (0..3).find(|i| !c.done[*i]).unwrap_or(0);
+                            c.index = (0..N).find(|i| !c.done[*i]).unwrap_or(0);
                         }
                     }
                     Ok(PhraseCheck::Noisy) => c.message = Some(("Il y a un peu de bruit, on recommence cette phrase ?".into(), true)),
@@ -240,7 +263,7 @@ impl VoiceCalibration {
     /// Recommence tout (Réglages → « Recommencer »).
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.stop();
-        self.done = [false; 3];
+        self.done = [false; N];
         self.index = 0;
         self.phase = Phase::Idle;
         self.message = None;
@@ -334,7 +357,7 @@ impl Render for VoiceCalibration {
                 .flex()
                 .flex_col()
                 .gap(px(S4))
-                .child(caption(format!("Phrase {} sur 3 · lisez-la à voix haute", self.index + 1), &p))
+                .child(caption(format!("Phrase {} sur {N} · lisez-la à voix haute", self.index + 1), &p))
                 .child(
                     div()
                         .flex()
@@ -356,7 +379,7 @@ impl Render for VoiceCalibration {
             .flex_col()
             .gap(px(S3))
             .child(body)
-            .when(self.phase != Phase::Done, |d| d.child(div().flex().items_center().gap(px(S2)).child(step_dots(3, self.index as f32, &p)).child(caption(format!("{count} sur 3 réussies"), &p))))
+            .when(self.phase != Phase::Done, |d| d.child(div().flex().items_center().gap(px(S2)).child(step_dots(N, self.index as f32, &p)).child(caption(format!("{count} sur {N} réussies"), &p))))
             .when_some(self.message.clone(), |d, (m, err)| d.child(text(m, CAPTION, if err { p.warning } else { p.success })))
     }
 }

@@ -300,7 +300,7 @@ mod tests {
     fn read_wav(path: &std::path::Path) -> Vec<f32> {
         let b = std::fs::read(path).unwrap();
         let at = b.windows(4).position(|w| w == b"data").unwrap() + 8;
-        b[at..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+        b[at..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
     }
 
     /// Essai sur de vraies voix (synthèse macOS) : `KWS_DIR` = dossier des deux modèles et des `wav/`.

@@ -213,6 +213,23 @@ local, sur le processeur, sans cloud.
 3. Plusieurs utilisateurs sur un même Mac : non (une empreinte, celle de Monsieur).
 4. Au téléphone : pas de vérification (le canal est déjà celui de Monsieur).
 
+### 6.7 État au 09/12
+
+Étapes 1 à 3 codées :
+- Modèle : WeSpeaker ResNet34 (`akastan-voice/src/speaker.rs`, licence CC BY 4.0, ≈ 26 Mo, ≈ 47 ms par phrase) ;
+  bandes de filtres de Kaldi en Rust ; fenêtres de 1,5 s, moyennées.
+- Essai sur dix voix de synthèse : 10/10 reconnues, 3 fausses acceptations sur 90 (voix d'un même moteur de
+  synthèse). Seuil calé à l'enrôlement sur des extraits de 1,5 s : plus bas score de Monsieur moins 0,05, entre
+  0,40 et 0,65.
+- Enrôlement : 4 phrases (accueil et Réglages → Voix → « Votre voix ») ; empreinte moyenne et seuil dans le coffre
+  chiffré du noyau (`voice_id`), relus par l'appareil à la connexion, aux réglages et après chaque enregistrement.
+- Mot « Alfred » d'une autre voix : ignoré en silence (seul le score est journalisé). Interruption : avec
+  l'empreinte, seule la voix de Monsieur coupe Alfred, et la phrase d'une autre voix est ignorée.
+- Écart au plan : sans enrôlement, l'interruption reste comme avant (pas réservée au casque) ; ce verrou viendra
+  avec le mode open space (étape 5).
+- Coût : ≈ 30 Mo de mémoire en plus une fois le modèle chargé (seulement avec une empreinte enregistrée).
+Non validé sur la voix de Monsieur. Restent les étapes 4 (parler en appuyant) et 5 (casque, bruit, mode open space).
+
 ### 6.6 Ordre de réalisation
 
 1. Modèle d'empreinte et enrôlement (accueil + Réglages).
