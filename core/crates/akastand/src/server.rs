@@ -21,6 +21,8 @@ pub struct Core {
     pub accounts: Accounts,
     sso: crate::sso::Flows,
     gate: LobbyGate,
+    /// Freins aux essais de mot de passe (par adresse et par appareil).
+    throttle: crate::accounts::Throttle,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
     /// Demande de redémarrage (réglages des services) : traitée par `main`.
     pub restart: Arc<tokio::sync::Notify>,
@@ -65,7 +67,7 @@ impl Core {
     pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
         let dir = layout.core_dir();
         let identity = Identity::load_or_create(&dir, "core")?;
-        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), gate: LobbyGate::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
+        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), gate: LobbyGate::default(), throttle: Default::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
     }
 
     /// Le profil en marche (démarré à la première demande).
@@ -384,6 +386,14 @@ impl Core {
                 Ok((resp, relink)) => (Ok(resp), relink),
                 Err(e) => (Err(e), false),
             },
+            Request::PasswordSignIn { email, password } => match self.password_sign_in(device, &email, password.0).await {
+                Ok((resp, relink)) => (Ok(resp), relink),
+                Err(e) => (Err(e), false),
+            },
+            Request::PasswordSignUp { email, password } => match self.password_sign_up(device, &email, password.0).await {
+                Ok((resp, relink)) => (Ok(resp), relink),
+                Err(e) => (Err(e), false),
+            },
             Request::SignOut => {
                 if device.account.is_empty() {
                     (Ok(Response::Done), false)
@@ -469,6 +479,50 @@ impl Core {
             return Ok((Response::MailLinked { email: tk.email }, false));
         }
         let outcome = self.accounts.sign_in(&who, |n| self.new_profile(n))?;
+        self.bind_account(device, outcome).await
+    }
+
+    /// Connexion par e-mail et mot de passe : freinée par adresse et par appareil, réponse identique que l'adresse
+    /// existe ou non.
+    async fn password_sign_in(&self, device: &Device, email: &str, password: String) -> Result<(Response, bool), String> {
+        let now = std::time::Instant::now();
+        let (by_mail, by_device) = (format!("mail:{}", email.trim().to_ascii_lowercase()), format!("dev:{}", device.fingerprint));
+        for k in [&by_mail, &by_device] {
+            if let Err(wait) = self.throttle.check(k, now) {
+                tracing::warn!(appareil = %device.name, "connexion par mot de passe freinée");
+                return Err(format!("Trop d'essais : réessayez dans {} min.", wait.as_secs().div_ceil(60)));
+            }
+        }
+        let hash = self.accounts.password_hash_of(email);
+        let ok = tokio::task::spawn_blocking(move || crate::accounts::verify_password(&password, hash.as_deref())).await.unwrap_or(false);
+        if !ok {
+            self.throttle.fail(&by_mail, now);
+            self.throttle.fail(&by_device, now);
+            tracing::info!(appareil = %device.name, "connexion par mot de passe refusée");
+            return Err(crate::accounts::BAD_LOGIN.into());
+        }
+        self.throttle.ok(&by_mail);
+        let outcome = self.accounts.password_signed_in(email)?;
+        self.bind_account(device, outcome).await
+    }
+
+    /// Inscription par e-mail et mot de passe (5 au plus par appareil et par quart d'heure).
+    async fn password_sign_up(&self, device: &Device, email: &str, password: String) -> Result<(Response, bool), String> {
+        let now = std::time::Instant::now();
+        let key = format!("dev:{}", device.fingerprint);
+        if let Err(wait) = self.throttle.check(&key, now) {
+            return Err(format!("Trop d'essais : réessayez dans {} min.", wait.as_secs().div_ceil(60)));
+        }
+        // chaque inscription compte : pas de rafale de comptes depuis un même appareil
+        self.throttle.fail(&key, now);
+        self.throttle.fail(&key, now);
+        let hash = tokio::task::spawn_blocking(move || crate::accounts::hash_password(&password)).await.map_err(|e| e.to_string())??;
+        let outcome = self.accounts.password_sign_up(email, hash, |n| self.new_profile(n))?;
+        self.bind_account(device, outcome).await
+    }
+
+    /// Compte ouvert (ou en attente) : l'appareil y est lié ; le booléen dit si la liaison doit se rouvrir.
+    async fn bind_account(&self, device: &Device, outcome: Outcome) -> Result<(Response, bool), String> {
         let (a, profile) = match &outcome {
             Outcome::Active(a) => (a.clone(), a.profile.clone()),
             Outcome::Waiting(a) => (a.clone(), String::new()),
@@ -577,7 +631,7 @@ impl Core {
                 Response::Done
             }
             // traitées par `account_request` avant d'arriver ici
-            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } | Request::PutSignup { .. } => return Err("requête de compte inattendue".into()),
+            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } | Request::PutSignup { .. } | Request::PasswordSignIn { .. } | Request::PasswordSignUp { .. } => return Err("requête de compte inattendue".into()),
             Request::PairCode => {
                 let (code, invitation) = self.new_pairing();
                 Response::PairCode { code, invitation, expires_in_secs: 600 }

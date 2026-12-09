@@ -35,6 +35,20 @@ impl Live {
 }
 
 impl AccountService for Live {
+    fn password(&self, email: String, password: String, create: bool) -> Pending<SignedIn> {
+        let r = self.remote.clone();
+        on_runtime(async move {
+            let password = akastan_link::proto::Password(password);
+            let req = if create { Request::PasswordSignUp { email, password } } else { Request::PasswordSignIn { email, password } };
+            match r.call(req).await? {
+                Response::SignedIn { account, .. } => match account.status.as_str() {
+                    "suspendu" => Err("Ce compte est suspendu par l'administrateur.".into()),
+                    s => Ok(SignedIn { email: account.email, pending: s == "en_attente" }),
+                },
+                _ => Err("Réponse inattendue du noyau.".into()),
+            }
+        })
+    }
     fn sign_in(&self, with: SignIn) -> Pending<SignedIn> {
         let r = self.remote.clone();
         let provider = match with {

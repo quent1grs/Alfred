@@ -90,6 +90,17 @@ pub struct Backend {
     pub pair: tokio::sync::mpsc::UnboundedSender<crate::PairRequest>,
 }
 
+/// Ce que montre la zone de connexion de la bienvenue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Panel {
+    /// Titre, connexion rapide, « Créer un compte ».
+    Main,
+    /// « Créer un compte » : Google, Discord ou e-mail.
+    Create,
+    /// Formulaire e-mail et mot de passe ; `create` : inscription (avec confirmation).
+    Email { create: bool },
+}
+
 /// Autorisation du micro, vue depuis l'app.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MicState {
@@ -129,6 +140,12 @@ pub struct Welcome {
     from_link: Option<String>,
     /// Connexions proposées par le noyau (Google, Discord) : boutons de connexion rapide de la bienvenue.
     sso: Option<(bool, bool)>,
+    /// Zone de connexion de la bienvenue, et le formulaire e-mail (mot de passe affiché ou non).
+    panel: Panel,
+    email: Entity<InputState>,
+    password: Entity<InputState>,
+    confirm: Entity<InputState>,
+    show_password: bool,
     /// Serveur par défaut déjà tenté (pas de nouvel essai automatique après un échec).
     auto_joined: bool,
     mic: MicState,
@@ -165,12 +182,15 @@ impl Welcome {
     fn new(services: Services, backend: Option<Backend>, reconnect: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let profile = Profile::load();
         let server = cx.new(|cx| InputState::new(window, cx).placeholder("akastan.exemple.fr, ou une invitation « akastan:… »"));
+        let email = cx.new(|cx| InputState::new(window, cx).placeholder("E-mail"));
+        let password = cx.new(|cx| InputState::new(window, cx).placeholder("Mot de passe").masked(true));
+        let confirm = cx.new(|cx| InputState::new(window, cx).placeholder("Confirmez le mot de passe").masked(true));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Votre prénom").default_value(profile.name.clone()));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("06 12 34 56 78").default_value(profile.phone.as_deref().map(format_french).unwrap_or_default()));
         let calib = cx.new(|_| VoiceCalibration::new(services.clone()));
         let mut subs = Vec::new();
         // Entrée dans un champ vaut « Continuer »
-        for input in [&name, &phone, &server] {
+        for input in [&name, &phone, &server, &email, &password, &confirm] {
             subs.push(cx.subscribe_in(input, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.primary(window, cx),
                 InputEvent::Change => cx.notify(),
@@ -262,6 +282,11 @@ impl Welcome {
             managed,
             from_link: None,
             sso: None,
+            panel: Panel::Main,
+            email,
+            password,
+            confirm,
+            show_password: false,
             auto_joined: false,
             login: reconnect,
             mic: MicState::Unknown,
@@ -499,6 +524,7 @@ impl Welcome {
             return;
         }
         match self.screen() {
+            Screen::Welcome if matches!(self.panel, Panel::Email { .. }) => self.submit_email(window, cx),
             Screen::Name => {
                 let n = self.name.read(cx).value().trim().to_string();
                 if n.is_empty() {
@@ -573,11 +599,67 @@ impl Welcome {
         }
     }
 
+    /// Bascule de la zone de connexion ; le formulaire e-mail prend le focus.
+    fn show_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel = panel;
+        self.message = None;
+        if matches!(panel, Panel::Email { .. }) {
+            self.email.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Mot de passe affiché en clair, ou masqué.
+    fn toggle_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_password = !self.show_password;
+        let masked = !self.show_password;
+        for f in [&self.password, &self.confirm] {
+            f.update(cx, |s, cx| s.set_masked(masked, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Les mots de passe saisis ne restent pas dans les champs une fois envoyés.
+    fn clear_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for f in [&self.password, &self.confirm] {
+            f.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        }
+    }
+
+    /// Connexion ou inscription par e-mail et mot de passe.
+    fn submit_email(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Panel::Email { create } = self.panel else { return };
+        let email = self.email.read(cx).value().trim().to_string();
+        let password = self.password.read(cx).value().to_string();
+        let problem = if !email.contains('@') {
+            Some("Saisissez votre adresse e-mail.")
+        } else if create && password.chars().count() < 10 {
+            Some("Mot de passe : 10 caractères au moins.")
+        } else if create && *self.confirm.read(cx).value() != *password {
+            Some("Les deux mots de passe ne sont pas identiques.")
+        } else if password.is_empty() {
+            Some("Saisissez votre mot de passe.")
+        } else {
+            None
+        };
+        if let Some(m) = problem {
+            self.message = Some((m.into(), true));
+            cx.notify();
+            return;
+        }
+        self.login = !create;
+        let f = self.services.account.password(email, password, create);
+        self.run("email", f, cx, Self::signed_in);
+    }
+
     fn signed_in(&mut self, r: Result<crate::services::SignedIn, String>, window: &mut Window, cx: &mut Context<Self>) {
         match r {
             // compte créé, l'administrateur doit l'accepter : l'écran l'explique (la liaison se rouvre sur ce compte)
             Ok(s) if s.pending => {
                 self.message = None;
+                self.clear_password(window, cx);
                 // connexion rapide depuis la bienvenue : l'attente de l'accord s'explique sur l'écran du compte
                 if self.screen() == Screen::Welcome {
                     let to = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(1);
@@ -587,9 +669,15 @@ impl Welcome {
             Ok(s) => {
                 let addr = s.email;
                 self.profile.account = Some(addr);
+                self.clear_password(window, cx);
                 // compte existant : pas de questions, la sortie animée tout de suite
                 if self.login {
                     return self.discover(cx);
+                }
+                // inscription depuis la bienvenue : le compte est fait, droit aux questions
+                if self.screen() == Screen::Welcome {
+                    let to = SCREENS.iter().position(|s| *s == Screen::Name).unwrap_or(2);
+                    return self.go(to, window, cx);
                 }
                 self.next(window, cx);
             }
@@ -696,98 +784,157 @@ impl Welcome {
         let busy = self.busy;
         match SCREENS[i] {
             Screen::Welcome => {
-                // dans la flaque : chaque élément monte de 12 px en fondu, 120 ms après le précédent
+                // chaque élément monte de 12 px en fondu, 120 ms après le précédent
                 let t = if self.intro_done { f32::MAX } else { self.opened.elapsed().as_secs_f32() };
                 let step = |k: usize, el: gpui_kit::Div| {
                     let (o, dy) = if t == f32::MAX { (1.0, 0.0) } else { drop_intro::emerge(t, k) };
                     el.relative().top(px(dy)).opacity(o)
                 };
                 let z = if t == f32::MAX { 1.0 } else { drop_intro::zoom(t) };
-                let soft = alpha(gpui_kit::rgb(0xffffff), 0.6);
-                let mut c = div().w_full().flex().flex_col().items_center().text_center();
-                c = c
-                    .child(step(0, div().child(display("Bonjour, je suis Alfred.", 34.0 * z, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf4f4f6)))))
-                    .child(step(1, div().mt(px(S2 * z)).child(text("Votre majordome, sur votre Mac.", TypeStyle { size: 16.0 * z, line: 24.0 * z }, soft))));
-                // serveur : discret, et absent si le service informatique l'a verrouillé
+                let white = gpui_kit::rgb(0xffffff);
+                let soft = alpha(white, 0.7);
                 let st = self.link();
-                if self.backend.is_some() && !st.paired && !self.locked() {
-                    let d = self.default_server();
-                    let label = if d.is_empty() { "Choisir le serveur".to_string() } else { format!("Serveur : {d} · changer") };
-                    c = c.child(step(1, div().mt(px(S2)).child(later_link("welcome-server", label, p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                        w.custom_server = true;
-                        w.start_login(window, cx);
-                    })))));
-                }
-                // connexion rapide : seulement les connexions réglées sur le noyau
                 let (google, discord) = self.sso.unwrap_or((false, false));
-                let quick: Vec<(&'static str, &'static str, SignIn, Brand)> = [("welcome-google", "Se connecter avec Google", SignIn::Google, Brand::Google, google), ("welcome-discord", "Se connecter avec Discord", SignIn::Discord, Brand::Discord, discord)]
-                    .into_iter()
-                    .filter(|q| q.4 && st.connected)
-                    .map(|(id, label, with, icon, _)| (id, label, with, icon))
-                    .collect();
-                if quick.is_empty() {
-                    c = c.child(step(2, div().mt(px(36.0)).child(later_link("welcome-login", "J'ai déjà un compte : me connecter", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.start_login(window, cx))))));
-                } else {
-                    let row = div().mt(px(S3)).flex().justify_center().gap(px(S4)).children(quick.into_iter().map(|(id, label, with, icon)| {
-                        let running = busy == Some(id);
-                        div()
-                            .id(id)
-                            .size(px(64.0))
+                // carré blanc de connexion (Google, Discord, e-mail)
+                let square = |id: &'static str, label: &'static str, icon: Brand, running: bool| {
+                    div()
+                        .id(id)
+                        .size(px(64.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(16.0))
+                        .bg(gpui_kit::rgb(0xffffff))
+                        .shadow(vec![BoxShadow { color: alpha(gpui_kit::rgb(0x000000), 0.32).into(), offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(gpui_kit::rgb(0xececf0)))
+                        .active(|s| s.top(px(1.0)))
+                        .when(running, |d| d.opacity(0.5))
+                        .child(brand_icon(icon, 30.0))
+                };
+                // rangée : connexions réglées sur le noyau, puis l'e-mail ; `create` : parcours d'inscription
+                let row = |create: bool, cx: &mut Context<Self>| {
+                    let mut r = div().flex().justify_center().gap(px(S4));
+                    for (id, label, with, icon, on) in [("welcome-google", "Continuer avec Google", SignIn::Google, Brand::Google, google), ("welcome-discord", "Continuer avec Discord", SignIn::Discord, Brand::Discord, discord)] {
+                        if !on || !st.connected {
+                            continue;
+                        }
+                        r = r.child(square(id, label, icon, busy == Some(id)).on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
+                            if w.busy.is_some() {
+                                return;
+                            }
+                            // connexion : compte existant, droit au HUD ; inscription : les questions ensuite
+                            w.login = !create;
+                            let f = w.services.account.sign_in(with);
+                            w.run(id, f, cx, Self::signed_in);
+                        })));
+                    }
+                    r.child(square("welcome-email", if create { "Créer un compte avec un e-mail" } else { "Se connecter avec un e-mail" }, Brand::Mail, busy == Some("email")).on_click(cx.listener(move |w, _: &ClickEvent, window, cx| {
+                        w.show_panel(Panel::Email { create }, window, cx);
+                    })))
+                };
+                let back = |cx: &mut Context<Self>| {
+                    later_link("welcome-back-panel", "← Retour", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.show_panel(Panel::Main, window, cx)))
+                };
+                let mut c = div().w_full().flex().flex_col().items_center().text_center();
+                match self.panel {
+                    Panel::Main => {
+                        c = c
+                            .child(step(0, div().child(display("Bonjour, je suis Alfred.", 36.0 * z, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf6f6f8)))))
+                            .child(step(1, div().mt(px(S2 * z)).child(text("Votre majordome, sur votre Mac.", TypeStyle { size: 16.0 * z, line: 24.0 * z }, soft))));
+                        // serveur : discret, et absent si le service informatique l'a verrouillé
+                        if self.backend.is_some() && !st.paired && !self.locked() {
+                            let d = self.default_server();
+                            let label = if d.is_empty() { "Choisir le serveur".to_string() } else { format!("Serveur : {d} · changer") };
+                            c = c.child(step(1, div().mt(px(S2)).child(later_link("welcome-server", label, p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                w.custom_server = true;
+                                w.start_login(window, cx);
+                            })))));
+                        }
+                        if st.connected || self.backend.is_none() {
+                            c = c
+                                .child(step(2, div().mt(px(30.0)).child(text("Connexion rapide", TypeStyle { size: 13.0, line: 18.0 }, alpha(white, 0.55)))))
+                                .child(step(2, div().mt(px(S3)).child(row(false, cx))));
+                        } else {
+                            c = c.child(step(2, div().mt(px(30.0)).child(later_link("welcome-login", "J'ai déjà un compte : me connecter", p).on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.start_login(window, cx))))));
+                        }
+                        // inscription en ambre-corail profond (blanc sur #B4532A : contraste 4,99:1, AA)
+                        let create = div()
+                            .id("welcome-start")
+                            .mt(px(S6))
+                            .w(px(300.0))
+                            .h(px(52.0))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(16.0))
-                            .bg(gpui_kit::rgb(0xffffff))
-                            .shadow(vec![BoxShadow { color: alpha(gpui_kit::rgb(0x000000), 0.28).into(), offset: point(px(0.0), px(6.0)), blur_radius: px(18.0), spread_radius: px(0.0), inset: false }])
+                            .rounded(px(14.0))
+                            .bg(gpui_kit::rgb(0xb4532a))
+                            .shadow(vec![BoxShadow { color: gpui_kit::rgba(0xb4532a66).into(), offset: point(px(0.0), px(8.0)), blur_radius: px(26.0), spread_radius: px(0.0), inset: false }])
+                            .text_color(white)
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .role(gpui_kit::Role::Button)
-                            .aria_label(label)
+                            .aria_label("Créer un compte")
                             .cursor_pointer()
-                            .hover(|s| s.bg(gpui_kit::rgb(0xececf0)))
+                            .hover(|s| s.bg(gpui_kit::rgb(0x9a4320)))
                             .active(|s| s.top(px(1.0)))
-                            .when(running, |d| d.opacity(0.5))
-                            .child(brand_icon(icon, 30.0))
-                            .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
-                                if w.busy.is_some() {
-                                    return;
+                            .child("Créer un compte")
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
+                                // noyau joint : le choix Google, Discord ou e-mail ici ; sinon l'écran du compte
+                                if w.link().connected || w.backend.is_none() {
+                                    w.show_panel(Panel::Create, window, cx);
+                                } else {
+                                    w.login = false;
+                                    w.primary(window, cx);
                                 }
-                                // compte existant : droit au HUD ; nouveau : les questions viendront dans les Réglages
-                                w.login = true;
-                                let f = w.services.account.sign_in(with);
-                                w.run(id, f, cx, Self::signed_in);
-                            }))
-                    }));
-                    c = c
-                        .child(step(2, div().mt(px(32.0)).child(text("Connexion rapide", TypeStyle { size: 13.0, line: 18.0 }, alpha(gpui_kit::rgb(0xffffff), 0.45)))))
-                        .child(step(2, row));
+                            }));
+                        c = c.child(step(3, div().child(create)));
+                    }
+                    Panel::Create => {
+                        c = c
+                            .child(display("Créer votre compte", 30.0, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf6f6f8)))
+                            .child(div().mt(px(S2)).child(text("Avec Google, Discord, ou un e-mail et un mot de passe.", TypeStyle { size: 15.0, line: 22.0 }, soft)))
+                            .child(div().mt(px(S6)).child(row(true, cx)))
+                            .child(div().mt(px(S6)).child(back(cx)));
+                    }
+                    Panel::Email { create } => {
+                        let input = move |state: &Entity<InputState>, p: &Palette| {
+                            field(state, false, p).w_full().h(px(48.0)).px(px(16.0)).text_size(px(16.0)).bg(alpha(gpui_kit::rgb(0x0b1030), 0.72)).border_color(alpha(white, 0.18))
+                        };
+                        let eye = div()
+                            .id("welcome-eye")
+                            .absolute()
+                            .right(px(12.0))
+                            .top(px(12.0))
+                            .size(px(24.0))
+                            .cursor_pointer()
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(if self.show_password { "Masquer le mot de passe" } else { "Afficher le mot de passe" })
+                            .child(brand_icon(if self.show_password { Brand::EyeOff } else { Brand::Eye }, 24.0))
+                            .on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.toggle_password(window, cx)));
+                        let label = if create { "Créer le compte" } else { "Se connecter" };
+                        let running = busy == Some("email");
+                        let mut form = div()
+                            .w(px(360.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(S3))
+                            .child(input(&self.email, p))
+                            .child(div().relative().child(input(&self.password, p)).child(eye));
+                        if create {
+                            form = form.child(input(&self.confirm, p)).child(div().text_left().child(text("10 caractères au moins. Sans envoi de courriel, l'administrateur valide le compte s'il le faut.", TypeStyle { size: 12.0, line: 17.0 }, alpha(white, 0.55))));
+                        }
+                        c = c
+                            .child(display(if create { "Créer un compte" } else { "Se connecter" }, 30.0, p).font_weight(FontWeight::MEDIUM).text_color(gpui_kit::rgb(0xf6f6f8)))
+                            .child(div().mt(px(S6)).child(form))
+                            .child(div().mt(px(S6)).child(light_button("welcome-email-go", if running { "Un instant…" } else { label }, !running).w(px(360.0)).when(!running, |b| b.on_click(cx.listener(|w, _: &ClickEvent, window, cx| w.primary(window, cx))))))
+                            .child(div().mt(px(S4)).child(back(cx)));
+                    }
                 }
-                // inscription : le parcours complet, en orange (blanc sur #C2410C : contraste 5,2:1, AA)
-                let create = div()
-                    .id("welcome-start")
-                    .mt(px(S6))
-                    .w(px(300.0))
-                    .h(px(52.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(14.0))
-                    .bg(gpui_kit::rgb(0xc2410c))
-                    .shadow(vec![BoxShadow { color: alpha(gpui_kit::rgb(0xc2410c), 0.45).into(), offset: point(px(0.0), px(8.0)), blur_radius: px(24.0), spread_radius: px(0.0), inset: false }])
-                    .text_color(gpui_kit::rgb(0xffffff))
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .role(gpui_kit::Role::Button)
-                    .aria_label("Créer un compte")
-                    .cursor_pointer()
-                    .hover(|s| s.bg(gpui_kit::rgb(0x9a3412)))
-                    .active(|s| s.top(px(1.0)))
-                    .child("Créer un compte")
-                    .on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                        w.login = false;
-                        w.primary(window, cx)
-                    }));
-                c = c.child(step(3, div().child(create)));
                 if let Some((m, err)) = &self.message {
-                    c = c.child(div().mt(px(S3)).max_w(px(360.0)).child(text(m.clone(), CAPTION, if *err { p.warning } else { p.success })));
+                    c = c.child(div().mt(px(S3)).max_w(px(380.0)).child(text(m.clone(), CAPTION, if *err { p.warning } else { p.success })));
                 }
                 c.into_any_element()
             }
@@ -992,6 +1139,7 @@ impl Welcome {
                 match b {
                     "call" => "Appel en cours…",
                     "join" => "Connexion au serveur…",
+                    "email" => "Un instant…",
                     "check" => "Vérification…",
                     _ => "Un instant…",
                 },
@@ -1389,32 +1537,26 @@ impl Render for Welcome {
                 .justify_center()
                 .opacity(chrome_in)
                 .child(text("Privé par défaut · Vos données restent sur votre Mac", TypeStyle { size: 12.0, line: 16.0 }, alpha(white, 0.35)));
-            // la flaque, au centre ; la cascade y tombe depuis le haut de l'écran
-            let d = (vh * 0.62).clamp(500.0, 660.0);
-            let (cxp, cyp) = (vw / 2.0, (vh / 2.0 + 40.0).max(d / 2.0 + 140.0));
-            let (left, top_d) = (cxp - d / 2.0, cyp - d / 2.0);
-            // point de chute, juste sous le bord haut de la flaque
-            let impact = 0.10;
+            // décor illustré (ou ciel nocturne), calques d'eau, et la zone de connexion posée sur le bassin
             let water_t = if reduce { 1.5 } else { self.opened.elapsed().as_secs_f32() };
-            // l'eau arrive avec la fin de l'ouverture
+            // le décor et l'eau arrivent avec la fin de l'ouverture
             let water_o = chrome_in;
             let v = self.screen_view(0, &p, cx);
             let x = if current == 0 { cur_x } else { prev_x };
-            let puddle = div()
+            let (box_w, box_h) = (480.0, 420.0);
+            let pool_y = water::POOL_Y * vh;
+            // boîte centrée sur le bassin : le contenu s'y centre, quelle que soit sa hauteur
+            let half = pool_y.min(vh - pool_y);
+            let zone = div()
                 .absolute()
-                .left(px(left + x))
-                .top(px(top_d))
-                .size(px(d))
-                .rounded_full()
-                .bg(linear_gradient(180.0, linear_color_stop(gpui_kit::rgba(0x5aa0ff2e), 0.0), linear_color_stop(gpui_kit::rgba(0x2a5bd424), 1.0)))
-                .border(px(1.0))
-                .border_color(gpui_kit::rgba(0xa8d4ff48))
-                .shadow(vec![
-                    BoxShadow { color: gpui_kit::rgba(0x4aa8ff30).into(), offset: point(px(0.0), px(0.0)), blur_radius: px(90.0), spread_radius: px(4.0), inset: false },
-                    BoxShadow { color: gpui_kit::rgba(0x00000066).into(), offset: point(px(0.0), px(24.0)), blur_radius: px(60.0), spread_radius: px(0.0), inset: false },
-                ])
-                .child(div().absolute().inset_0().opacity(water_o).child(water::ripples(water_t, impact)))
-                .child(div().absolute().inset_0().flex().flex_col().justify_center().items_center().px(px(d * 0.12)).child(v));
+                .left(px(water::POOL_X * vw - box_w / 2.0 + x))
+                .w(px(box_w))
+                .top(px(pool_y - half))
+                .h(px(2.0 * half))
+                .flex()
+                .flex_col()
+                .justify_center()
+                .child(v);
             div()
                 .absolute()
                 .inset_0()
@@ -1422,8 +1564,9 @@ impl Render for Welcome {
                 .flex_col()
                 .opacity(scene_o)
                 .when(!self.intro_done && !reduce, |d| d.child(div().absolute().inset_0().opacity(drop_intro::opacity(t)).child(drop_intro(t, &p, self.backdrop.clone()))))
-                .child(div().absolute().inset_0().opacity(water_o).child(water::cascade(water_t, cxp + x, top_d + impact * d / 2.0)))
-                .child(puddle)
+                .child(div().absolute().inset_0().opacity(water_o).child(water::backdrop()))
+                .child(div().absolute().inset_0().opacity(water_o).child(water::layers(water_t, (box_w, box_h))))
+                .child(zone)
                 .child(titlebar)
                 .child(div().flex_1())
                 .child(welcome_footer)

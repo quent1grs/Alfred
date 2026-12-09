@@ -1,15 +1,19 @@
 //! Comptes Akastan, tenus par le noyau (`<données>/core/`). Aucun serveur sur Internet : le noyau est le serveur
 //! de comptes.
 //!
-//! - `accounts.json` (0600) : comptes (Google ou Discord), invitations par courriel.
+//! - `accounts.json` (0600) : comptes (Google, Discord, ou e-mail et mot de passe), invitations par courriel. Un
+//!   compte e-mail n'y garde que l'empreinte Argon2id de son mot de passe (sel aléatoire), jamais le mot de passe.
 //! - `sso.json` (0600) : identifiants OAuth réglés par l'administrateur.
 //!
 //! Règles : le premier compte devient administrateur et garde le profil principal (les données d'avant les
 //! comptes) ; un courriel invité entre aussitôt avec son propre profil ; les autres attendent l'accord de
-//! l'administrateur.
+//! l'administrateur. Sans envoi de courriel, une adresse saisie avec un mot de passe n'est pas vérifiée : ni
+//! invitation ni domaine d'entreprise ne la font entrer d'office (seule l'inscription ouverte le fait).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use akastan_core::store::now_ms;
 use akastan_link::proto::{AccountInfo, SsoConfigInfo, SSO_CALLBACK_PORT};
@@ -21,7 +25,7 @@ pub const ACTIVE: &str = "actif";
 pub const PENDING: &str = "en_attente";
 pub const SUSPENDED: &str = "suspendu";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Account {
     pub id: String,
     pub provider: String,
@@ -36,6 +40,16 @@ pub struct Account {
     pub created_at: i64,
     #[serde(default)]
     pub last_login: i64,
+    /// Comptes e-mail : empreinte Argon2id (format PHC) du mot de passe. Jamais envoyée aux appareils.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_hash: String,
+}
+
+/// Sans l'empreinte du mot de passe : rien de secret dans une trace.
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account").field("id", &self.id).field("provider", &self.provider).field("email", &self.email).field("role", &self.role).field("status", &self.status).field("profile", &self.profile).finish_non_exhaustive()
+    }
 }
 
 impl Account {
@@ -165,6 +179,99 @@ fn norm(email: &str) -> String {
     email.trim().to_lowercase()
 }
 
+/// Fournisseur des comptes e-mail et mot de passe.
+pub const EMAIL: &str = "email";
+/// Mot de passe : 10 caractères au moins ; 256 au plus (le hachage coûte, une saisie géante ne doit pas peser).
+pub const PASSWORD_MIN: usize = 10;
+pub const PASSWORD_MAX: usize = 256;
+/// Réponse unique à un échec de connexion : ni l'adresse ni le mot de passe ne sont désignés.
+pub const BAD_LOGIN: &str = "E-mail ou mot de passe incorrect.";
+
+/// Adresse e-mail en minuscules, de forme plausible (sans envoi, on ne peut pas faire mieux).
+fn check_email(email: &str) -> Result<String, String> {
+    let e = email.trim().to_ascii_lowercase();
+    let ok = e.len() <= 254 && !e.chars().any(char::is_whitespace) && e.rsplit_once('@').is_some_and(|(l, d)| !l.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.'));
+    if ok { Ok(e) } else { Err("Adresse e-mail invalide.".into()) }
+}
+
+/// Empreinte Argon2id (paramètres recommandés, sel aléatoire) d'un mot de passe. Lent (~20 Mo, quelques dizaines
+/// de ms) : à appeler hors du fil asynchrone.
+pub fn hash_password(password: &str) -> Result<String, String> {
+    use argon2::password_hash::PasswordHasher;
+    let n = password.chars().count();
+    if n < PASSWORD_MIN {
+        return Err(format!("Mot de passe trop court : {PASSWORD_MIN} caractères au moins."));
+    }
+    if n > PASSWORD_MAX {
+        return Err(format!("Mot de passe trop long : {PASSWORD_MAX} caractères au plus."));
+    }
+    argon2::Argon2::default().hash_password(password.as_bytes()).map(|h| h.to_string()).map_err(|_| "hachage du mot de passe impossible".to_string())
+}
+
+/// Le mot de passe correspond-il à l'empreinte ? (comparaison en temps constant, faite par `argon2`). Sans
+/// empreinte (compte inconnu), une empreinte factice est vérifiée quand même : même durée, l'adresse ne se trahit pas.
+pub fn verify_password(password: &str, hash: Option<&str>) -> bool {
+    use argon2::password_hash::PasswordVerifier;
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    let dummy = DUMMY.get_or_init(|| hash_password("mot-de-passe-factice-jamais-valide").unwrap_or_default());
+    let (h, real) = match hash {
+        Some(h) => (h, true),
+        None => (dummy.as_str(), false),
+    };
+    if password.chars().count() > PASSWORD_MAX {
+        return false;
+    }
+    let ok = argon2::password_hash::phc::PasswordHash::new(h).is_ok_and(|p| argon2::Argon2::default().verify_password(password.as_bytes(), &p).is_ok());
+    ok && real
+}
+
+/// Freins aux essais de mot de passe : par adresse (5 échecs) et par appareil (10 échecs), blocage de 15 min.
+/// En mémoire : un redémarrage du noyau les remet à zéro.
+pub struct Throttle {
+    tries: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl Default for Throttle {
+    fn default() -> Self {
+        Self { tries: Mutex::new(HashMap::new()) }
+    }
+}
+
+const THROTTLE_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+impl Throttle {
+    fn limit(key: &str) -> u32 {
+        if key.starts_with("mail:") { 5 } else { 10 }
+    }
+
+    /// Essai permis ? Sinon, le temps d'attente restant.
+    pub fn check(&self, key: &str, now: Instant) -> Result<(), Duration> {
+        let t = self.tries.lock().unwrap_or_else(|e| e.into_inner());
+        match t.get(key) {
+            Some((n, since)) if *n >= Self::limit(key) && now.duration_since(*since) < THROTTLE_WINDOW => Err(THROTTLE_WINDOW - now.duration_since(*since)),
+            _ => Ok(()),
+        }
+    }
+
+    /// Un échec de plus (la fenêtre de 15 min part du premier échec).
+    pub fn fail(&self, key: &str, now: Instant) {
+        let mut t = self.tries.lock().unwrap_or_else(|e| e.into_inner());
+        // pas de croissance sans fin : les fenêtres passées s'oublient
+        if t.len() > 10_000 {
+            t.retain(|_, (_, since)| now.duration_since(*since) < THROTTLE_WINDOW);
+        }
+        let e = t.entry(key.to_string()).or_insert((0, now));
+        if now.duration_since(e.1) >= THROTTLE_WINDOW {
+            *e = (0, now);
+        }
+        e.0 += 1;
+    }
+
+    pub fn ok(&self, key: &str) {
+        self.tries.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+}
+
 impl Accounts {
     pub fn new(core_dir: &Path) -> Self {
         let _ = std::fs::create_dir_all(core_dir);
@@ -216,11 +323,20 @@ impl Accounts {
     }
 
     pub fn sign_in(&self, who: &Identity, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Outcome, String> {
+        self.enter(who, None, new_profile)
+    }
+
+    /// Connexion (`password_hash` absent) ou inscription par e-mail (`password_hash` : empreinte du nouveau mot de
+    /// passe ; refusée si le compte existe déjà).
+    fn enter(&self, who: &Identity, password_hash: Option<String>, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Outcome, String> {
         let c = self.sso();
         let (public, allowed) = (c.public_signup, c.domain_allowed(&who.email, who.email_verified));
         self.edit(|b| {
             let now = now_ms();
             if let Some(a) = b.accounts.iter_mut().find(|a| a.provider == who.provider && a.subject == who.subject) {
+                if password_hash.is_some() {
+                    return Err("Un compte existe déjà avec cette adresse : connectez-vous.".into());
+                }
                 a.last_login = now;
                 if !who.email.is_empty() {
                     a.email = who.email.clone();
@@ -253,6 +369,7 @@ impl Accounts {
                 profile,
                 created_at: now,
                 last_login: now,
+                password_hash: password_hash.unwrap_or_default(),
             };
             if invited {
                 b.invited.retain(|e| norm(e) != email);
@@ -325,6 +442,30 @@ impl Accounts {
 
     pub fn sso(&self) -> SsoConfig {
         std::fs::read(self.dir.join("sso.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Inscription par e-mail : `hash` vient de [`hash_password`] (calculé hors du verrou, c'est lent).
+    pub fn password_sign_up(&self, email: &str, hash: String, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Outcome, String> {
+        let email = check_email(email)?;
+        // adresse non vérifiée (pas de courriel envoyé) : ni invitation ni domaine d'entreprise ne s'appliquent
+        let who = Identity { provider: EMAIL.into(), subject: email.clone(), email, email_verified: false, name: String::new() };
+        self.enter(&who, Some(hash), new_profile)
+    }
+
+    /// Empreinte du mot de passe d'un compte e-mail (rien s'il n'existe pas).
+    pub fn password_hash_of(&self, email: &str) -> Option<String> {
+        let e = norm(email);
+        self.book().accounts.into_iter().find(|a| a.provider == EMAIL && a.subject == e).map(|a| a.password_hash).filter(|h| !h.is_empty())
+    }
+
+    /// Connexion par e-mail, mot de passe déjà vérifié : dernier passage noté, état du compte.
+    pub fn password_signed_in(&self, email: &str) -> Result<Outcome, String> {
+        let e = norm(email);
+        self.edit(|b| {
+            let a = b.accounts.iter_mut().find(|a| a.provider == EMAIL && a.subject == e).ok_or(BAD_LOGIN)?;
+            a.last_login = now_ms();
+            Ok(if a.status == ACTIVE { Outcome::Active(a.clone()) } else { Outcome::Waiting(a.clone()) })
+        })
     }
 
     pub fn put_sso(&self, provider: &str, client_id: &str, client_secret: Option<&str>) -> Result<(), String> {
@@ -415,6 +556,76 @@ mod tests {
         c.public_signup = true;
         std::fs::write(dir.join("sso.json"), serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(matches!(acc.sign_in(&who("5", "d@x.fr", true), &mut mk).unwrap(), Outcome::Active(_)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn argon2id_hashes_are_salted_and_verified() {
+        assert!(hash_password("court").is_err(), "10 caractères au moins");
+        let h = hash_password("cheval-batterie-agrafe").unwrap();
+        assert!(h.starts_with("$argon2id$"), "{h}");
+        assert!(!h.contains("cheval"));
+        assert_ne!(h, hash_password("cheval-batterie-agrafe").unwrap(), "sel aléatoire");
+        assert!(verify_password("cheval-batterie-agrafe", Some(&h)));
+        assert!(!verify_password("cheval-batterie-agrafE", Some(&h)));
+        // compte inconnu : toujours non, après le même travail
+        assert!(!verify_password("cheval-batterie-agrafe", None));
+        assert!(!verify_password(&"x".repeat(PASSWORD_MAX + 1), Some(&h)));
+    }
+
+    #[test]
+    fn throttle_blocks_then_forgets() {
+        let t = Throttle::default();
+        let now = Instant::now();
+        for _ in 0..5 {
+            assert!(t.check("mail:a@x.fr", now).is_ok());
+            t.fail("mail:a@x.fr", now);
+        }
+        assert!(t.check("mail:a@x.fr", now).is_err(), "5 échecs : bloqué");
+        assert!(t.check("mail:b@x.fr", now).is_ok(), "une autre adresse ne l'est pas");
+        // l'appareil a droit à 10 échecs
+        for _ in 0..9 {
+            t.fail("dev:f", now);
+        }
+        assert!(t.check("dev:f", now).is_ok());
+        t.fail("dev:f", now);
+        assert!(t.check("dev:f", now).is_err());
+        // 15 min plus tard : de nouveau permis
+        assert!(t.check("mail:a@x.fr", now + THROTTLE_WINDOW).is_ok());
+        t.ok("dev:f");
+        assert!(t.check("dev:f", now).is_ok());
+    }
+
+    #[test]
+    fn email_accounts_never_bypass_domains_or_invitations() {
+        let dir = std::env::temp_dir().join(format!("akastan-email-{}", std::process::id()));
+        let acc = Accounts::new(&dir);
+        let mut n = 0;
+        let mut mk = |_: &str| {
+            n += 1;
+            Ok(format!("p{n}"))
+        };
+        let h = || hash_password("mot-de-passe-solide").unwrap();
+        // premier compte : administrateur, même par e-mail
+        let Outcome::Active(admin) = acc.password_sign_up("  Admin@X.fr ", h(), &mut mk).unwrap() else { panic!() };
+        assert_eq!((admin.role.as_str(), admin.email.as_str(), admin.provider.as_str()), (ADMIN, "admin@x.fr", EMAIL));
+        assert!(!format!("{admin:?}").contains("argon2"), "empreinte absente des traces");
+        assert!(acc.password_sign_up("admin@x.fr", h(), &mut mk).is_err(), "déjà inscrit");
+        assert!(acc.password_sign_up("pas-une-adresse", h(), &mut mk).is_err());
+        // domaine d'entreprise et invitation : sans adresse vérifiée, en attente
+        acc.put_signup(false, &["boite.fr".into()]).unwrap();
+        acc.invite("ines@x.fr").unwrap();
+        assert!(matches!(acc.password_sign_up("ana@boite.fr", h(), &mut mk).unwrap(), Outcome::Waiting(_)));
+        assert!(matches!(acc.password_sign_up("ines@x.fr", h(), &mut mk).unwrap(), Outcome::Waiting(_)));
+        assert_eq!(acc.invited(), vec!["ines@x.fr".to_string()], "l'invitation reste pour Google ou Discord");
+        // inscription ouverte : actif
+        acc.put_signup(true, &[]).unwrap();
+        assert!(matches!(acc.password_sign_up("zoe@y.fr", h(), &mut mk).unwrap(), Outcome::Active(_)));
+        // connexion : l'empreinte stockée vérifie le mot de passe
+        let stored = acc.password_hash_of("ZOE@y.fr").unwrap();
+        assert!(verify_password("mot-de-passe-solide", Some(&stored)));
+        assert!(matches!(acc.password_signed_in("zoe@y.fr").unwrap(), Outcome::Active(_)));
+        assert!(acc.password_hash_of("inconnu@y.fr").is_none());
         let _ = std::fs::remove_dir_all(dir);
     }
 

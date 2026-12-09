@@ -15,7 +15,18 @@ pub enum Brand {
     Microsoft,
     ICloud,
     Discord,
+    /// Connexion par e-mail et mot de passe (enveloppe).
+    Mail,
+    /// Afficher le mot de passe (œil ouvert) ; [`Brand::EyeOff`] : le masquer.
+    Eye,
+    EyeOff,
 }
+
+const MAIL: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect x="6" y="11" width="36" height="26" rx="5" fill="none" stroke="#3f3f46" stroke-width="3.2"/><path d="M8 14l16 12 16-12" fill="none" stroke="#3f3f46" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>"##;
+
+const EYE: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><path d="M4 24c5-9 12-14 20-14s15 5 20 14c-5 9-12 14-20 14S9 33 4 24z" fill="none" stroke="#d4d4d8" stroke-width="3" stroke-linejoin="round"/><circle cx="24" cy="24" r="6" fill="#d4d4d8"/></svg>"##;
+
+const EYE_OFF: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><path d="M4 24c5-9 12-14 20-14s15 5 20 14c-5 9-12 14-20 14S9 33 4 24z" fill="none" stroke="#d4d4d8" stroke-width="3" stroke-linejoin="round"/><circle cx="24" cy="24" r="6" fill="#d4d4d8"/><path d="M8 40L40 8" stroke="#d4d4d8" stroke-width="3.2" stroke-linecap="round"/></svg>"##;
 
 const DISCORD: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="#5865F2"/><path fill="#fff" d="M14 17c3-2 6-3 8-3l1 2h2l1-2c2 0 5 1 8 3 3 5 4 10 4 15-2 2-5 3-7 4l-2-3c1 0 3-1 4-2l-1-1c-6 3-12 3-18 0l-1 1c1 1 3 2 4 2l-2 3c-2-1-5-2-7-4 0-5 1-10 4-15z"/><circle cx="19" cy="27" r="2.6" fill="#5865F2"/><circle cx="29" cy="27" r="2.6" fill="#5865F2"/></svg>"##;
 
@@ -29,7 +40,7 @@ fn image(svg: &'static str) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Svg, svg.as_bytes().to_vec()))
 }
 
-static IMAGES: LazyLock<[Arc<Image>; 4]> = LazyLock::new(|| [image(GOOGLE), image(MICROSOFT), image(CLOUD), image(DISCORD)]);
+static IMAGES: LazyLock<[Arc<Image>; 7]> = LazyLock::new(|| [image(GOOGLE), image(MICROSOFT), image(CLOUD), image(DISCORD), image(MAIL), image(EYE), image(EYE_OFF)]);
 
 /// Icône d'un service, carrée, de `size` points.
 pub fn brand_icon(brand: Brand, size: f32) -> impl IntoElement {
@@ -38,6 +49,9 @@ pub fn brand_icon(brand: Brand, size: f32) -> impl IntoElement {
         Brand::Microsoft => 1,
         Brand::ICloud => 2,
         Brand::Discord => 3,
+        Brand::Mail => 4,
+        Brand::Eye => 5,
+        Brand::EyeOff => 6,
     };
     img(IMAGES[i].clone()).size(px(size)).flex_none()
 }

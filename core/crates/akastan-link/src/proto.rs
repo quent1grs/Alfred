@@ -112,6 +112,11 @@ pub enum Request {
     SsoConfig,
     /// Identifiants OAuth d'un fournisseur ; `client_secret` absent : inchangé.
     PutSsoConfig { provider: String, client_id: String, client_secret: Option<String> },
+    /// Connexion par e-mail et mot de passe (compte existant).
+    PasswordSignIn { email: String, password: Password },
+    /// Inscription par e-mail et mot de passe (10 caractères au moins). L'adresse n'est pas vérifiée : le compte
+    /// suit l'inscription ouverte, sinon il attend l'accord de l'administrateur.
+    PasswordSignUp { email: String, password: Password },
     /// Règle d'inscription : ouverte à tous, domaines d'entreprise admis sans accord.
     PutSignup { public_signup: bool, allowed_domains: Vec<String> },
     /// Nouveau code d'appairage (pour ajouter un appareil).
@@ -381,5 +386,16 @@ impl VoiceFrame {
         b.extend_from_slice(&(packet.len() as u16).to_be_bytes());
         b.extend_from_slice(packet);
         b
+    }
+}
+
+/// Mot de passe en transit : jamais affiché dans une trace (`Debug` masqué).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Password(pub String);
+
+impl std::fmt::Debug for Password {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Password(***)")
     }
 }

@@ -151,6 +151,8 @@ pub struct SignedIn {
 pub trait AccountService: Send + Sync {
     /// Connexion ou inscription par Google ou Discord (navigateur).
     fn sign_in(&self, with: SignIn) -> Pending<SignedIn>;
+    /// Connexion (`create` faux) ou inscription par e-mail et mot de passe.
+    fn password(&self, email: String, password: String, create: bool) -> Pending<SignedIn>;
 }
 
 /// Résultat d'une phrase lue pour l'empreinte vocale.
@@ -216,6 +218,9 @@ fn later<T: Send + 'static>(ms: u64, f: impl FnOnce() -> Result<T, String> + Sen
 }
 
 impl AccountService for Mock {
+    fn password(&self, email: String, password: String, _create: bool) -> Pending<SignedIn> {
+        later(900, move || if password.chars().count() < 10 { Err("Mot de passe trop court : 10 caractères au moins.".into()) } else { Ok(SignedIn { email, pending: false }) })
+    }
     fn sign_in(&self, with: SignIn) -> Pending<SignedIn> {
         later(1200, move || Ok(SignedIn { email: match with {
             SignIn::Google => "vous@gmail.com".into(),
