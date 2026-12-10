@@ -7,6 +7,7 @@
 pub mod autostart;
 mod backdrop;
 mod cards;
+mod drop_intro;
 mod chart;
 mod confirm_view;
 mod hud_view;

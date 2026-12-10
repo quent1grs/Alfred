@@ -115,6 +115,10 @@ pub struct Welcome {
     /// Fond du parcours : le monde d'Alfred révélé par l'ouverture (gardé ensuite, ~1,5 Mo).
     name: Entity<InputState>,
     phone: Entity<InputState>,
+    /// Monde violet de l'ouverture (image calculée une fois, en arrière-plan) et ses lueurs qui dérivent.
+    backdrop: Option<std::sync::Arc<gpui_kit::RenderImage>>,
+    _world_task: Option<Task<()>>,
+    aurora: Entity<crate::design::aurora::Aurora>,
     /// Code reçu par SMS, et le numéro auquel il a été envoyé.
     code: Entity<InputState>,
     code_for: Option<String>,
@@ -258,6 +262,19 @@ impl Welcome {
             phone,
             code,
             code_for: None,
+            backdrop: None,
+            _world_task: Some({
+                let size = window.viewport_size();
+                let (w, h) = (f32::from(size.width), f32::from(size.height));
+                cx.spawn(async move |this, cx| {
+                    let img = cx.background_spawn(async move { crate::drop_intro::backdrop(w, h) }).await;
+                    let _ = this.update(cx, |w, cx| {
+                        w.backdrop = img;
+                        cx.notify();
+                    });
+                })
+            }),
+            aurora: cx.new(crate::design::aurora::Aurora::new),
             server,
             custom_server: no_default,
             managed,
@@ -823,7 +840,8 @@ impl Welcome {
             Screen::Welcome => {
                 // la carte entre en fondu (et monte de 10 px) juste après l'onde de la goutte
                 let t = if self.intro_done { f32::MAX } else { self.opened.elapsed().as_secs_f32() };
-                let k = if t == f32::MAX { 1.0 } else { ((t - 1.0) / 0.6).clamp(0.0, 1.0) };
+                // la carte sort de l'eau à la fin de l'onde de la goutte
+                let k = if t == f32::MAX { 1.0 } else { ((t - (crate::drop_intro::TOTAL - 0.9)) / 0.6).clamp(0.0, 1.0) };
                 let k = 1.0 - (1.0 - k).powi(3);
                 let white = gpui_kit::rgb(0xffffff);
                 let ink = gpui_kit::rgb(0xededf0);
@@ -1264,33 +1282,6 @@ fn transport_default() -> &'static str {
     akastan_link::transport::DEFAULT_SERVER
 }
 
-/// Fond de la bienvenue : dégradé nuit fixe (bleu nuit vers indigo, halo doux au centre), dessiné en une fois par
-/// GPUI, sans rendu continu ni fichier. Point d'ancrage pour la boucle vidéo `welcome-loop.mp4` à venir : elle
-/// remplacera ce dégradé ici, sous la carte.
-fn welcome_backdrop() -> impl IntoElement {
-    div()
-        .absolute()
-        .inset_0()
-        .bg(linear_gradient(180.0, linear_color_stop(gpui_kit::rgb(0x0b1230), 0.0), linear_color_stop(gpui_kit::rgb(0x05070f), 1.0)))
-        // halo doux au centre : un point dont l'ombre très floue éclaire le milieu de l'écran
-        .child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(2.0)).shadow(vec![BoxShadow {
-            color: gpui_kit::rgba(0x3b4fa040).into(),
-            offset: point(px(0.0), px(0.0)),
-            blur_radius: px(520.0),
-            spread_radius: px(260.0),
-            inset: false,
-        }])))
-}
-
-/// Entrée de la carte : sa durée.
-const INTRO: f32 = 2.6;
-
-/// Opacité du haut et du pied de l'écran, qui viennent après la carte.
-fn chrome(t: f32) -> f32 {
-    let k = ((t - 1.6) / 0.4).clamp(0.0, 1.0);
-    1.0 - (1.0 - k).powi(3)
-}
-
 /// Largeur de la colonne des questions (étapes), à gauche de la Carte Compagnon.
 const STEP_COLUMN: f32 = 500.0;
 
@@ -1502,13 +1493,13 @@ impl Render for Welcome {
 
         // ouverture : la goutte, puis l'écran de bienvenue se pose au passage du front
         let t = self.opened.elapsed().as_secs_f32();
-        if !self.intro_done && t >= INTRO {
+        if !self.intro_done && t >= crate::drop_intro::TOTAL {
             self.intro_done = true;
         }
         if !self.intro_done {
             window.request_animation_frame();
         }
-        let chrome_in = if self.intro_done { 1.0 } else { chrome(t) };
+        let chrome_in = if self.intro_done { 1.0 } else { crate::drop_intro::chrome(t) };
 
         // sortie, 750 ms : traversée (0-260 ms), ouverture sur le bureau (150-650 ms), verrouillage dans le HUD
         // (250-750 ms), puis la fenêtre ferme, déjà transparente : ni flash ni coupure
@@ -1599,6 +1590,15 @@ impl Render for Welcome {
         }
 
         // ---------------------------------------------------------- accueil plein écran (écran 0)
+        // monde violet de l'ouverture, peint tel quel sous la carte
+        let world = self.backdrop.clone().map(|img| {
+            div().absolute().inset_0().child(
+                gpui_kit::canvas(|_, _, _| {}, move |b, _, window, _| {
+                    let _ = window.paint_image(b, b, gpui_kit::Corners::default(), img.clone(), 0, false);
+                })
+                .size_full(),
+            )
+        });
         let scene = (scene_o > 0.01).then(|| {
             // haut de l'écran : sous l'encoche et la barre des menus (≈ 38 px), « Rejouer » et « Quitter » côte à côte
             let titlebar = div()
@@ -1643,7 +1643,7 @@ impl Render for Welcome {
                 .flex_col()
                 .justify_center()
                 .child(v);
-            div().absolute().inset_0().flex().flex_col().opacity(scene_o).child(welcome_backdrop()).child(zone).child(titlebar).child(div().flex_1()).child(welcome_footer)
+            div().absolute().inset_0().flex().flex_col().opacity(scene_o).children(world).child(div().absolute().inset_0().child(self.aurora.clone())).when(!self.intro_done && !reduce, |d| d.child(div().absolute().inset_0().opacity(crate::drop_intro::opacity(t)).child(crate::drop_intro::drop_intro(t, &p, self.backdrop.clone())))).child(zone).child(titlebar).child(div().flex_1()).child(welcome_footer)
         });
 
         // ---------------------------------------------------------- étapes 1 à 9 : question à gauche, carte à droite
