@@ -23,6 +23,8 @@ pub struct Core {
     gate: LobbyGate,
     /// Freins aux essais de mot de passe (par adresse et par appareil).
     throttle: crate::accounts::Throttle,
+    /// Codes SMS de vérification du numéro, en cours.
+    codes: crate::sms::PhoneCodes,
     hubs: Mutex<HashMap<String, Arc<Hub>>>,
     /// Demande de redémarrage (réglages des services) : traitée par `main`.
     pub restart: Arc<tokio::sync::Notify>,
@@ -67,7 +69,7 @@ impl Core {
     pub fn new(layout: Layout) -> anyhow::Result<Arc<Self>> {
         let dir = layout.core_dir();
         let identity = Identity::load_or_create(&dir, "core")?;
-        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), gate: LobbyGate::default(), throttle: Default::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
+        Ok(Arc::new(Self { devices: Devices::new(&dir), accounts: Accounts::new(&dir), sso: Default::default(), gate: LobbyGate::default(), throttle: Default::default(), codes: Default::default(), identity, layout, hubs: Mutex::new(HashMap::new()), restart: Default::default() }))
     }
 
     /// Le profil en marche (démarré à la première demande).
@@ -711,7 +713,10 @@ impl Core {
                 if !n.starts_with('+') || n.len() < 11 {
                     return Err("Ce numéro semble incomplet.".into());
                 }
-                e.edit_settings(|s| s.phone.mobile_to = n.clone()).await?;
+                // seul un numéro vérifié par le code SMS peut être appelé
+                if e.settings.read().await.phone.mobile_to != n {
+                    return Err("Vérifiez d'abord ce numéro avec le code reçu par SMS.".into());
+                }
                 if !e.phone.lines().await.iter().any(|l| l.name == "ovh") {
                     return Err("Le noyau n'a pas encore de ligne téléphonique : l'administrateur la règle dans Réglages → Téléphone. Le numéro est gardé.".into());
                 }
@@ -723,6 +728,21 @@ impl Core {
                     a.public_title = Some("un appel d'essai".into());
                     phone.alert_on(a, Some("ovh")).await;
                 });
+                Response::Done
+            }
+            Request::PhoneSendCode { number } => {
+                let n: String = number.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+                let sms = self.ovh_sms()?;
+                let code = self.codes.issue(&device.id, &n, std::time::Instant::now())?;
+                tracing::info!(appareil = %device.name, "code de vérification du numéro envoyé par SMS");
+                sms.send(&n, &format!("Alfred : votre code de vérification est {code}. Il expire dans 10 minutes.")).await?;
+                Response::Done
+            }
+            Request::PhoneVerifyCode { number, code } => {
+                let n: String = number.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
+                self.codes.verify(&device.id, &n, &code, std::time::Instant::now())?;
+                e.edit_settings(|s| s.phone.mobile_to = n.clone()).await?;
+                tracing::info!(appareil = %device.name, "numéro de portable vérifié");
                 Response::Done
             }
             Request::Onboarded => {
@@ -879,6 +899,22 @@ fn mcp_renames(old: &[akastan_core::settings::McpServer], new: &[akastan_core::s
 
 /// Nouveau profil : fournisseurs et cerveau du profil principal (celui de l'administrateur), avec leurs clés.
 /// Les clés restent sur le noyau, dans le coffre du profil ; elles ne partent jamais vers les appareils.
+impl Core {
+    /// Compte SMS OVH du serveur : réglages et trousseau du profil principal (l'administrateur le règle).
+    fn ovh_sms(&self) -> Result<crate::sms::OvhSms, String> {
+        use akastan_core::profiles::MAIN;
+        use akastan_core::secrets::{Vault, names};
+        const MISSING: &str = "Le serveur n'envoie pas encore de SMS : l'administrateur règle le compte SMS OVH dans Réglages → Téléphone. Vous pouvez passer cette étape.";
+        let service = akastan_core::settings::Settings::load(&self.layout.settings_path(MAIN)).map_err(|e| e.to_string())?.phone.sms_service.trim().to_string();
+        let vault = Vault::for_profile(&self.layout, MAIN).map_err(|e| e.to_string())?;
+        let key = |n: &str| vault.get(n).map(|v| v.expose().trim().to_string()).filter(|v| !v.is_empty());
+        match (service.is_empty(), key(names::OVH_API_APP_KEY), key(names::OVH_API_APP_SECRET), key(names::OVH_API_CONSUMER_KEY)) {
+            (false, Some(app_key), Some(app_secret), Some(consumer_key)) => Ok(crate::sms::OvhSms { service, app_key, app_secret, consumer_key }),
+            _ => Err(MISSING.into()),
+        }
+    }
+}
+
 fn inherit_brain(layout: &Layout, id: &str) -> Result<(), String> {
     use akastan_core::profiles::MAIN;
     use akastan_core::secrets::{Vault, provider_key};

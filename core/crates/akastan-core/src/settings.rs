@@ -661,6 +661,8 @@ pub struct Phone {
     pub ovh_number: String,
     /// Seul numéro de portable appelé (+33…).
     pub mobile_to: String,
+    /// Compte SMS OVH (`sms-ab12345-1`) : envoi du code qui vérifie le numéro.
+    pub sms_service: String,
     pub ring_seconds: u32,
     pub max_minutes: u32,
     /// Débrief quotidien par téléphone (« HH:MM », vide = désactivé).
@@ -676,6 +678,7 @@ impl Default for Phone {
             ovh_proxy: String::new(),
             ovh_number: String::new(),
             mobile_to: String::new(),
+            sms_service: String::new(),
             ring_seconds: 45,
             max_minutes: 10,
             debrief_time: String::new(),

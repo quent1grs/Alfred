@@ -136,6 +136,10 @@ pub enum Request {
     ProviderModels { provider: Box<akastan_core::settings::Provider>, key: Option<String> },
     /// Accueil : retient ce numéro (format international) et y passe un court appel d'essai par la ligne OVH.
     TestCall { number: String },
+    /// Code à usage unique envoyé par SMS au numéro, pour le vérifier.
+    PhoneSendCode { number: String },
+    /// Code reçu : le numéro devient celui qu'Alfred appelle.
+    PhoneVerifyCode { number: String, code: String },
     /// Redémarrer le noyau (services modifiés) ; les appareils se reconnectent seuls.
     RestartCore,
     /// Rappels et alarmes à venir.

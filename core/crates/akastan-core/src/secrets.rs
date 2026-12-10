@@ -55,6 +55,10 @@ pub mod names {
     pub const ELEVENLABS_API_KEY: &str = "elevenlabs_api_key";
     pub const VOICE_PASSPHRASE: &str = "voice_passphrase";
     pub const OVH_SIP_PASSWORD: &str = "ovh_sip_password";
+    /// API OVH (envoi des codes par SMS) : clés d'application et clé client.
+    pub const OVH_API_APP_KEY: &str = "ovh_api_app_key";
+    pub const OVH_API_APP_SECRET: &str = "ovh_api_app_secret";
+    pub const OVH_API_CONSUMER_KEY: &str = "ovh_api_consumer_key";
     pub const GMAIL_APP_PASSWORD: &str = "gmail_app_password";
     /// Jetons Google (Gmail et agenda) du profil, en JSON, accordés par « Continuer avec Google ».
     pub const GOOGLE_OAUTH: &str = "google_oauth";

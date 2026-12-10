@@ -84,6 +84,24 @@ impl MailAccounts for Live {
 }
 
 impl Telephony for Live {
+    fn send_code(&self, number: String) -> Pending<()> {
+        let r = self.remote.clone();
+        on_runtime(async move {
+            match r.call(Request::PhoneSendCode { number }).await? {
+                Response::Done => Ok(()),
+                _ => Err("Réponse inattendue du noyau.".into()),
+            }
+        })
+    }
+    fn verify_code(&self, number: String, code: String) -> Pending<()> {
+        let r = self.remote.clone();
+        on_runtime(async move {
+            match r.call(Request::PhoneVerifyCode { number, code }).await? {
+                Response::Done => Ok(()),
+                _ => Err("Réponse inattendue du noyau.".into()),
+            }
+        })
+    }
     fn test_call(&self, number: String) -> Pending<()> {
         let r = self.remote.clone();
         on_runtime(async move {

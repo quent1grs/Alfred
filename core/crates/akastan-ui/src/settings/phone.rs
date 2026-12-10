@@ -19,6 +19,12 @@ impl SettingsWindow {
                 self.text_row("ovhd", "Domaine", "", s.phone.ovh_domain.clone(), |s, v| s.phone.ovh_domain = v, window, cx),
                 self.text_row("ovhp", "Proxy", "", s.phone.ovh_proxy.clone(), |s, v| s.phone.ovh_proxy = v, window, cx),
             ], None),
+            group(Some("Codes par SMS (OVH)"), vec![
+                self.text_row("smsserv", "Compte SMS", "Comme sms-ab12345-1 (Espace client OVH → Télécom → SMS).", s.phone.sms_service.clone(), |s, v| s.phone.sms_service = v.trim().to_string(), window, cx),
+                self.secret_row(names::OVH_API_APP_KEY.into(), "Clé d'application", window, cx),
+                self.secret_row(names::OVH_API_APP_SECRET.into(), "Secret d'application", window, cx),
+                self.secret_row(names::OVH_API_CONSUMER_KEY.into(), "Clé client", window, cx),
+            ], Some("Vérifie le numéro de chacun par un code à 6 chiffres. Clés à créer sur eu.api.ovh.com/createToken avec le seul droit POST /sms/*/jobs ; chaque SMS est décompté de vos crédits OVH.")),
             group(Some("Pendant l'appel"), vec![
                 self.secret_row(names::VOICE_PASSPHRASE.into(), "Phrase secrète", window, cx),
                 self.text_row("debrief", "Débrief quotidien", "HH:MM. Vide pour le désactiver.", s.phone.debrief_time.clone(), |s, v| s.phone.debrief_time = v, window, cx),

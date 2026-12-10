@@ -115,6 +115,9 @@ pub struct Welcome {
     /// Fond du parcours : le monde d'Alfred révélé par l'ouverture (gardé ensuite, ~1,5 Mo).
     name: Entity<InputState>,
     phone: Entity<InputState>,
+    /// Code reçu par SMS, et le numéro auquel il a été envoyé.
+    code: Entity<InputState>,
+    code_for: Option<String>,
     /// Adresse du serveur ou invitation ; « Serveur personnalisé » au lieu du serveur par défaut.
     server: Entity<InputState>,
     custom_server: bool,
@@ -171,6 +174,7 @@ impl Welcome {
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("Mot de passe").masked(true));
         let confirm = cx.new(|cx| InputState::new(window, cx).placeholder("Confirmez le mot de passe").masked(true));
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Votre prénom").default_value(profile.name.clone()));
+        let code = cx.new(|cx| InputState::new(window, cx).placeholder("Code à 6 chiffres"));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder("06 12 34 56 78").default_value(profile.phone.as_deref().map(format_french).unwrap_or_default()));
         let calib = cx.new(|_| VoiceCalibration::new(services.clone()));
         let mut subs = Vec::new();
@@ -250,6 +254,8 @@ impl Welcome {
             intro_done: resume > 0 || reduce,
             name,
             phone,
+            code,
+            code_for: None,
             server,
             custom_server: no_default,
             managed,
@@ -564,19 +570,55 @@ impl Welcome {
                 if self.profile.phone_verified && self.profile.phone.as_deref() == Some(n.as_str()) {
                     return self.next(window, cx);
                 }
-                let f = self.services.phone.test_call(n.clone());
-                self.run("call", f, cx, move |w, r, _, _| match r {
-                    Ok(()) => {
-                        w.profile.phone = Some(n);
-                        w.profile.phone_verified = true;
-                        w.message = Some(("✓ Je vous appelle : décrochez, c'est un court message d'essai.".into(), false));
+                // code déjà envoyé à ce numéro : on le vérifie ; sinon, on l'envoie
+                if self.code_for.as_deref() == Some(n.as_str()) {
+                    let typed: String = self.code.read(cx).value().chars().filter(char::is_ascii_digit).collect();
+                    if typed.len() != 6 {
+                        self.message = Some(("Le code a 6 chiffres.".into(), true));
+                        cx.notify();
+                        return;
                     }
-                    Err(e) => w.message = Some((e, true)),
-                });
+                    let f = self.services.phone.verify_code(n.clone(), typed);
+                    self.run("verify", f, cx, move |w, r, window, cx| match r {
+                        Ok(()) => {
+                            w.profile.phone = Some(n);
+                            w.profile.phone_verified = true;
+                            w.code_for = None;
+                            w.code.update(cx, |s, cx| s.set_value("", window, cx));
+                            w.message = Some(("✓ Numéro vérifié.".into(), false));
+                        }
+                        Err(e) => w.message = Some((e, true)),
+                    });
+                } else {
+                    self.send_code(n, cx);
+                }
             }
             Screen::Ready => self.discover(cx),
             _ => self.next(window, cx),
         }
+    }
+
+    /// Envoie (ou renvoie) le code de vérification par SMS ; le champ du code prend ensuite le focus.
+    fn send_code(&mut self, n: String, cx: &mut Context<Self>) {
+        let f = self.services.phone.send_code(n.clone());
+        self.run("sms", f, cx, move |w, r, window, cx| match r {
+            Ok(()) => {
+                w.code_for = Some(n);
+                w.message = Some(("Code envoyé par SMS. Il est valable 10 minutes.".into(), false));
+                w.code.read(cx).focus_handle(cx).focus(window, cx);
+            }
+            Err(e) => w.message = Some((e, true)),
+        });
+    }
+
+    /// Appel d'essai facultatif, une fois le numéro vérifié.
+    fn try_call(&mut self, cx: &mut Context<Self>) {
+        let Some(n) = self.profile.phone.clone().filter(|_| self.profile.phone_verified) else { return };
+        let f = self.services.phone.test_call(n);
+        self.run("call", f, cx, |w, r, _, _| match r {
+            Ok(()) => w.message = Some(("Appel lancé : votre téléphone va sonner dans quelques secondes.".into(), false)),
+            Err(e) => w.message = Some((e, true)),
+        });
     }
 
     /// Onglet de la carte, et formulaire e-mail déplié ou non (il prend alors le focus).
@@ -1139,7 +1181,17 @@ impl Welcome {
                             .child(div().h(px(FIELD)).px(px(S3)).flex().items_center().rounded(px(RADIUS_CONTROL)).bg(p.surface_fill()).border(px(BORDER)).border_color(glass_line).bg(glass).h(px(54.0)).px(px(18.0)).text_size(px(18.0)).text_color(p.text_secondary).child("+33"))
                             .child(field(&self.phone, true, p).flex_1()),
                     )
-                    .child(caption(if verified { "✓ Numéro vérifié." } else { "Je vous appelle une dizaine de secondes pour vérifier le numéro." }, p))
+                    .when(!verified && self.code_for.is_some() && self.code_for == international(&self.phone.read(cx).value()), |c| {
+                        c.child(field(&self.code, false, p)).child(div().flex().child(later_link("phone-resend", "Renvoyer le code", p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
+                            if let Some(n) = w.code_for.clone() {
+                                w.send_code(n, cx);
+                            }
+                        }))))
+                    })
+                    .child(caption(if verified { "✓ Numéro vérifié." } else { "Je vous envoie un code par SMS pour vérifier que ce numéro est bien le vôtre." }, p))
+                    .when(verified, |c| {
+                        c.child(div().flex().child(later_link("phone-try", "M'appeler pour essayer", p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.try_call(cx)))))
+                    })
                     .into_any_element()
             }
             // dessiné à part : titre, Carte Compagnon recentrée et bouton
@@ -1153,6 +1205,8 @@ impl Welcome {
             return (
                 match b {
                     "call" => "Appel en cours…",
+                    "sms" => "Envoi du code…",
+                    "verify" => "Vérification…",
                     "join" => "Connexion au serveur…",
                     "email" => "Un instant…",
                     "check" => "Vérification…",
@@ -1183,7 +1237,13 @@ impl Welcome {
             Screen::Mail => ("Continuer", true),
             Screen::Phone => {
                 let n = international(&self.phone.read(cx).value());
-                if n.is_some() && self.profile.phone_verified && self.profile.phone == n { ("Continuer", true) } else { ("Alfred m'appelle pour essayer", n.is_some()) }
+                if n.is_some() && self.profile.phone_verified && self.profile.phone == n {
+                    ("Continuer", true)
+                } else if n.is_some() && self.code_for == n {
+                    ("Vérifier le code", true)
+                } else {
+                    ("Recevoir un code par SMS", n.is_some())
+                }
             }
             Screen::Ready => ("Découvrir Alfred", true),
         }

@@ -34,6 +34,7 @@ mod phone;
 mod remote_home;
 mod screen;
 mod server;
+mod sms;
 mod service;
 mod shown;
 mod sso;
