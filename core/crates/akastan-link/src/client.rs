@@ -113,7 +113,10 @@ impl Remote {
         self.tx.lock().unwrap().as_ref().is_some_and(|t| t.send(msg).is_ok())
     }
 
+    /// Requête et sa réponse. Délai borné : une liaison coupée sans être vue (réseau tombé) ne laisse plus l'appelant
+    /// attendre sans fin ; 45 s, 3 min pour le diagnostic et les essais.
     pub async fn call(&self, req: Request) -> Result<Response, String> {
+        let wait = if matches!(req, Request::Medic | Request::Try { .. }) { 180 } else { 45 };
         let id = self.next.fetch_add(1, Ordering::Relaxed) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -121,7 +124,13 @@ impl Remote {
             self.pending.lock().unwrap().remove(&id);
             return Err("noyau injoignable".into());
         }
-        rx.await.unwrap_or_else(|_| Err("noyau injoignable".into()))
+        match tokio::time::timeout(std::time::Duration::from_secs(wait), rx).await {
+            Ok(r) => r.unwrap_or_else(|_| Err("noyau injoignable".into())),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err("Le noyau ne répond pas. Vérifiez la connexion, puis réessayez.".into())
+            }
+        }
     }
 
     /// Réponse reçue du noyau.
