@@ -633,6 +633,7 @@ impl RemoteHome {
 
     /// Voix du profil ; carte d'explication dans le HUD si elle n'est pas configurée.
     async fn tts(&self) -> Option<ElevenLabs> {
+        // (clé absente : carte ci-dessous ; clé refusée par ElevenLabs : voir `voice_refused`)
         match self.engine.tts().await {
             Ok(t) => Some(t),
             Err(e) => {
@@ -730,6 +731,7 @@ impl RemoteHome {
                             Ok(st) => stream = Some(st),
                             Err(e) => {
                                 tracing::warn!(erreur = %e, "voix en flux indisponible : phrase par phrase");
+                                voice_refused(&hud, &e.to_string());
                                 fallback = true;
                             }
                         }
@@ -741,6 +743,7 @@ impl RemoteHome {
                         None => {
                             if let Err(e) = t.speak(&p, voice.as_ref(), &cancel_v).await {
                                 tracing::warn!(erreur = %e, "voix");
+                                voice_refused(&hud, &e.to_string());
                             }
                         }
                     }
@@ -767,6 +770,7 @@ impl RemoteHome {
             if let Some(st) = stream
                 && let Err(e) = st.finish().await {
                     tracing::warn!(erreur = %e, "voix");
+                    voice_refused(&hud, &e.to_string());
                 }
             // réponse vide : la connexion ouverte d'avance est refermée
             if let Some(h) = opening
@@ -879,5 +883,31 @@ mod echo_tests {
         assert!(v.echo_of("je l'affiche à droite de l'écran"));
         assert!(!v.echo_of("et combien coûtent les Sony ?"), "une vraie question de Monsieur");
         assert!(!v.echo_of("merci"), "trop court pour juger");
+    }
+}
+
+/// ElevenLabs refuse la clé (révoquée, régénérée, compte suspendu) : Alfred ne peut plus parler, Monsieur le voit
+/// dans le HUD au lieu d'un silence inexpliqué. Les autres erreurs (réseau) restent dans le journal.
+fn voice_refused(hud: &mpsc::UnboundedSender<HudCommand>, error: &str) {
+    if !(error.contains("invalid_api_key") || error.contains("401") || error.contains("quota_exceeded")) {
+        return;
+    }
+    let why = if error.contains("quota_exceeded") { "Le crédit ElevenLabs est épuisé" } else { "ElevenLabs refuse la clé" };
+    let _ = hud.send(HudCommand::Show(
+        akastan_core::hud::Card::new("config-voix", akastan_core::hud::CardKind::Info, "Voix d'Alfred").rows(vec![akastan_core::hud::Row::text(format!("{why} : je ne peux plus parler. Remplacez-la dans Réglages > Voix."))]),
+    ));
+}
+
+#[cfg(test)]
+mod voice_refused_tests {
+    use super::*;
+
+    #[test]
+    fn refused_key_shows_a_card_network_errors_do_not() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        voice_refused(&tx, "voix : ElevenLabs : invalid_api_key");
+        assert!(matches!(rx.try_recv(), Ok(HudCommand::Show(c)) if c.id == "config-voix"));
+        voice_refused(&tx, "voix : délai dépassé");
+        assert!(rx.try_recv().is_err());
     }
 }
