@@ -540,9 +540,13 @@ impl Welcome {
                 if self.pending() {
                     return self.check_account(cx);
                 }
-                // sans compte : facultatif tant que le noyau n'en exige pas (premier Mac, avant tout réglage)
+                // sans compte : facultatif tant que le noyau n'en exige pas (premier Mac, avant tout réglage) ; sinon,
+                // retour à la carte de connexion de la bienvenue
                 if !self.accounts_required() {
                     self.next(window, cx);
+                } else {
+                    self.create_mode = !self.login;
+                    self.go(0, window, cx);
                 }
             }
             Screen::Mic => match self.mic {
@@ -1089,23 +1093,8 @@ impl Welcome {
                         .child(text("Compte créé, en attente de validation par l'administrateur.", BODY, p.text).font_weight(FontWeight::MEDIUM))
                         .child(caption(format!("{who} attend son accord. Je vérifie de moi-même et je continue dès qu'il accepte ; vous pouvez aussi fermer et revenir plus tard, je reprendrai ici."), p));
                 } else {
-                    for (id, label, with, icon) in [("ob-google", "Continuer avec Google", SignIn::Google, Brand::Google), ("ob-discord", "Continuer avec Discord", SignIn::Discord, Brand::Discord)] {
-                        let running = busy == Some(id);
-                        c = c.child(
-                            secondary_button(id, if running { "Connexion dans le navigateur…" } else { label }, p)
-                                .w_full()
-                                .gap(px(S2))
-                                .child(brand_icon(icon, 18.0))
-                                .on_click(cx.listener(move |w, _: &ClickEvent, _, cx| {
-                                    if w.busy.is_some() {
-                                        return;
-                                    }
-                                    let f = w.services.account.sign_in(with);
-                                    w.run(id, f, cx, Self::signed_in);
-                                })),
-                        );
-                    }
-                    c = c.child(caption(if self.login { "Le même compte qu'à l'inscription." } else if self.accounts_required() { "Nouveau ici : le compte se crée à la première connexion." } else { "Le premier compte devient administrateur du serveur." }, p));
+                    // une seule carte de connexion (Google, Discord, e-mail) : celle de la bienvenue
+                    c = c.child(caption("Serveur rejoint. Connectez-vous ou créez votre compte sur la carte de connexion.", p));
                 }
                 c.into_any_element()
             }
@@ -1229,7 +1218,7 @@ impl Welcome {
             Screen::Account if self.backend.is_some() && !self.link().paired => ("Rejoindre le serveur", !self.default_server().is_empty() && !self.custom_server || !self.server.read(cx).value().trim().is_empty()),
             Screen::Account if self.backend.is_some() && !self.link().connected => ("Connexion au serveur…", false),
             Screen::Account if self.pending() => ("Vérifier maintenant", true),
-            Screen::Account if self.accounts_required() => ("Connectez-vous pour continuer", false),
+            Screen::Account if self.accounts_required() => ("Se connecter", true),
             Screen::Account => ("Plus tard", true),
             Screen::Mic => match self.mic {
                 MicState::Granted => ("Continuer", true),
