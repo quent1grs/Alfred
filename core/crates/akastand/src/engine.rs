@@ -226,6 +226,8 @@ pub struct Engine {
     /// Outils MCP que leur serveur déclare en lecture seule (serveur, outil).
     pub mcp_read_only: RwLock<std::collections::HashSet<(String, String)>>,
     pub phone: Arc<crate::phone::Phone>,
+    /// Réglages personnels changés à la voix (et leur annulation) : un seul chemin, un verrou par profil.
+    pub personal: Arc<crate::personal::Personal>,
     pub ollama: crate::ollama::OnDemand,
     /// Reconnaissance d'entités locale, pour pseudonymiser ce qui part vers un cerveau cloud.
     pub ner: akastan_brain::tools::NerFn,
@@ -1027,7 +1029,10 @@ impl Engine {
         let phone = Arc::new(crate::phone::Phone::new(settings.clone(), vault.clone(), db.clone()));
         let mut registry = Registry::default();
         registry.register(crate::phone::request_action(phone.clone()))?;
-        registry.register(crate::phone::schedule_action(phone.clone(), settings_path.clone()))?;
+        let personal = crate::personal::Personal::new(settings_path.clone(), settings.clone(), phone.clone(), hud.clone());
+        registry.register(crate::phone::schedule_action(phone.clone(), personal.clone()))?;
+        registry.register(crate::personal::change_action(personal.clone()))?;
+        registry.register(crate::personal::undo_action(personal.clone()))?;
         for c in &connectors {
             for a in c.clone().actions() {
                 registry.register(crate::corrections::watch_drafts(a, &db))?;
@@ -1140,6 +1145,7 @@ impl Engine {
             presence,
             hud,
             home,
+            personal,
             connectors,
             web,
             maps,
@@ -2450,6 +2456,10 @@ impl Engine {
     /// Boutons des surfaces d'Akastan lui-même (`akastan.…`) : alarme qui sonne, rappels.
     async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
         let note = match name {
+            "akastan.reglage.annuler" => {
+                let said = self.personal.undo(context["id"].as_u64()).await.unwrap_or_else(|e| e);
+                Some(format!("[Monsieur a annulé le dernier réglage depuis le HUD : {said}]"))
+            }
             "akastan.alarme.arreter" => self.alarms.stop().await.map(|_| "[Monsieur a arrêté l'alarme depuis le HUD]".to_string()),
             "akastan.alarme.activer" => {
                 let (id, on) = (context["id"].as_str().unwrap_or_default().chars().take(36).collect::<String>(), context["actif"].as_bool().unwrap_or(true));

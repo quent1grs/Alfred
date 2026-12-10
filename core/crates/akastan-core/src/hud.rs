@@ -355,6 +355,8 @@ pub struct Confirm {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "c", content = "v", rename_all = "snake_case")]
 pub enum HudCommand {
+    /// Le noyau a changé des réglages (à la voix, ou une annulation) : le client les relit.
+    SettingsChanged,
     Presence(Presence),
     /// Niveau sonore de la voix en cours (0.0 – 1.0), pour animer l'onde.
     Level(f32),
@@ -536,7 +538,7 @@ impl HudState {
                 self.linger = l;
                 false
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } | HudCommand::SettingsChanged => false,
         }
     }
 

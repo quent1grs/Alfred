@@ -203,6 +203,15 @@ impl Ui {
                 self.confirm_queue.clear();
                 self.close_confirm(cx);
             }
+            HudCommand::SettingsChanged => {
+                if let Some((_, view)) = &self.settings {
+                    view.update(cx, |v, cx| {
+                        v.reload();
+                        cx.notify();
+                    });
+                }
+                return;
+            }
             _ => {}
         }
         // Alfred déplace une carte : sa position l'emporte sur celle où Monsieur l'avait posée

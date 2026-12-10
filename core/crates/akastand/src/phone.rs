@@ -129,7 +129,7 @@ impl Phone {
 
 /// « Fais-moi le débrief à 19 h 30 », « le briefing à 7 h » : règle (ou supprime) l'heure du débrief du soir ou du
 /// briefing du matin, dans les réglages.
-pub fn schedule_action(phone: Arc<Phone>, settings_path: std::path::PathBuf) -> akastan_core::actions::ActionSpec {
+pub fn schedule_action(phone: Arc<Phone>, personal: Arc<crate::personal::Personal>) -> akastan_core::actions::ActionSpec {
     use akastan_core::error::Error;
     use serde_json::{Value, json};
     akastan_core::actions::ActionSpec::new(
@@ -140,23 +140,11 @@ pub fn schedule_action(phone: Arc<Phone>, settings_path: std::path::PathBuf) -> 
             "heure": {"type": "string", "description": "HH:MM (heure de Monsieur), ou vide pour arrêter"}
         }}),
         move |p: Value| {
-            let (phone, path) = (phone.clone(), settings_path.clone());
+            let (phone, personal) = (phone.clone(), personal.clone());
             async move {
                 let quoi = if p["quoi"].as_str() == Some("briefing") { "briefing" } else { "debrief" };
                 let heure = normalize_hhmm(p["heure"].as_str().unwrap_or_default());
-                // fichier relu : une modification faite dans la fenêtre des réglages n'est pas écrasée
-                let mut s = Settings::load(&path).map_err(|e| Error::Other(e.to_string()))?;
-                if !heure.is_empty() {
-                    next_daily(&heure, s.tz(), Utc::now()).map_err(|_| Error::InvalidParams(format!("heure invalide : {heure} (HH:MM)")))?;
-                }
-                if quoi == "briefing" {
-                    s.general.briefing_time = heure.clone();
-                } else {
-                    s.phone.debrief_time = heure.clone();
-                }
-                s.save(&path).map_err(|e| Error::Other(e.to_string()))?;
-                *phone.settings.write().await = s;
-                phone.schedule_changed.notify_waiters();
+                let said = personal.change_undoable(move |s| set_schedule(s, quoi, &heure)).await.map_err(Error::InvalidParams)?;
                 // une veille qui faisait office de débrief ou de briefing ferait doublon : retirée
                 let mut retirees = Vec::new();
                 if let Some(engine) = phone.engine() {
@@ -168,12 +156,34 @@ pub fn schedule_action(phone: Arc<Phone>, settings_path: std::path::PathBuf) -> 
                         }
                     }
                 }
-                let quand = if heure.is_empty() { "arrêté".to_string() } else { format!("chaque jour à {heure}") };
-                Ok(json!({"ok": true, quoi: quand, "veilles_remplacees": retirees, "a_dire": "Confirme en quelques mots, sans répéter la règle."}))
+                Ok(json!({"ok": true, "veilles_remplacees": retirees, "a_dire": said}))
             }
         },
     )
     .autonomous()
+    // arrêter le débrief ou le briefing coupe Alfred de Monsieur : carte Valider d'abord
+    .irreversible_when(|p| normalize_hhmm(p["heure"].as_str().unwrap_or_default()).is_empty())
+    .summary(|p| {
+        let quoi = if p["quoi"].as_str() == Some("briefing") { "le briefing" } else { "le débrief" };
+        match normalize_hhmm(p["heure"].as_str().unwrap_or_default()) {
+            h if h.is_empty() => format!("Arrêter {quoi}"),
+            h => format!("Régler {quoi} à {h}"),
+        }
+    })
+}
+
+/// Heure du débrief ou du briefing (vide : arrêté) ; la phrase à dire.
+fn set_schedule(s: &mut Settings, quoi: &str, heure: &str) -> Result<String, String> {
+    if !heure.is_empty() && next_daily(heure, s.tz(), Utc::now()).is_err() {
+        return Err(format!("heure invalide : {heure} (HH:MM)"));
+    }
+    let nom = if quoi == "briefing" { "Briefing" } else { "Débrief" };
+    if quoi == "briefing" {
+        s.general.briefing_time = heure.into();
+    } else {
+        s.phone.debrief_time = heure.into();
+    }
+    Ok(if heure.is_empty() { format!("{nom} arrêté.") } else { format!("{nom} chaque jour à {}.", heure.replacen(':', " h ", 1)) })
 }
 
 /// « 19h30 », « 19 h 30 », « 7h », « 7 » → « 19:30 », « 07:00 » ; vide reste vide.

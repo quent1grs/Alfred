@@ -375,6 +375,17 @@ impl Device {
         let mut learning: Option<Arc<AtomicBool>> = None;
         loop {
             match transport::recv::<ToClient>(&mut recv).await {
+                Ok(Some(ToClient::Hud(HudCommand::SettingsChanged))) => {
+                    // Alfred a changé un réglage (ou l'a annulé) : relu tout de suite, puis la fenêtre ouverte suit
+                    let (remote, flags, hud) = (self.remote.clone(), self.flags(), self.hud.clone());
+                    tokio::spawn(async move {
+                        if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
+                            apply_listening(&settings, &flags);
+                            akastan_ui::services::Profile::sync_from(&settings.general);
+                        }
+                        let _ = hud.send(HudCommand::SettingsChanged);
+                    });
+                }
                 Ok(Some(ToClient::Hud(cmd))) => {
                     let _ = self.hud.send(cmd);
                 }

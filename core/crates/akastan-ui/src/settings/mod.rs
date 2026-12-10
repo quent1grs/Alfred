@@ -595,6 +595,14 @@ impl SettingsWindow {
         }
     }
 
+    /// Relit les réglages : Alfred vient d'en changer un (ou de l'annuler).
+    pub fn reload(&mut self) {
+        // des changements pas encore enregistrés dans la fenêtre ne sont pas écrasés
+        if self.loaded && self.draft == self.settings && self.pending_secrets.is_empty() && self.pending_deletes.is_empty() {
+            self.send(Request::Settings);
+        }
+    }
+
     /// Relit les réglages (Alfred a pu en changer) et va sur la page demandée.
     pub fn goto(&mut self, page: &str, focus: &str) {
         self.send(Request::Settings); // les champs reprendront les valeurs relues
