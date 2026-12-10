@@ -26,19 +26,26 @@ pub struct Managed {
 pub fn managed() -> Option<Managed> {
     #[cfg(target_os = "macos")]
     {
-        let base = std::path::Path::new("/Library/Managed Preferences");
-        let file = format!("{BUNDLE_ID}.plist");
         let user = std::env::var("USER")
             .ok()
             .or_else(|| std::env::var("HOME").ok().and_then(|h| std::path::Path::new(&h).file_name().map(|n| n.to_string_lossy().into_owned())))
             .filter(|u| !u.is_empty() && !u.contains('/') && u != "." && u != "..");
-        let paths = user.map(|u| base.join(u).join(&file)).into_iter().chain([base.join(&file)]);
-        for p in paths {
-            if let Ok(v) = plist::Value::from_file(&p) {
-                match read(&v) {
-                    Some(m) => return Some(m),
-                    None => tracing::warn!(fichier = %p.display(), "préférence gérée sans serveur valide : ignorée"),
-                }
+        return managed_in(std::path::Path::new("/Library/Managed Preferences"), user.as_deref());
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// Préférences gérées sous `base` : `base/<user>/` d'abord, puis `base/`.
+#[cfg(target_os = "macos")]
+fn managed_in(base: &std::path::Path, user: Option<&str>) -> Option<Managed> {
+    let file = format!("{BUNDLE_ID}.plist");
+    let paths = user.map(|u| base.join(u).join(&file)).into_iter().chain([base.join(&file)]);
+    for p in paths {
+        if let Ok(v) = plist::Value::from_file(&p) {
+            match read(&v) {
+                Some(m) => return Some(m),
+                None => tracing::warn!(fichier = %p.display(), "préférence gérée sans serveur valide : ignorée"),
             }
         }
     }
@@ -82,6 +89,34 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn managed_user_profile_wins_over_machine() {
+        let base = std::env::temp_dir().join(format!("akastan-mdm-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("ana")).unwrap();
+        let write = |path: std::path::PathBuf, server: &str, lock: bool| {
+            let mut d = plist::Dictionary::new();
+            d.insert("server".into(), server.into());
+            d.insert("lock_server".into(), lock.into());
+            plist::Value::Dictionary(d).to_file_xml(path).unwrap();
+        };
+        let file = format!("{BUNDLE_ID}.plist");
+        // rien : pas de préférence gérée
+        assert_eq!(managed_in(&base, Some("ana")), None);
+        // machine seule
+        write(base.join(&file), "machine.boite.fr", true);
+        assert_eq!(managed_in(&base, Some("ana")), Some(Managed { server: "machine.boite.fr".into(), locked: true }));
+        // l'utilisateur l'emporte
+        write(base.join("ana").join(&file), "user.boite.fr", false);
+        assert_eq!(managed_in(&base, Some("ana")), Some(Managed { server: "user.boite.fr".into(), locked: false }));
+        // un autre utilisateur : la machine
+        assert_eq!(managed_in(&base, Some("bob")).map(|m| m.server), Some("machine.boite.fr".into()));
+        // préférence utilisateur invalide (port) : ignorée, la machine s'applique
+        write(base.join("ana").join(&file), "user.boite.fr:8443", false);
+        assert_eq!(managed_in(&base, Some("ana")).map(|m| m.server), Some("machine.boite.fr".into()));
+        std::fs::remove_dir_all(&base).ok();
+    }
+
     #[test]
     fn managed_preferences_need_a_domain() {
         let mut d = plist::Dictionary::new();
