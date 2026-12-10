@@ -2537,37 +2537,6 @@ impl Engine {
     }
 }
 
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn sensitive_mcp_goes_to_cloud_only_with_approval() {
-        use akastan_core::settings::{McpServer, McpTransport};
-        let mut s = Settings::default();
-        s.brain.voice_provider = "claude".into(); // conversation en ligne
-        let srv = |name: &str, sensitive: bool| McpServer { name: name.into(), transport: McpTransport::Http { url: "http://x".into(), headers: vec![] }, sensitive, autonomous_tools: vec![], enabled: true, auth: Default::default() };
-        s.mcp = vec![srv("notes", true), srv("meteo", false)];
-        assert!(to_cloud(&s, "notes"));
-        assert!(!to_cloud(&s, "meteo"));
-        s.brain.voice_provider = "local".into(); // tout en local : plus rien ne sort
-        assert!(!to_cloud(&s, "notes"));
-    }
-    use super::*;
-
-    #[test]
-    fn reminder_times() {
-        let tz = chrono_tz::Europe::Paris;
-        let in20 = when(&json!({"minutes": 20}), tz).unwrap();
-        assert!((in20 - Utc::now()).num_minutes() >= 19);
-        let at = when(&json!({"quand": "09:00"}), tz).unwrap();
-        assert!(at > Utc::now() && (at - Utc::now()).num_hours() < 24);
-        assert!(when(&json!({"quand": "2020-01-01T09:00:00+01:00"}), tz).is_err(), "heure passée refusée");
-        let future = (Utc::now() + chrono::Duration::days(2)).with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string();
-        assert!(when(&json!({"quand": future}), tz).is_ok(), "date locale sans fuseau");
-        assert!(when(&json!({}), tz).is_err());
-    }
-}
-
 /// Le Mac reste éveillé tant qu'il est sur secteur, le temps que vit le noyau : `caffeinate -s` (outil d'Apple,
 /// assertion valable sur secteur seulement ; sur batterie, la veille reprend), lié au processus du noyau par `-w`.
 /// Une seule fois, quel que soit le nombre de profils.
@@ -2643,5 +2612,36 @@ Une proposition de l'assistant qu'il n'a pas acceptée, une demande vague ou un 
             }
         };
         tokio::time::timeout(Duration::from_secs(12), work).await.unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+
+    #[test]
+    fn sensitive_mcp_goes_to_cloud_only_with_approval() {
+        use akastan_core::settings::{McpServer, McpTransport};
+        let mut s = Settings::default();
+        s.brain.voice_provider = "claude".into(); // conversation en ligne
+        let srv = |name: &str, sensitive: bool| McpServer { name: name.into(), transport: McpTransport::Http { url: "http://x".into(), headers: vec![] }, sensitive, autonomous_tools: vec![], enabled: true, auth: Default::default() };
+        s.mcp = vec![srv("notes", true), srv("meteo", false)];
+        assert!(to_cloud(&s, "notes"));
+        assert!(!to_cloud(&s, "meteo"));
+        s.brain.voice_provider = "local".into(); // tout en local : plus rien ne sort
+        assert!(!to_cloud(&s, "notes"));
+    }
+    use super::*;
+
+    #[test]
+    fn reminder_times() {
+        let tz = chrono_tz::Europe::Paris;
+        let in20 = when(&json!({"minutes": 20}), tz).unwrap();
+        assert!((in20 - Utc::now()).num_minutes() >= 19);
+        let at = when(&json!({"quand": "09:00"}), tz).unwrap();
+        assert!(at > Utc::now() && (at - Utc::now()).num_hours() < 24);
+        assert!(when(&json!({"quand": "2020-01-01T09:00:00+01:00"}), tz).is_err(), "heure passée refusée");
+        let future = (Utc::now() + chrono::Duration::days(2)).with_timezone(&tz).format("%Y-%m-%dT%H:%M").to_string();
+        assert!(when(&json!({"quand": future}), tz).is_ok(), "date locale sans fuseau");
+        assert!(when(&json!({}), tz).is_err());
     }
 }

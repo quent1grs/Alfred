@@ -202,30 +202,6 @@ pub fn clean_hallucinations(t: &str) -> String {
     t
 }
 
-#[cfg(test)]
-mod hallucination_tests {
-    use super::{clean_hallucinations, trim_repeats};
-
-    #[test]
-    fn repeated_tail_is_trimmed() {
-    assert_eq!(trim_repeats("Rappelle-moi le pain ce soir ? Merci. Merci. Merci."), "Rappelle-moi le pain ce soir ? Merci.");
-    assert_eq!(trim_repeats("Vérifie qu'il est parti, merci. Merci."), "Vérifie qu'il est parti, merci.");
-    assert_eq!(trim_repeats("Oui. Non. Oui."), "Oui. Non. Oui.");
-    assert_eq!(trim_repeats("Il fait 3,5 degrés."), "Il fait 3,5 degrés.");
-}
-
-#[test]
-fn noise_phrases_are_dropped_and_speech_kept() {
-        for bogus in ["[Musique]", "(Générique de fin)", "♪ ♪ ♪", "Sous-titres réalisés par la communauté d'Amara.org", "Merci d'avoir regardé cette vidéo !", "Générique", "Merci.", "..."] {
-            assert_eq!(clean_hallucinations(bogus), "", "{bogus}");
-        }
-        assert_eq!(clean_hallucinations("Quelle heure est-il ?"), "Quelle heure est-il ?");
-        assert_eq!(clean_hallucinations("[Musique] allume la lumière"), "allume la lumière");
-        assert_eq!(clean_hallucinations("merci Alfred, c'est parfait"), "merci Alfred, c'est parfait");
-        assert_eq!(clean_hallucinations("je vais je vais je vais je vais je vais je vais je vais"), "", "boucle de Whisper");
-    }
-}
-
 /// Détecteur de voix : probabilité de parole par fenêtre de 32 ms.
 pub struct Vad {
     ctx: WhisperVadContext,
@@ -255,5 +231,29 @@ impl Vad {
         }
         let p = self.ctx.probabilities();
         p.iter().rev().take(last_frames.max(1)).copied().fold(0.0, f32::max)
+    }
+}
+
+#[cfg(test)]
+mod hallucination_tests {
+    use super::{clean_hallucinations, trim_repeats};
+
+    #[test]
+    fn repeated_tail_is_trimmed() {
+        assert_eq!(trim_repeats("Rappelle-moi le pain ce soir ? Merci. Merci. Merci."), "Rappelle-moi le pain ce soir ? Merci.");
+        assert_eq!(trim_repeats("Vérifie qu'il est parti, merci. Merci."), "Vérifie qu'il est parti, merci.");
+        assert_eq!(trim_repeats("Oui. Non. Oui."), "Oui. Non. Oui.");
+        assert_eq!(trim_repeats("Il fait 3,5 degrés."), "Il fait 3,5 degrés.");
+    }
+
+    #[test]
+    fn noise_phrases_are_dropped_and_speech_kept() {
+        for bogus in ["[Musique]", "(Générique de fin)", "♪ ♪ ♪", "Sous-titres réalisés par la communauté d'Amara.org", "Merci d'avoir regardé cette vidéo !", "Générique", "Merci.", "..."] {
+            assert_eq!(clean_hallucinations(bogus), "", "{bogus}");
+        }
+        assert_eq!(clean_hallucinations("Quelle heure est-il ?"), "Quelle heure est-il ?");
+        assert_eq!(clean_hallucinations("[Musique] allume la lumière"), "allume la lumière");
+        assert_eq!(clean_hallucinations("merci Alfred, c'est parfait"), "merci Alfred, c'est parfait");
+        assert_eq!(clean_hallucinations("je vais je vais je vais je vais je vais je vais je vais"), "", "boucle de Whisper");
     }
 }

@@ -73,8 +73,16 @@ fn apply(_: &Window, raw: RawWindowHandle, click_through: bool) {
         frame.size.height = top - full.origin.y;
     }
     let keep = win.styleMask() & (NSWindowStyleMask::Resizable | NSWindowStyleMask::NonactivatingPanel);
-    win.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::FullSizeContentView | keep);
-    win.setFrame_display(frame, true);
+    // style et cadre au tour suivant de la boucle principale, hors de l'emprunt de l'app GPUI : macOS signale le
+    // redimensionnement sur-le-champ, et GPUI, encore en train d'ouvrir la fenêtre, le rejetait (« RefCell already
+    // borrowed ») ; la fenêtre gardait alors un cadre périmé
+    let target = win.clone();
+    let block = block2::RcBlock::new(move || {
+        target.setStyleMask(NSWindowStyleMask::Borderless | NSWindowStyleMask::FullSizeContentView | keep);
+        target.setFrame_display(frame, true);
+    });
+    // SAFETY : la file principale exécute le bloc sur le fil principal, seul fil où l'on touche à la fenêtre
+    unsafe { objc2_foundation::NSOperationQueue::mainQueue().addOperationWithBlock(&block) };
     win.setHasShadow(false);
     win.setLevel(NSStatusWindowLevel + 1);
     win.setCollectionBehavior(

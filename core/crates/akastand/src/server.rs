@@ -249,7 +249,7 @@ impl Core {
         let writer = tokio::spawn(async move {
             while let Some(o) = rx.recv().await {
                 let ok = match o {
-                    Out::Control(m) => transport::send(&mut send, &m).await.is_ok(),
+                    Out::Control(m) => transport::send(&mut send, &*m).await.is_ok(),
                     Out::Voice(frame) => voice.write_all(&frame).await.is_ok(),
                 };
                 if !ok {
@@ -287,7 +287,7 @@ impl Core {
                             Ok(done) => done,
                             Err(req) => (me.request(&hub, &device, req).await, false),
                         };
-                        let _ = tx.send(Out::Control(ToClient::Reply { id, result }));
+                        let _ = tx.send(Out::Control(Box::new(ToClient::Reply { id, result })));
                         if relink {
                             // le compte a changé : la liaison se rouvre sur le bon profil
                             tokio::time::sleep(std::time::Duration::from_millis(400)).await;

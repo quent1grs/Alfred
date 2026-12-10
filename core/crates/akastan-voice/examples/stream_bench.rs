@@ -7,7 +7,7 @@ use std::sync::Arc;
 fn read_wav(path: &str) -> Vec<f32> {
     let b = std::fs::read(path).expect("lecture");
     let i = b.windows(4).position(|w| w == b"data").expect("bloc data") + 8;
-    b[i..].chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    b[i..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
 }
 
 #[tokio::main]

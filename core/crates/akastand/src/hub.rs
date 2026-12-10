@@ -107,7 +107,7 @@ impl Hub {
     /// Message pour l'appareil où se trouve la personne.
     pub fn route(&self, msg: ToClient) {
         if let Some(tx) = self.target().and_then(|t| self.sender(&t)) {
-            let _ = tx.send(Out::Control(msg));
+            let _ = tx.send(Out::Control(Box::new(msg)));
         }
     }
 
@@ -120,7 +120,7 @@ impl Hub {
             let (db, t) = (self.engine.db.clone(), tx.clone());
             tokio::spawn(async move {
                 let l = crate::engine::linger(&db).await;
-                let _ = t.send(Out::Control(ToClient::Hud(HudCommand::Linger(l))));
+                let _ = t.send(Out::Control(Box::new(ToClient::Hud(HudCommand::Linger(l)))));
             });
             if let Some(old) = c.insert(device.id.clone(), Client { device, tx, conn, idle: Some(0), reported: Instant::now() }) {
                 old.conn.close(0u32.into(), b"remplacee");

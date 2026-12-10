@@ -89,5 +89,11 @@ Total : environ 10 jours de travail.
   - la carte Anthropic passe par l'API Messages native ;
   - le serveur par défaut se fixe à la compilation : `AKASTAN_DEFAULT_SERVER`.
 - **Lot 2 fait le 09/12** : accueil Goutte → Compte (serveur, empreinte à accepter, attente d’accord), Création → questions + « Votre cerveau » (essai de la clé) + voix → sortie ; « Configurer plus tard » renvoie vers Réglages → Cerveau.
-- Lot 3 : Réglages (Compte, Cerveau simple, Avancé).
-- Lot 4 : noyau sous Linux.
+  Repris le 10/12 : « Votre cerveau » retiré (le modèle est choisi par l'administrateur), connexion par e-mail et
+  mot de passe ajoutée, MDM, liens d'invitation et `allowed_domains`.
+- **Lot 3 fait le 10/12** : le serveur à l'administrateur (le noyau refuse et masque ses réglages et ses clés aux
+  membres), le reste à chacun ; page Compte ; `akastand admin promote` ; dernier administrateur protégé ; MCP
+  personnels en HTTPS public (anti-SSRF), clés dans le coffre du membre.
+- **Lot 4 fait le 10/12** : `akastand` sous Linux sans écran, `packaging/install.sh`, essai Debian 13 réussi.
+- **Renommage fait le 10/12** : client `alfred` (`Alfred.app`), noyau `akastand` ; identifiants, dossiers et
+  variables `AKASTAN_*` inchangés.

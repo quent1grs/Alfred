@@ -418,19 +418,6 @@ pub fn answer(answer: &str, detail: &str, source: &str) -> AnyElement {
         .into_any_element()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn week_and_amounts() {
-        let d = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
-        assert_eq!(week_start(d, 0), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), "le lundi de la semaine");
-        assert_eq!(week_start(d, 1), NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
-        assert_eq!(fmt_amount(-1240.4), "−1\u{202f}240 €");
-    }
-}
-
 /// « Pas pertinent » au pied d'une carte d'alerte : discret, sans bordure ; Alfred retient la leçon (règle
 /// personnelle du Vigile) et retire la carte.
 pub fn not_relevant(card_id: &str) -> AnyElement {
@@ -465,4 +452,17 @@ pub fn not_relevant(card_id: &str) -> AnyElement {
             window.refresh();
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn week_and_amounts() {
+        let d = NaiveDate::from_ymd_opt(2026, 11, 29).unwrap();
+        assert_eq!(week_start(d, 0), NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), "le lundi de la semaine");
+        assert_eq!(week_start(d, 1), NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
+        assert_eq!(fmt_amount(-1240.4), "−1\u{202f}240 €");
+    }
 }

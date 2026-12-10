@@ -318,64 +318,6 @@ pub fn surface_for(action: &str, params: &Value, out: &Value) -> Option<UiMessag
     UiMessage::from_a2ui(&msg).ok()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use akastan_core::ui::Kind;
-
-    fn kinds(m: &UiMessage) -> Vec<Kind> {
-        let UiMessage::Create { surface } = m else { panic!() };
-        assert!(surface.component("root").is_some());
-        surface.components.iter().map(|c| c.kind.clone()).collect()
-    }
-
-    #[test]
-    fn tasks_become_a_card() {
-        let out = json!({"status": "executed", "data": [{"titre": "Appeler le garage", "echeance": "2026-12-10T09:00:00+01:00"}, {"titre": "Payer la cantine", "echeance": null}]});
-        let c = tasks_card(&out).unwrap();
-        let akastan_core::hud::Body::Rows { rows } = &c.body[0] else { panic!() };
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1].text, "Payer la cantine");
-        assert!(tasks_card(&json!({"status": "executed", "data": []})).is_none());
-    }
-
-    #[test]
-    fn results_become_surfaces() {
-        let out = json!({"status": "executed", "data": [
-            {"titre": "Horaires TCL", "url": "https://www.tcl.fr/horaires", "extrait": "Les horaires du métro…", "image": "https://imgs.search.brave.com/a"},
-            {"titre": "Piège", "url": "javascript:alert(1)", "extrait": "x"}
-        ]});
-        // par défaut, plus de liste de résultats : Alfred montre la réponse seule
-        assert!(surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).is_none());
-        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon", "montrer_resultats": true}), &out).unwrap();
-        let k = kinds(&m);
-        assert!(k.iter().all(|k| *k != Kind::Unsupported));
-        assert_eq!(k.iter().filter(|k| matches!(k, Kind::Card { .. })).count(), 1, "l'adresse non web est écartée");
-        assert!(k.iter().any(|k| matches!(k, Kind::Image { .. })));
-        let page = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": {"url": "https://fr.wikipedia.org/wiki/Lyon", "titre": "Lyon", "texte": "Lyon est…", "image": null}})).unwrap();
-        assert!(kinds(&page).iter().any(|k| matches!(k, Kind::Button { .. })));
-        let q = surface_for("bourse.cours", &json!({}), &json!({"status": "executed", "data": [{"symbole": "^FCHI", "nom": "CAC 40", "cours": 7432.1, "devise": "EUR", "variation_pct": -0.4}]})).unwrap();
-        assert!(kinds(&q).iter().any(|k| matches!(k, Kind::Badge { .. })));
-        let h = surface_for("bourse.historique", &json!({}), &json!({"status": "executed", "data": {"symbole": "AIR.PA", "libelles": ["a", "b"], "points": [100.0, 110.0]}})).unwrap();
-        assert!(kinds(&h).iter().any(|k| matches!(k, Kind::Chart { .. })));
-        assert!(surface_for("web.chercher", &json!({}), &json!({"status": "pending"})).is_none());
-        // page avec fiche produit : prix et disponibilité ; vue lecture : texte en paragraphes
-        let data = json!({"url": "https://www.apple.com/fr/airpods-pro/", "titre": "AirPods Pro", "texte": "Menu\nLes AirPods Pro offrent une réduction active du bruit jusqu'à deux fois plus efficace.\nAcheter", "image": null,
-            "fiche": {"type": "produit", "nom": "AirPods Pro 3", "prix": 249.0, "devise": "EUR", "dispo": "en stock", "note": 4.7, "avis": 1200, "image": "https://www.apple.com/a.jpg"}});
-        let f = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": data})).unwrap();
-        let UiMessage::Create { surface } = &f else { panic!() };
-        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "price")), "prix");
-        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Image { variant: Some(v), .. } if v == "product")), "photo du produit entière");
-        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Badge { .. })), "disponibilité");
-        let r = reader(&data).unwrap();
-        let UiMessage::Create { surface } = &r else { panic!() };
-        assert_eq!(surface.id, "lecture");
-        assert!(surface.place.keep);
-        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "prose")).count(), 1, "seul le vrai paragraphe");
-        assert!(surface_for("tasks.add", &json!({}), &out).is_none());
-    }
-}
-
 // — cartes d'information construites des vraies données (agenda du mois, trésorerie) —
 
 const MONTHS_SHORT: [&str; 12] = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
@@ -461,4 +403,62 @@ pub fn bank_card(out: &Value) -> Option<akastan_core::hud::Card> {
             items,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akastan_core::ui::Kind;
+
+    fn kinds(m: &UiMessage) -> Vec<Kind> {
+        let UiMessage::Create { surface } = m else { panic!() };
+        assert!(surface.component("root").is_some());
+        surface.components.iter().map(|c| c.kind.clone()).collect()
+    }
+
+    #[test]
+    fn tasks_become_a_card() {
+        let out = json!({"status": "executed", "data": [{"titre": "Appeler le garage", "echeance": "2026-12-10T09:00:00+01:00"}, {"titre": "Payer la cantine", "echeance": null}]});
+        let c = tasks_card(&out).unwrap();
+        let akastan_core::hud::Body::Rows { rows } = &c.body[0] else { panic!() };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].text, "Payer la cantine");
+        assert!(tasks_card(&json!({"status": "executed", "data": []})).is_none());
+    }
+
+    #[test]
+    fn results_become_surfaces() {
+        let out = json!({"status": "executed", "data": [
+            {"titre": "Horaires TCL", "url": "https://www.tcl.fr/horaires", "extrait": "Les horaires du métro…", "image": "https://imgs.search.brave.com/a"},
+            {"titre": "Piège", "url": "javascript:alert(1)", "extrait": "x"}
+        ]});
+        // par défaut, plus de liste de résultats : Alfred montre la réponse seule
+        assert!(surface_for("web.chercher", &json!({"requete": "horaires métro Lyon"}), &out).is_none());
+        let m = surface_for("web.chercher", &json!({"requete": "horaires métro Lyon", "montrer_resultats": true}), &out).unwrap();
+        let k = kinds(&m);
+        assert!(k.iter().all(|k| *k != Kind::Unsupported));
+        assert_eq!(k.iter().filter(|k| matches!(k, Kind::Card { .. })).count(), 1, "l'adresse non web est écartée");
+        assert!(k.iter().any(|k| matches!(k, Kind::Image { .. })));
+        let page = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": {"url": "https://fr.wikipedia.org/wiki/Lyon", "titre": "Lyon", "texte": "Lyon est…", "image": null}})).unwrap();
+        assert!(kinds(&page).iter().any(|k| matches!(k, Kind::Button { .. })));
+        let q = surface_for("bourse.cours", &json!({}), &json!({"status": "executed", "data": [{"symbole": "^FCHI", "nom": "CAC 40", "cours": 7432.1, "devise": "EUR", "variation_pct": -0.4}]})).unwrap();
+        assert!(kinds(&q).iter().any(|k| matches!(k, Kind::Badge { .. })));
+        let h = surface_for("bourse.historique", &json!({}), &json!({"status": "executed", "data": {"symbole": "AIR.PA", "libelles": ["a", "b"], "points": [100.0, 110.0]}})).unwrap();
+        assert!(kinds(&h).iter().any(|k| matches!(k, Kind::Chart { .. })));
+        assert!(surface_for("web.chercher", &json!({}), &json!({"status": "pending"})).is_none());
+        // page avec fiche produit : prix et disponibilité ; vue lecture : texte en paragraphes
+        let data = json!({"url": "https://www.apple.com/fr/airpods-pro/", "titre": "AirPods Pro", "texte": "Menu\nLes AirPods Pro offrent une réduction active du bruit jusqu'à deux fois plus efficace.\nAcheter", "image": null,
+            "fiche": {"type": "produit", "nom": "AirPods Pro 3", "prix": 249.0, "devise": "EUR", "dispo": "en stock", "note": 4.7, "avis": 1200, "image": "https://www.apple.com/a.jpg"}});
+        let f = surface_for("web.lire", &json!({}), &json!({"status": "executed", "data": data})).unwrap();
+        let UiMessage::Create { surface } = &f else { panic!() };
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "price")), "prix");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Image { variant: Some(v), .. } if v == "product")), "photo du produit entière");
+        assert!(surface.components.iter().any(|c| matches!(&c.kind, Kind::Badge { .. })), "disponibilité");
+        let r = reader(&data).unwrap();
+        let UiMessage::Create { surface } = &r else { panic!() };
+        assert_eq!(surface.id, "lecture");
+        assert!(surface.place.keep);
+        assert_eq!(surface.components.iter().filter(|c| matches!(&c.kind, Kind::Text { variant: Some(v), .. } if v == "prose")).count(), 1, "seul le vrai paragraphe");
+        assert!(surface_for("tasks.add", &json!({}), &out).is_none());
+    }
 }

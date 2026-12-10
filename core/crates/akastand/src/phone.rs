@@ -186,18 +186,6 @@ fn normalize_hhmm(raw: &str) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn hhmm() {
-        assert_eq!(super::normalize_hhmm("19h30"), "19:30");
-        assert_eq!(super::normalize_hhmm("19 h 30"), "19:30");
-        assert_eq!(super::normalize_hhmm("7h"), "07:00");
-        assert_eq!(super::normalize_hhmm("7"), "07:00");
-        assert_eq!(super::normalize_hhmm(" "), "");
-    }
-}
-
 /// « Appelle-moi » : Alfred appelle Monsieur à sa demande, tout de suite ou dans quelques minutes, par les mêmes
 /// lignes que les alertes (Linphone, puis OVH sans réponse). La phrase secrète reste exigée avant tout détail.
 ///
@@ -245,4 +233,16 @@ pub fn request_action(phone: Arc<Phone>) -> akastan_core::actions::ActionSpec {
         },
     )
     .autonomous()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hhmm() {
+        assert_eq!(super::normalize_hhmm("19h30"), "19:30");
+        assert_eq!(super::normalize_hhmm("19 h 30"), "19:30");
+        assert_eq!(super::normalize_hhmm("7h"), "07:00");
+        assert_eq!(super::normalize_hhmm("7"), "07:00");
+        assert_eq!(super::normalize_hhmm(" "), "");
+    }
 }

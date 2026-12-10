@@ -1,4 +1,4 @@
-# Feuille de route (04/12/2026)
+# Feuille de route (04/12/2026, mise à jour le 10/12/2026)
 
 Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](VISION.md)), ce qu'on reprend de Nod
 ([`ETUDE-NOD.md`](ETUDE-NOD.md)) et les corrections du 04/12. Historique technique : [`PLAN-RUST.md`](PLAN-RUST.md).
@@ -119,10 +119,28 @@ et pose des questions quand il ne sait pas.
 | 9.3 | À vérifier avant : appels d'outils, voix d'Alfred gardée, ⚠️ audio qui quitte le Mac si le modèle est hébergé | choix écrit avec ses coûts |
 | 9.4 | ✅ (`akastan-voice/src/kws.rs`, voix de Monsieur apprise) Détecteur dédié du mot « Alfred » | 1 ms au lieu de 100 ms par phrase |
 
+## Phase 10 — Comptes, serveur hébergé, nom d'Alfred (09 et 10/12)
+
+Détail des lots : [`PLAN-COMPTES-NOYAU.md`](PLAN-COMPTES-NOYAU.md).
+
+| # | Tâche | Terminé quand |
+|---|---|---|
+| 10.1 | ✅ Lot 1 : serveur trouvé par `_akastan.<domaine> TXT`, empreinte épinglée, salle d'attente, premier compte administrateur, `public_signup` | appareil inconnu en attente (essai réel) |
+| 10.2 | ✅ Lot 2 : accueil refait (goutte, carte en verre fumé), Google, Discord, e-mail + mot de passe (Argon2id, freins par adresse et par appareil), étape « Votre cerveau » retirée | les trois connexions essayées |
+| 10.3 | ✅ Choix du serveur : préférences gérées MDM (`fr.akastan.alfred`, `lock_server`), lien `alfred://server/<domaine>` (et l'ancien `akastan://`), saisie, serveur par défaut ; `allowed_domains` (adresse vérifiée seulement) | MDM, lien et domaines essayés |
+| 10.4 | ✅ Lot 3 : le serveur à l'administrateur, le reste à chacun. Le noyau refuse et ne renvoie jamais à un membre les réglages et clés du serveur ; page Compte (mot de passe, déconnexion) ; prénom, formule et ambiance gardés par le noyau ; `akastand admin promote` ; dernier administrateur protégé | vue membre essayée (Discord) |
+| 10.5 | ✅ MCP personnels : HTTPS public seulement (garde anti-SSRF après résolution DNS, redirections vérifiées), clés dans le coffre du membre, préfixe `moi-` ; MCP v2 (`2026-07-28`) d'abord | ajout refusé sur réseau local, accepté sur un service public |
+| 10.6 | ✅ Lot 4 : `akastand` sous Linux sans écran (ni ALSA, ni D-Bus, ni bibliothèque graphique), `packaging/install.sh` (utilisateur `akastand`, `/var/lib/akastand`, unité durcie, `akastand-admin`, clé `systemd-creds` sinon `vault.key`), navigateur facultatif (`--with-browser`) | Debian 13 sous systemd, Mac relié, premier compte administrateur |
+| 10.7 | ✅ Renommage : client `alfred` dans `Alfred.app`, noyau `akastand` inchangé ; migration au premier lancement (LaunchAgents réécrits, `Akastan.app` à la corbeille) | migration faite sur le Mac de Monsieur |
+| 10.8 | ✅ Voix : carte dans le HUD quand ElevenLabs refuse la clé ; plus d'erreur `RefCell` au lancement (cadre du HUD) | Alfred parle, HUD sous la barre des menus |
+| 10.9 | Vérification du numéro par code : envoi SMS OVH écrit (inactif sans compte SMS), choix d'un envoi gratuit à faire | numéro prouvé par un code |
+| 10.10 | Avant de distribuer : signature Developer ID et notarisation Apple ; validation Google pour Gmail ; connexion avec Apple ; boucle vidéo de l'accueil | l'app s'ouvre sur un autre Mac sans alerte |
+| 10.11 | Client Linux pour ordinateur de bureau (lot 4 bis), seulement s'il y a des utilisateurs Linux | barre de tâches, micro, liens `alfred://` |
+
 ## Plus tard
 
 - D'agent à agent : dentiste, banque, compagnie aérienne, amis.
 - Mesure de la mémoire sur un jeu d'essai public (LongMemEval).
 - Connexion par abonnement ChatGPT (conditions à vérifier).
-- Windows et Linux (intégration continue en pause depuis le 28/11).
+- Client Windows (intégration continue en pause depuis le 28/11). Linux : noyau fait (10.6), client en 10.11.
 - Transports en commun (Navitia, clé requise) ; webhooks GitHub (adresse publique requise).

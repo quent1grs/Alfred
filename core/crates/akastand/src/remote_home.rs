@@ -21,7 +21,7 @@ use tokio_util::sync::CancellationToken;
 /// Vers l'appareil qui a la parole : messages de contrôle et paquets de voix.
 #[derive(Debug)]
 pub enum Out {
-    Control(ToClient),
+    Control(Box<ToClient>),
     Voice(Vec<u8>),
 }
 
@@ -208,7 +208,7 @@ impl RemoteVoice {
 
     pub fn control(&self, msg: ToClient) {
         if let Some(t) = &self.st.lock().unwrap().target {
-            let _ = t.send(Out::Control(msg));
+            let _ = t.send(Out::Control(Box::new(msg)));
         }
     }
 
@@ -248,7 +248,7 @@ impl AudioOut for RemoteVoice {
         st.playback_end = Instant::now();
         let g = st.generation;
         if let Some(t) = &st.target {
-            let _ = t.send(Out::Control(ToClient::Flush { generation: g }));
+            let _ = t.send(Out::Control(Box::new(ToClient::Flush { generation: g })));
         }
     }
 
