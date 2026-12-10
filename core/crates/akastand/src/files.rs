@@ -5,6 +5,7 @@
 //! jamais le contenu des fichiers.
 
 use std::path::PathBuf;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use akastan_core::actions::ActionSpec;
@@ -13,6 +14,7 @@ use akastan_core::hud::HudCommand;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MAX_RESULTS: usize = 12;
 
 fn home() -> Option<PathBuf> {

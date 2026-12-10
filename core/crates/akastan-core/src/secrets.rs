@@ -175,7 +175,8 @@ impl FileVault {
     fn key(path: &std::path::Path) -> Result<Zeroizing<[u8; 32]>> {
         let mut key = Zeroizing::new([0u8; 32]);
         if let Some(dir) = std::env::var_os("CREDENTIALS_DIRECTORY") {
-            let raw = Zeroizing::new(std::fs::read(std::path::Path::new(&dir).join("akastan-vault-key"))?);
+            let file = std::path::Path::new(&dir).join("akastan-vault-key");
+            let raw = Zeroizing::new(std::fs::read(&file).map_err(|e| Error::Secret(format!("clé systemd-creds illisible ({}) : {e}", file.display())))?);
             let hex_text = String::from_utf8_lossy(&raw).trim().to_string();
             hex::decode_to_slice(&hex_text, key.as_mut()).map_err(|_| Error::Secret("clé systemd-creds invalide (64 caractères hexadécimaux)".into()))?;
             return Ok(key);
@@ -184,6 +185,9 @@ impl FileVault {
         match std::fs::read(&key_path) {
             Ok(raw) if raw.len() == 32 => key.copy_from_slice(&raw),
             Ok(_) => return Err(Error::Secret("vault.key invalide".into())),
+            // coffre déjà écrit mais clé introuvable (commande lancée hors du service systemd-creds) : ne jamais en
+            // créer une autre, le coffre deviendrait illisible
+            Err(_) if path.exists() => return Err(Error::Secret("clé du coffre introuvable : lancez la commande par « akastand-admin » (même clé que le service)".into())),
             Err(_) => {
                 getrandom::fill(key.as_mut()).map_err(|e| Error::Secret(e.to_string()))?;
                 write_private(&key_path, key.as_ref())?;
@@ -295,7 +299,7 @@ impl Vault {
         let file = match std::env::var("AKASTAN_VAULT").as_deref() {
             Ok("file") => true,
             Ok("keychain") => false,
-            _ => cfg!(target_os = "macos"),
+            _ => cfg!(any(target_os = "macos", target_os = "linux")),
         };
         if !file {
             return Self::open(Arc::new(Keyring::for_profile(profile)));
@@ -410,7 +414,10 @@ mod tests {
         let again = Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).unwrap();
         assert_eq!(again.get("cle").unwrap().expose(), "valeur secrète");
         std::fs::write(dir.join("vault.key"), [7u8; 32]).unwrap();
-        assert!(Vault::open(Arc::new(FileVault::open(path).unwrap())).is_err(), "mauvaise clé : refus");
+        assert!(Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).is_err(), "mauvaise clé : refus");
+        std::fs::remove_file(dir.join("vault.key")).unwrap();
+        assert!(FileVault::open(path).is_err(), "coffre sans clé : jamais une nouvelle clé");
+        assert!(!dir.join("vault.key").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

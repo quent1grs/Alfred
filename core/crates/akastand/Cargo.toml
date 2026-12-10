@@ -12,7 +12,7 @@ akastan-brain = { version = "0.2.0", path = "../akastan-brain" }
 akastan-connectors = { version = "0.2.0", path = "../akastan-connectors" }
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
 akastan-link = { version = "0.2.0", path = "../akastan-link" }
-akastan-voice = { version = "0.2.0", path = "../akastan-voice" }
+akastan-voice = { version = "0.2.0", path = "../akastan-voice", default-features = false }
 ring = "0.17.14"
 anyhow = "1.0.105"
 async-trait = "0.1.92"
@@ -40,5 +40,7 @@ regex = "1.13.2"
 argon2 = { version = "0.6", features = ["getrandom"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# son de l'appareil seulement sur Mac : un serveur Linux n'a ni micro ni haut-parleur (pas d'ALSA)
+akastan-voice = { version = "0.2.0", path = "../akastan-voice", features = ["device-audio"] }
 # micro et caméra en usage par une autre app (conscience de l'attention), sans permission
 block2 = "0.6"

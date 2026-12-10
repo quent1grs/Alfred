@@ -57,6 +57,12 @@ fn logging() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
 }
 
+/// Adresse d'écoute : `ip:port`, ou une IP seule (port par défaut 47470).
+fn listen_addr(v: &str) -> Option<SocketAddr> {
+    let v = v.trim();
+    v.parse().ok().or_else(|| v.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok().map(|ip| SocketAddr::new(ip, akastan_link::proto::PORT)))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // un seul fournisseur de cryptographie pour rustls dans tout le processus (QUIC, SIP TLS, HTTPS, IMAP)
@@ -123,9 +129,10 @@ fn main() {
         .and_then(|i| args.get(i + 1))
         .cloned()
         .or_else(|| std::env::var("AKASTAN_LISTEN").ok())
-        .unwrap_or_else(|| format!("0.0.0.0:{}", akastan_link::proto::PORT))
-        .parse()
-        .unwrap_or_else(|_| {
+        .or_else(|| std::env::var("AKASTAN_BIND").ok())
+        .map(|v| listen_addr(&v))
+        .unwrap_or_else(|| Some(SocketAddr::from(([0, 0, 0, 0], akastan_link::proto::PORT))))
+        .unwrap_or_else(|| {
             eprintln!("akastand : adresse d'écoute invalide");
             std::process::exit(2)
         });
@@ -349,7 +356,9 @@ fn pair(layout: &Layout) -> i32 {
     };
     let code = devices::Devices::new(&dir).new_code();
     println!("Code d'appairage (10 minutes, usage unique) : {}", akastan_link::transport::pairing_code(&code.code, &id.fingerprint()));
-    println!("Saisissez-le dans Akastan sur le nouvel appareil.");
+    // le code court suffit sur le même réseau ; l'invitation contient l'identité complète du noyau (serveur distant)
+    println!("Invitation (serveur distant) : {}", akastan_link::transport::invitation(&code.code, &id.fingerprint()));
+    println!("Saisissez l'un ou l'autre dans Alfred, « Rejoindre le serveur ».");
     0
 }
 
@@ -867,5 +876,19 @@ fn migrate(settings_path: &std::path::Path, backend: Option<PathBuf>) -> i32 {
             eprintln!("reprise impossible : {e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod listen_tests {
+    use super::listen_addr;
+
+    #[test]
+    fn listen_address_accepts_ip_alone_or_with_port() {
+        assert_eq!(listen_addr("0.0.0.0").unwrap().to_string(), "0.0.0.0:47470");
+        assert_eq!(listen_addr("192.168.1.5:5000").unwrap().to_string(), "192.168.1.5:5000");
+        assert_eq!(listen_addr("::").unwrap().to_string(), "[::]:47470");
+        assert_eq!(listen_addr("[::]:47471").unwrap().to_string(), "[::]:47471");
+        assert!(listen_addr("serveur.fr").is_none());
     }
 }

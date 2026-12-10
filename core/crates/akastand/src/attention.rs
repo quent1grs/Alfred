@@ -82,6 +82,7 @@ async fn typing() {
 }
 
 /// Décision du flow d'après les derniers relevés (frappes par seconde, du plus ancien au plus récent).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn flow_state(flow: bool, rates: &std::collections::VecDeque<f32>) -> bool {
     if flow {
         // pause : les 3 derniers relevés (30 s) presque sans frappe

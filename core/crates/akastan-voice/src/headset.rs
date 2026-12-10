@@ -23,6 +23,7 @@ pub fn start() {
 }
 
 /// Type de liaison (code CoreAudio) et source de données de la sortie intégrée : casque ?
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn is_headset(transport: u32, source: Option<u32>) -> bool {
     const fn code(s: &[u8; 4]) -> u32 {
         u32::from_be_bytes(*s)

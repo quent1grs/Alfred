@@ -6,12 +6,17 @@
 //!
 //! Les flux cpal ne sont pas `Send` sur macOS : ils vivent sur un fil dédié, arrêté quand le handle est détruit.
 
+// serveur sans son : micro et haut-parleur absents, le reste sert encore (rééchantillonnage, niveaux)
+#![cfg_attr(not(feature = "device-audio"), allow(dead_code, unused_variables))]
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
+#[cfg(feature = "device-audio")]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+#[cfg(feature = "device-audio")]
 use cpal::{SampleFormat, StreamConfig};
 use tokio::sync::mpsc;
 
@@ -79,6 +84,7 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
+#[cfg(feature = "device-audio")]
 fn mono<T: Copy>(data: &[T], channels: usize, conv: impl Fn(T) -> f32) -> Vec<f32> {
     data.chunks(channels.max(1)).map(|f| f.iter().map(|&s| conv(s)).sum::<f32>() / f.len() as f32).collect()
 }
@@ -128,6 +134,10 @@ impl Drop for Mic {
 impl Mic {
     /// Ouvre le micro par défaut ; les blocs (≈ 20 ms) arrivent dans le canal renvoyé.
     pub fn open() -> Result<(Self, mpsc::UnboundedReceiver<Vec<f32>>)> {
+        #[cfg(not(feature = "device-audio"))]
+        return Err(Error::Audio("pas de micro sur ce serveur".into()));
+        #[cfg(feature = "device-audio")]
+        {
         let (tx, rx) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         // avec l'annulation d'écho, le micro passe par elle quand elle tourne, et par le micro ordinaire sinon
@@ -185,6 +195,7 @@ impl Mic {
             .map_err(|e| Error::Audio(e.to_string()))?;
         ready_rx.recv().map_err(|_| Error::Audio("micro".into()))??;
         Ok((Self { stop, thread: Some(thread), echo }, rx))
+        }
     }
 }
 
@@ -215,6 +226,10 @@ impl Drop for Speaker {
 
 impl Speaker {
     pub fn open(gain: f32) -> Result<Self> {
+        #[cfg(not(feature = "device-audio"))]
+        return Err(Error::Audio("pas de haut-parleur sur ce serveur".into()));
+        #[cfg(feature = "device-audio")]
+        {
         let buf = Buffer::default();
         let stop = Arc::new(AtomicBool::new(false));
         #[cfg(target_os = "macos")]
@@ -278,6 +293,7 @@ impl Speaker {
             .map_err(|e| Error::Audio(e.to_string()))?;
         let rate = ready_rx.recv().map_err(|_| Error::Audio("haut-parleur".into()))??;
         Ok(Self { buf, rate, gain: gain.clamp(0.0, 1.0), stop, thread: Some(thread) })
+        }
     }
 
 }

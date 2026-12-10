@@ -1064,8 +1064,12 @@ impl Engine {
         // navigateur du noyau (lancé à la première page, arrêté après 5 min sans usage)
         let core_dir = settings_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         let browser = crate::browser::CoreBrowser::new(core_dir.join("navigateur"), vault.clone(), hud.clone());
-        for a in crate::browser::actions(browser.clone()) {
-            registry.register(a)?;
+        if crate::browser::available() {
+            for a in crate::browser::actions(browser.clone()) {
+                registry.register(a)?;
+            }
+        } else {
+            tracing::info!("navigateur indisponible (Chromium absent) : capacité désactivée");
         }
         let notes = Notes::new(db.clone());
         let journal = Journal::new(db.clone());

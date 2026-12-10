@@ -49,6 +49,7 @@ pub enum Player {
 }
 
 impl Player {
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     fn app(self) -> &'static str {
         match self {
             Self::Music => "Music",

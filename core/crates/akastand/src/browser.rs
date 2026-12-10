@@ -145,12 +145,13 @@ impl CoreBrowser {
     }
 
     async fn executable(&self) -> Result<PathBuf, String> {
-        for p in ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"] {
-            if std::path::Path::new(p).exists() {
-                return Ok(p.into());
-            }
+        if let Some(p) = installed() {
+            return Ok(p);
         }
-        // aucun navigateur : Chromium téléchargé une fois dans le dossier du noyau
+        if cfg!(target_os = "linux") {
+            return Err("navigateur indisponible sur ce serveur (Chromium absent)".into());
+        }
+        // aucun navigateur (Mac) : Chromium téléchargé une fois dans le dossier du noyau
         let path = self.dir.join("chromium");
         tokio::fs::create_dir_all(&path).await.map_err(|e| e.to_string())?;
         let opts = chromiumoxide::fetcher::BrowserFetcherOptions::builder().with_path(&path).build().map_err(|e| e.to_string())?;
@@ -166,13 +167,15 @@ impl CoreBrowser {
         }
         if g.is_none() {
             let exe = self.executable().await?;
-            let cfg = BrowserConfig::builder()
-                .chrome_executable(exe)
-                .user_data_dir(self.dir.join("profil"))
-                .window_size(1280, 900)
-                .request_timeout(Duration::from_secs(30))
-                .arg("--lang=fr-FR")
-                .build()?;
+            let mut cfg = BrowserConfig::builder().chrome_executable(exe).window_size(1280, 900).request_timeout(Duration::from_secs(30)).arg("--lang=fr-FR");
+            if cfg!(target_os = "linux") {
+                // service systemd (NoNewPrivileges) : pas de bac à sable setuid de Chromium
+                cfg = cfg.no_sandbox().arg("--disable-dev-shm-usage");
+            }
+            // profil gardé dans le dossier du profil (/var/lib/akastand/navigateur/profil sur un serveur) : les sessions
+            // des sites tiennent après un redémarrage, et chaque membre a le sien
+            cfg = cfg.user_data_dir(self.dir.join("profil"));
+            let cfg = cfg.build()?;
             let (browser, mut handler) = Browser::launch(cfg).await.map_err(|e| format!("lancement du navigateur : {e}"))?;
             let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
             let page = browser.new_page("about:blank").await.map_err(|e| e.to_string())?;
@@ -331,6 +334,22 @@ fn label(n: u32) -> String {
 
 fn num(p: &Value) -> Result<u32, Error> {
     p["numero"].as_u64().map(|n| n as u32).ok_or_else(|| Error::InvalidParams("numero : celui de l'élément dans la dernière lecture".into()))
+}
+
+/// Chrome ou Chromium déjà installé : `AKASTAN_CHROMIUM_PATH`, sinon les emplacements habituels.
+pub fn installed() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AKASTAN_CHROMIUM_PATH").map(PathBuf::from) {
+        return p.is_file().then_some(p);
+    }
+    ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/usr/bin/google-chrome"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
+}
+
+/// Le navigateur peut servir : toujours sur Mac (Chromium téléchargé au besoin), sous Linux seulement s'il est installé.
+pub fn available() -> bool {
+    !cfg!(target_os = "linux") || installed().is_some()
 }
 
 pub fn actions(b: Arc<CoreBrowser>) -> Vec<ActionSpec> {

@@ -130,6 +130,11 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     // mémoire et noyau
     let notes = e.notes.list().await.map(|n| n.len()).unwrap_or(0);
     let eps = e.journal.episodes(0).await.map(|n| n.len()).unwrap_or(0);
+    checks.push(if crate::browser::available() {
+        check("système", "Navigateur d'Alfred", false, Health::Ok, None, crate::browser::installed().map(|p| p.display().to_string()).unwrap_or_else(|| "Chromium téléchargé à la première page".into()))
+    } else {
+        check("système", "Navigateur d'Alfred", false, Health::Off, None, "indisponible : Chromium absent sur ce serveur")
+    });
     checks.push(check("système", "Mémoire d'Alfred", false, Health::Ok, None, format!("{notes} note(s), {eps} résumé(s)")));
     checks.push(check("système", "Noyau", false, Health::Ok, None, format!("version {} · {}", env!("CARGO_PKG_VERSION"), system_detail(&e.settings_path))));
     let upd = e.db.kv_get("update").await.ok().flatten();

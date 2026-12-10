@@ -1,40 +1,48 @@
-# Noyau d'Akastan sur un serveur Linux (VPS) — service système.
+# Noyau d'Akastan sur un serveur Linux sans écran — service système.
+# Installé par packaging/install.sh (utilisateur, dossiers, clé du coffre, pare-feu) : voir ce script.
 #
-# 1. Utilisateur dédié :      sudo useradd --system --create-home --home-dir /var/lib/akastan akastan
-# 2. Binaire :                sudo install -m 0755 akastand /usr/local/bin/akastand
-# 3. Clé du coffre chiffrée par systemd (puce TPM si présente) :
-#      openssl rand -hex 32 | sudo systemd-creds encrypt --name=akastan-vault-key - /etc/akastan/vault-key.cred
-# 4. sudo cp akastand.service /etc/systemd/system/ && sudo systemctl enable --now akastand
-# 5. Code du premier appareil : sudo -u akastan AKASTAN_DATA=/var/lib/akastan AKASTAN_VAULT=file akastand pair
+# Clé du coffre : chiffrée par systemd-creds (puce TPM si présente), ajoutée par install.sh dans
+# /etc/systemd/system/akastand.service.d/vault-key.conf. Sans systemd-creds : fichier vault.key (0600) dans
+# /var/lib/akastand, créé par le noyau au premier démarrage.
 #
-# Le port UDP 47470 ne doit pas être ouvert sur Internet : passez par WireGuard ou Tailscale.
+# Réseau : QUIC (iroh) sur UDP 47470. Il n'y a pas de port TCP. Port fermé : les appareils passent par un relais
+# (chiffré de bout en bout, un peu plus lent) ; ouvert : connexion directe.
 [Unit]
 Description=Akastan — noyau d'Alfred
 After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=akastan
-Environment=AKASTAN_DATA=/var/lib/akastan
-Environment=AKASTAN_VAULT=file
-Environment=AKASTAN_LISTEN=0.0.0.0:47470
-LoadCredentialEncrypted=akastan-vault-key:/etc/akastan/vault-key.cred
-ExecStart=/usr/local/bin/akastand
+User=akastand
+Group=akastand
+EnvironmentFile=-/etc/akastand/akastand.env
+ExecStart=/usr/local/bin/akastand serve
 Restart=on-failure
 RestartSec=5
+StateDirectory=akastand
+StateDirectoryMode=0700
+UMask=0077
 # durcissement
 NoNewPrivileges=yes
 ProtectSystem=strict
-ReadWritePaths=/var/lib/akastan
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
 RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
 LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+# le navigateur facultatif (Chromium, V8) compile du code à la volée
 MemoryDenyWriteExecute=no
 CapabilityBoundingSet=
+AmbientCapabilities=
 
 [Install]
 WantedBy=multi-user.target
