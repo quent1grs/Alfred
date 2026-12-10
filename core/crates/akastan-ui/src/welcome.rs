@@ -221,9 +221,11 @@ impl Welcome {
             })
             .detach();
         }
-        // reprise là où l'on s'était arrêté ; reconnexion (empreinte changée, déconnexion) : droit au compte
+        // reprise là où l'on s'était arrêté ; reconnexion : la carte de connexion, sauf empreinte du serveur changée
+        // (l'écran du compte l'explique)
         let account_at = SCREENS.iter().position(|s| *s == Screen::Account).unwrap_or(1);
-        let resume = if reconnect { account_at } else if profile.done { 0 } else { profile.step.min(SCREENS.len() - 1) };
+        let identity_alert = backend.as_ref().is_some_and(|b| !b.state.borrow().identity_alert.is_empty());
+        let resume = if reconnect && identity_alert { account_at } else if reconnect || profile.done { 0 } else { profile.step.min(SCREENS.len() - 1) };
         // la liaison change (serveur rejoint, compte accepté…) : l'écran suit
         if let Some(b) = &backend {
             let mut st = b.state.clone();
