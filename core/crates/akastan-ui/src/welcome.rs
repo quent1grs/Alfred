@@ -980,12 +980,10 @@ impl Welcome {
                 } else {
                     // pas encore de serveur : on le rejoint d'abord (écran du compte)
                     body = body.child(primary_button("welcome-join", "Rejoindre le serveur", true).on_click(cx.listener(|w, _: &ClickEvent, window, cx| {
-                        if w.create_mode {
-                            w.login = false;
-                            w.primary(window, cx);
-                        } else {
-                            w.start_login(window, cx);
-                        }
+                        // écran du serveur ; inscription ou connexion selon l'onglet
+                        let create = w.create_mode;
+                        w.start_login(window, cx);
+                        w.login = !create;
                     })));
                 }
                 if let Some((m, err)) = &self.message {
