@@ -124,13 +124,26 @@ impl Remote {
             self.pending.lock().unwrap().remove(&id);
             return Err("noyau injoignable".into());
         }
-        match tokio::time::timeout(std::time::Duration::from_secs(wait), rx).await {
-            Ok(r) => r.unwrap_or_else(|_| Err("noyau injoignable".into())),
-            Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
-                Err("Le noyau ne répond pas. Vérifiez la connexion, puis réessayez.".into())
+        // à l'échéance, la requête encore en attente reçoit une erreur ; minuteur Tokio si l'appel tourne dans son
+        // runtime, sinon un fil léger (appels depuis l'exécuteur de l'interface)
+        let pending = self.pending.clone();
+        let expire = move || {
+            if let Some(s) = pending.lock().unwrap().remove(&id) {
+                let _ = s.send(Err("Le noyau ne répond pas. Vérifiez la connexion, puis réessayez.".into()));
             }
+        };
+        let after = std::time::Duration::from_secs(wait);
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => drop(h.spawn(async move {
+                tokio::time::sleep(after).await;
+                expire();
+            })),
+            Err(_) => drop(std::thread::Builder::new().name("akastan-delai".into()).spawn(move || {
+                std::thread::sleep(after);
+                expire();
+            })),
         }
+        rx.await.unwrap_or_else(|_| Err("noyau injoignable".into()))
     }
 
     /// Réponse reçue du noyau.
