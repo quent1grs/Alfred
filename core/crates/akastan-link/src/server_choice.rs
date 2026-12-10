@@ -68,11 +68,13 @@ fn domain_only(input: &str) -> Option<String> {
     server_domain(bare).filter(|d| d == bare)
 }
 
-/// Domaine d'un lien `akastan://server/<domaine>` ; tout autre lien : rien.
+/// Domaine d'un lien `alfred://server/<domaine>` (ou l'ancien `akastan://server/<domaine>`) ; tout autre lien : rien.
 pub fn server_link(url: &str) -> Option<String> {
     let t = url.trim();
-    let rest = t.get(..17).filter(|p| p.eq_ignore_ascii_case("akastan://server/")).and(t.get(17..))?;
-    domain_only(rest)
+    ["alfred://server/", "akastan://server/"].into_iter().find_map(|prefix| {
+        let n = prefix.len();
+        t.get(..n).filter(|p| p.eq_ignore_ascii_case(prefix)).and(t.get(n..)).and_then(domain_only)
+    })
 }
 
 #[cfg(test)]
@@ -82,6 +84,10 @@ mod tests {
     #[test]
     fn links_give_a_bare_domain_only() {
         assert_eq!(server_link("akastan://server/Akastan.Boite.fr").as_deref(), Some("akastan.boite.fr"));
+        assert_eq!(server_link("alfred://server/boite.fr").as_deref(), Some("boite.fr"));
+        assert_eq!(server_link("ALFRED://SERVER/Boite.fr").as_deref(), Some("boite.fr"));
+        assert!(server_link("alfred://server/boite.fr:443").is_none());
+        assert!(server_link("alfred://autre/boite.fr").is_none());
         assert_eq!(server_link("AKASTAN://server/boite.fr/").as_deref(), Some("boite.fr"));
         for bad in ["akastan://server/", "akastan://server/boite", "akastan://server/boite.fr/x", "akastan://server/boite.fr:443", "akastan://server/1.2.3.4", "akastan://pair/boite.fr", "https://boite.fr"] {
             assert_eq!(server_link(bad), None, "{bad}");

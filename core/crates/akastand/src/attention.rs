@@ -247,7 +247,8 @@ mod mac {
         let path = exe(pid);
         let name = path.rsplit('/').next().unwrap_or_default();
         let daemon = path.starts_with("/System/Library/") || path.starts_with("/usr/") || path.starts_with("/Library/Apple/");
-        path.contains("/Akastan.app/") || name.to_ascii_lowercase().starts_with("akastan") || (daemon && !CALL_DAEMONS.contains(&name)) || path.is_empty()
+        let lower = name.to_ascii_lowercase();
+        path.contains("/Akastan.app/") || path.contains("/Alfred.app/") || lower.starts_with("akastan") || lower == "alfred" || (daemon && !CALL_DAEMONS.contains(&name)) || path.is_empty()
     }
 
     fn listen(kind: u8, id: u32, selector: u32) {

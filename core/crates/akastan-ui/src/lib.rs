@@ -425,14 +425,14 @@ pub fn server_links() -> &'static watch::Sender<Option<String>> {
 pub fn run(cfg: UiConfig) {
     let UiConfig { commands, events, remote, state, pair, local, demo, open_settings } = cfg;
     let app = gpui_kit::application();
-    // lien d'invitation : seulement `akastan://server/<domaine>` ; le reste est ignoré
+    // lien d'invitation : seulement `alfred://server/<domaine>` (ou l'ancien `akastan://`) ; le reste est ignoré
     app.on_open_urls(|urls| {
         for u in urls {
             match akastan_link::server_choice::server_link(&u) {
                 Some(d) => {
                     server_links().send_replace(Some(d));
                 }
-                None => eprintln!("akastan : lien akastan:// non reconnu, ignoré"),
+                None => eprintln!("alfred : lien non reconnu, ignoré"),
             }
         }
     });

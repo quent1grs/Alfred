@@ -1,12 +1,12 @@
-//! Akastan sur un appareil (Mac, Windows, Linux) : HUD, réglages, écoute et voix d'Alfred.
+//! Alfred sur un appareil (Mac, Windows, Linux) : HUD, réglages, écoute et voix. Binaire `alfred`.
 //! Le travail de fond (connecteurs, cerveau, mémoire, appels) est fait par le noyau `akastand`.
 //!
-//! - `akastan` : barre de menu, HUD ; assistant de démarrage au premier lancement.
-//! - `akastan pair <code> [--core hôte:port] [--new surnom]` : appairage en ligne de commande.
-//! - `akastan selftest voice fichier.wav` : chaîne d'écoute sur un enregistrement.
-//! - `akastan --demo` / `--settings`.
-//! - `akastan --gallery` : galerie du design system des fenêtres.
-//! - `akastan --onboarding` : aperçu de l'accueil (maquettes, sans noyau).
+//! - `alfred` : barre de menu, HUD ; assistant de démarrage au premier lancement.
+//! - `alfred pair <code> [--core hôte:port] [--new surnom]` : appairage en ligne de commande.
+//! - `alfred selftest voice fichier.wav` : chaîne d'écoute sur un enregistrement.
+//! - `alfred --demo` / `--settings`.
+//! - `alfred --gallery` : galerie du design system des fenêtres.
+//! - `alfred --onboarding` : aperçu de l'accueil (maquettes, sans noyau).
 
 mod device;
 mod learn;
@@ -44,6 +44,13 @@ fn main() {
     if args.iter().any(|a| a == "--onboarding") {
         akastan_ui::welcome::run_preview();
         std::process::exit(0);
+    }
+    // Akastan.app devenue Alfred.app : LaunchAgents réécrits, ancienne app à la corbeille (pas pour un client d'essai)
+    if std::env::var_os("AKASTAN_CLIENT_DIR").is_none() {
+        std::thread::spawn(|| match akastan_ui::autostart::migrate_bundle() {
+            Ok(done) => done.into_iter().for_each(|d| tracing::info!("{d}")),
+            Err(e) => tracing::warn!(erreur = %e, "passage à Alfred.app incomplet"),
+        });
     }
     if arg(0) == Some("apprendre-alfred") {
         std::process::exit(learn_alfred());

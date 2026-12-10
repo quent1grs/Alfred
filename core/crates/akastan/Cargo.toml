@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+# le client s'appelle `alfred` ; le paquet garde son nom (dépendances, chemins de compilation inchangés)
+[[bin]]
+name = "alfred"
+path = "src/main.rs"
+
 [dependencies]
 serde_json = "1.0.154"
 akastan-core = { version = "0.2.0", path = "../akastan-core" }
@@ -19,16 +24,16 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "ma
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
-# empaquetage : `cargo install cargo-packager --locked` puis `cargo packager --release -p akastan`
+# empaquetage : `cargo install cargo-packager --locked` puis `cargo packager --release -p akastan` (donne Alfred.app)
 [package.metadata.packager]
-product-name = "Akastan"
+product-name = "Alfred"
 identifier = "fr.akastan.alfred"
 description = "Alfred, majordome numérique"
 category = "Productivity"
 formats = ["app", "dmg", "nsis", "appimage", "deb"]
 before-packaging-command = "cargo build --release -p akastan -p akastand"
 # le noyau est livré à côté du client (macOS, Linux) : installable depuis l'assistant sur un appareil toujours allumé
-binaries = [{ path = "akastan", main = true }, { path = "akastand" }]
+binaries = [{ path = "alfred", main = true }, { path = "akastand" }]
 icons = ["../../packaging/icons/Akastan.icns", "../../packaging/icons/icon-256.png", "../../packaging/icons/icon-32.png"]
 
 [package.metadata.packager.macos]

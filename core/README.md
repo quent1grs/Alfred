@@ -31,8 +31,8 @@ Pas de serveur web, pas de webview.
 
 | Commande | Effet |
 |---|---|
-| `cargo run -p akastan` | barre de menu et HUD ; assistant de démarrage au premier lancement (appairage automatique avec un noyau sur le même Mac) |
-| `akastan pair <code> [--core hôte:port] [--new surnom]` | appairage en ligne de commande |
+| `cargo run -p akastan --bin alfred` | barre de menu et HUD ; assistant de démarrage au premier lancement (appairage automatique avec un noyau sur le même Mac) |
+| `alfred pair <code> [--core hôte:port] [--new surnom]` | appairage en ligne de commande |
 | `akastan medic` | Alfred Medic dans le terminal (état et latences de chaque service) |
 | `akastan selftest voice fichier.wav` | chaîne d'écoute sur un enregistrement 16 kHz, sans micro |
 | `akastan --demo` / `--settings` | démonstration du HUD (cartes, carte réelle, recherche, compte à rebours, boutons ; sans liaison ni écoute) ; réglages ouverts au lancement |
@@ -43,7 +43,7 @@ Pas de serveur web, pas de webview.
 |---|---|
 | `cargo test --workspace` | tests |
 | `sh packaging/make-signing-cert.sh` | une seule fois : certificat local « Akastan » (signature de l'app) |
-| `cargo packager --release -p akastan` | `Akastan.app` / `.dmg` signés, noyau inclus (après `cargo install cargo-packager --locked`) |
+| `cargo packager --release -p akastan` | `Alfred.app` / `.dmg` signés, noyau inclus (après `cargo install cargo-packager --locked`) |
 
 Prérequis : Rust stable, `cmake` (whisper.cpp, Opus). Linux : paquets listés dans `.github/workflows/rust.yml`.
 Variables utiles : `AKASTAN_DATA` (dossier du noyau), `AKASTAN_VAULT=file` (coffre fichier chiffré, Linux sans
