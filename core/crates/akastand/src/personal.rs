@@ -107,6 +107,7 @@ impl Personal {
             e.refill_warm();
         }
         let _ = self.hud.send(HudCommand::SettingsChanged);
+        tracing::info!(%said, "réglage personnel changé");
         Ok((said, PersonalPart::of(&before)))
     }
 
@@ -124,7 +125,7 @@ impl Personal {
             if let Some(me) = me.upgrade()
                 && me.last.lock().unwrap().as_ref().is_some_and(|u| u.id == id)
             {
-                let _ = me.hud.send(HudCommand::Remove(SURFACE.into()));
+                let _ = me.hud.send(HudCommand::Ui(akastan_core::ui::UiMessage::Delete { surface_id: SURFACE.into() }));
             }
         });
         Ok(said)
@@ -139,8 +140,9 @@ impl Personal {
                 _ => None,
             }
         };
-        let _ = self.hud.send(HudCommand::Remove(SURFACE.into()));
+        let _ = self.hud.send(HudCommand::Ui(akastan_core::ui::UiMessage::Delete { surface_id: SURFACE.into() }));
         let before = before.ok_or("Plus rien à annuler : les 15 secondes sont passées.")?;
+        tracing::info!("réglage annulé");
         self.change(move |s| {
             before.apply(s);
             Ok("C'est annulé.".into())
