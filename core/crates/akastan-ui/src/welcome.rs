@@ -4,7 +4,7 @@
 //! 1 Bienvenue · 2 Compte · 3 Prénom · 4 Formule · 5 Micro · 6 Votre voix · 7 E-mails et agenda ·
 //! 8 Téléphone · 9 C'est prêt. Le modèle n'est pas demandé : l'administrateur du noyau le choisit.
 //!
-//! La bienvenue est une flaque (verre bleuté) où tombe une petite cascade (voir [`crate::water`]) : titre,
+//! La bienvenue est un fond nuit (voir [`welcome_backdrop`]) sous une carte de connexion en verre fumé : titre,
 //! connexion rapide (Google, Discord : seulement celles réglées sur le noyau), puis « Créer un compte » en orange.
 //!
 //! Dès l'écran de bienvenue, deux chemins : « Créer un compte » ouvre ce parcours ; « Se connecter » mène
@@ -113,14 +113,6 @@ pub struct Welcome {
     login: bool,
     /// Scène déformée par les vagues de l'ouverture (calculée en arrière-plan, libérée ensuite).
     /// Fond du parcours : le monde d'Alfred révélé par l'ouverture (gardé ensuite, ~1,5 Mo).
-    /// Eau de la bienvenue (Metal, fenêtre fille sous l'accueil) ; essayée une fois, à la première image.
-    #[cfg(target_os = "macos")]
-    water: std::rc::Rc<std::cell::RefCell<Option<crate::water_metal::WaterSurface>>>,
-    water_tried: bool,
-    /// Image fixe déjà rendue (« Réduire les animations ») : plus rien à dessiner ensuite.
-    water_still_done: bool,
-    /// Passages récents de la souris (position dans la fenêtre, instant) : fines ondulations sur l'eau.
-    trail: Vec<(f32, f32, Instant)>,
     name: Entity<InputState>,
     phone: Entity<InputState>,
     /// Adresse du serveur ou invitation ; « Serveur personnalisé » au lieu du serveur par défaut.
@@ -281,11 +273,6 @@ impl Welcome {
             shown: None,
             appeared: [Instant::now().checked_sub(Duration::from_secs(60)).unwrap_or_else(Instant::now); 5],
             focus,
-            #[cfg(target_os = "macos")]
-            water: Default::default(),
-            water_tried: false,
-            water_still_done: false,
-            trail: Vec::new(),
             mark: cx.new(|cx| StepWave::new("hero-wave", cx)),
             wave: cx.new(|cx| StepWave::new("step-wave", cx)),
             ambience: cx.new(|cx| Ambience::new(ambience as usize, cx)),
@@ -294,70 +281,6 @@ impl Welcome {
             handle: window.window_handle(),
             _mic_probe: None,
             _subs: subs,
-        }
-    }
-
-    /// Eau de la bienvenue : une image par image de GPUI tant que la bienvenue est visible ; cachée ailleurs et
-    /// pendant la sortie. « Réduire les animations » : une seule image fixe. Le travail AppKit et Metal se fait dans
-    /// une tâche du fil principal, hors du rendu : AppKit y rappelle GPUI (redimensionnement), ce qui serait refusé
-    /// pendant le rendu et figerait la fenêtre.
-    #[allow(unused_variables)]
-    fn draw_water(&mut self, scene_o: f32, exiting: bool, reduce: bool, (vw, vh): (f32, f32), window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        {
-            let show = scene_o > 0.01 && !exiting;
-            if !show && self.water.borrow().is_none() {
-                return;
-            }
-            if show && reduce && self.water_still_done {
-                return;
-            }
-            let t = self.opened.elapsed().as_secs_f32();
-            let mut u = crate::water_metal::Uniforms { time: t, drop: if self.intro_done && t > 6.0 { -1.0 } else { t }, still: if reduce { 1.0 } else { 0.0 }, ..Default::default() };
-            if let Some((x, y)) = self.pointer {
-                u.mouse = [x / vw.max(1.0), y / vh.max(1.0)];
-                u.mouse_on = 1.0;
-            }
-            for (k, (x, y, at)) in self.trail.iter().enumerate().take(8) {
-                let age = at.elapsed().as_secs_f32();
-                if age < 3.0 {
-                    u.trail[k] = [x / vw.max(1.0), y / vh.max(1.0), age, 1.0];
-                }
-            }
-            let parent = if show && self.water.borrow().is_none() && !self.water_tried {
-                self.water_tried = true;
-                crate::water_metal::WaterSurface::parent_of(window)
-            } else {
-                None
-            };
-            let water = self.water.clone();
-            cx.foreground_executor()
-                .spawn(async move {
-                    if let Some(parent) = parent {
-                        match crate::water_metal::WaterSurface::attach(parent) {
-                            Ok(w) => *water.borrow_mut() = Some(w),
-                            Err(e) => eprintln!("akastan : eau de la bienvenue indisponible : {e}"),
-                        }
-                    }
-                    if let Some(w) = water.borrow_mut().as_mut() {
-                        w.set_visible(show);
-                        if show {
-                            w.draw(u);
-                        }
-                    }
-                })
-                .detach();
-            if show {
-                if reduce {
-                    self.water_still_done = true;
-                } else {
-                    window.request_animation_frame();
-                }
-            }
-        }
-        #[cfg(not(target_os = "macos"))]
-        if scene_o > 0.01 && !exiting && !reduce {
-            window.request_animation_frame();
         }
     }
 
@@ -1278,7 +1201,25 @@ fn transport_default() -> &'static str {
     akastan_link::transport::DEFAULT_SERVER
 }
 
-/// Ouverture (goutte, impact, onde, entrée de la carte), rendue par l'eau : sa durée.
+/// Fond de la bienvenue : dégradé nuit fixe (bleu nuit vers indigo, halo doux au centre), dessiné en une fois par
+/// GPUI, sans rendu continu ni fichier. Point d'ancrage pour la boucle vidéo `welcome-loop.mp4` à venir : elle
+/// remplacera ce dégradé ici, sous la carte.
+fn welcome_backdrop() -> impl IntoElement {
+    div()
+        .absolute()
+        .inset_0()
+        .bg(linear_gradient(180.0, linear_color_stop(gpui_kit::rgb(0x0b1230), 0.0), linear_color_stop(gpui_kit::rgb(0x05070f), 1.0)))
+        // halo doux au centre : un point dont l'ombre très floue éclaire le milieu de l'écran
+        .child(div().absolute().inset_0().flex().items_center().justify_center().child(div().size(px(2.0)).shadow(vec![BoxShadow {
+            color: gpui_kit::rgba(0x3b4fa040).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(520.0),
+            spread_radius: px(260.0),
+            inset: false,
+        }])))
+}
+
+/// Entrée de la carte : sa durée.
 const INTRO: f32 = 2.6;
 
 /// Opacité du haut et du pied de l'écran, qui viennent après la carte.
@@ -1589,7 +1530,10 @@ impl Render for Welcome {
         let vw = f32::from(window.viewport_size().width);
         let vh = f32::from(window.viewport_size().height);
         let ambience = div().absolute().inset_0().opacity(vanish * (1.0 - scene_o)).child(self.ambience.clone());
-        self.draw_water(scene_o, exiting, reduce, (vw, vh), window, cx);
+        // l'entrée de la carte s'anime image par image, puis plus rien ne bouge (aucun rendu continu)
+        if scene_o > 0.01 && !self.intro_done && !reduce {
+            window.request_animation_frame();
+        }
 
         // ---------------------------------------------------------- accueil plein écran (écran 0)
         let scene = (scene_o > 0.01).then(|| {
@@ -1636,7 +1580,7 @@ impl Render for Welcome {
                 .flex_col()
                 .justify_center()
                 .child(v);
-            div().absolute().inset_0().flex().flex_col().opacity(scene_o).child(zone).child(titlebar).child(div().flex_1()).child(welcome_footer)
+            div().absolute().inset_0().flex().flex_col().opacity(scene_o).child(welcome_backdrop()).child(zone).child(titlebar).child(div().flex_1()).child(welcome_footer)
         });
 
         // ---------------------------------------------------------- étapes 1 à 9 : question à gauche, carte à droite
@@ -1863,16 +1807,6 @@ impl Render for Welcome {
             .on_mouse_move(cx.listener(|w, ev: &gpui_kit::MouseMoveEvent, _, cx| {
                 let (x, y) = (f32::from(ev.position.x), f32::from(ev.position.y));
                 w.pointer = Some((x, y));
-                // bienvenue : un passage toutes les 90 ms ou 40 px au plus, les 8 derniers
-                if w.index == 0 {
-                    let fresh = w.trail.last().is_none_or(|(px, py, at)| at.elapsed() > Duration::from_millis(90) || (px - x).hypot(py - y) > 40.0);
-                    if fresh {
-                        w.trail.push((x, y, Instant::now()));
-                        if w.trail.len() > 8 {
-                            w.trail.remove(0);
-                        }
-                    }
-                }
                 // sur les étapes, la carte suit la souris ; sur la bienvenue, l'eau se redessine déjà à chaque image
                 if w.index > 0 {
                     cx.notify();

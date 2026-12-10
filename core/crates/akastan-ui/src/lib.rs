@@ -26,8 +26,6 @@ mod live;
 pub mod voice_calib;
 pub mod mic_modes;
 pub(crate) mod enroll;
-#[cfg(target_os = "macos")]
-mod water_metal;
 mod ambience;
 mod companion;
 mod step_wave;
