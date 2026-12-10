@@ -364,6 +364,7 @@ impl Device {
         tokio::spawn(async move {
             if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                 apply_listening(&settings, &flags);
+                akastan_ui::services::Profile::sync_from(&settings.general);
             }
             refresh_map_key(&remote).await;
             let _ = remote.call(Request::VoiceId).await; // réponse appliquée à la réception

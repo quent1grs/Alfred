@@ -238,19 +238,8 @@ impl Wizard {
                         .child(button("pair", "Appairer", true).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
                             w.do_pair(cx);
                             cx.notify();
-                        })))
-                        .when(crate::autostart::bundled_core().is_some(), |d| {
-                            d.child(button("install-core", "Installer le noyau sur cet appareil", false).on_click(cx.listener(|w, _: &ClickEvent, _, cx| {
-                                // le noyau démarre, crée son code ; l'appareil s'appaire alors tout seul
-                                w.message = Some(match crate::autostart::install_core() {
-                                    Ok(m) => (format!("{m} Appairage automatique en cours…"), false),
-                                    Err(e) => (e, true),
-                                });
-                                cx.notify();
-                            })))
-                        }),
+                        }))),
                 )
-                .child(hint("Un seul appareil, toujours allumé ? Installez-y le noyau : Alfred y tournera en permanence."))
                 .into_any_element(),
             _ if !st.connected => col().child(text("Connexion au noyau…")).child(hint(&st.problem)).into_any_element(),
             1 => col()

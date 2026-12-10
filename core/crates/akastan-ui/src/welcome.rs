@@ -794,10 +794,7 @@ impl Welcome {
             cx.background_spawn(async move {
                 if let Ok(Response::Settings { settings, .. }) = remote.call(Request::Settings).await {
                     let mut s = *settings;
-                    let call = profile.call();
-                    if !call.is_empty() {
-                        s.general.user_name = call;
-                    }
+                    profile.write_to(&mut s.general);
                     if profile.phone_verified
                         && let Some(n) = &profile.phone
                     {

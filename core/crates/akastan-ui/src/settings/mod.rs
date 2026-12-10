@@ -94,11 +94,13 @@ enum Page {
     Medic,
     /// Comptes, invitations, connexion Google et Discord : administrateurs seulement.
     Admin,
+    /// Votre compte : adresse, connexion, mot de passe, déconnexion.
+    Account,
 }
 
 impl Page {
     /// Les pages du quotidien, visibles pour tout le monde.
-    const MAIN: [Page; 9] = [Page::General, Page::Voice, Page::Mail, Page::Phone, Page::Memory, Page::Reminders, Page::Privacy, Page::Admin, Page::Advanced];
+    const MAIN: [Page; 10] = [Page::Account, Page::General, Page::Voice, Page::Mail, Page::Phone, Page::Memory, Page::Reminders, Page::Privacy, Page::Admin, Page::Advanced];
 
     /// Pages techniques, rangées sous « Avancé » (montrées quand on y est, ou par la recherche).
     const ADVANCED: [Page; 8] = [Page::Home, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Medic, Page::Devices];
@@ -107,12 +109,17 @@ impl Page {
         Self::ADVANCED.contains(&self)
     }
 
+    /// Pages qui règlent le serveur : l'administrateur seulement (le noyau refuse de toute façon le reste).
+    fn allowed(self, admin: bool) -> bool {
+        admin || !matches!(self, Page::Admin | Page::Brain | Page::Models | Page::Mcp | Page::Home | Page::Medic)
+    }
+
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).
     fn from_key(k: &str) -> Option<Page> {
         Some(match k {
             "profil" => Page::General,
             // le compte Akastan n'existe pas encore : sa page est retirée, le profil la remplace
-            "compte" => Page::General,
+            "compte" => Page::Account,
             "emails" | "agenda" => Page::Mail,
             "avance" => Page::Advanced,
             "accueil" | "etat" => Page::Home,
@@ -149,6 +156,7 @@ impl Page {
             Page::Reminders => "Rappels, alarmes, veilles",
             Page::Privacy => "Confidentialité",
             Page::Admin => "Administration",
+            Page::Account => "Compte",
             Page::Models => "Modèles par besoin",
             Page::Map => "Connexions",
             Page::Devices => "Appareils et mises à jour",
@@ -170,6 +178,7 @@ impl Page {
             Page::Reminders => "⏰",
             Page::Privacy => "⛨",
             Page::Admin => "♛",
+            Page::Account => "◉",
             Page::Models => "◈",
             Page::Map => "◎",
             Page::Devices => "▭",
@@ -192,6 +201,7 @@ impl Page {
             Page::Reminders => c_warning(),
             Page::Privacy => rgb(0x64d2ff),
             Page::Admin => rgb(0xffd60a),
+            Page::Account => c_accent(),
             Page::Models => rgb(0xac8e68),
             Page::Map => c_accent(),
             Page::Devices => rgb(0x8e8e93),
@@ -217,12 +227,14 @@ impl Page {
             Page::Medic => "medic santé état latence diagnostic essai",
             Page::Privacy => "sensible cloud anonymiser notification appel délai",
             Page::Admin => "administration comptes famille invitation google discord connexion sso membre",
+            Page::Account => "compte adresse connexion mot de passe déconnexion se déconnecter",
         }
     }
 }
 
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
 
+mod account;
 mod admin;
 mod connectors;
 mod devices;
@@ -331,6 +343,11 @@ pub struct SettingsWindow {
     bank_waiting: Option<String>,
     /// Ce compte administre le noyau (réponse à la lecture de la connexion SSO).
     admin: bool,
+    /// Compte de l'appareil (page Compte) : `Some(None)` = appareil sans compte.
+    me: Option<Option<akastan_link::proto::AccountInfo>>,
+    /// Champs du changement de mot de passe (actuel, nouveau, confirmation), créés à la première visite.
+    pw: Option<[Entity<InputState>; 3]>,
+    pw_pending: bool,
     accounts_cache: Option<(Vec<akastan_link::proto::AccountInfo>, Vec<String>)>,
     sso_cfg: Option<akastan_link::proto::SsoConfigInfo>,
     /// Saisies de la page Administration (identifiants OAuth, invitation), envoyées par leur bouton.
@@ -395,11 +412,12 @@ impl SettingsWindow {
         let _ = outbox.send(Request::Settings);
         // administrateur ? (refus discret sinon : la page n'apparaît pas)
         let _ = outbox.send(Request::SsoConfig);
+        let _ = outbox.send(Request::Me);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher"));
         let sub = cx.subscribe_in(&search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let q = s.read(cx).value().to_lowercase();
-                if let Some(p) = Page::MAIN.into_iter().chain(Page::ADVANCED).find(|p| matches_query(*p, &q)) {
+                if let Some(p) = Page::MAIN.into_iter().chain(Page::ADVANCED).find(|p| p.allowed(this.admin) && matches_query(*p, &q)) {
                     this.page = p;
                 }
                 cx.notify();
@@ -446,6 +464,9 @@ impl SettingsWindow {
             bank_return: String::new(),
             bank_waiting: None,
             admin: false,
+            me: None,
+            pw: None,
+            pw_pending: false,
             accounts_cache: None,
             sso_cfg: None,
             admin_draft: HashMap::new(),
@@ -483,7 +504,7 @@ impl SettingsWindow {
         match r {
             Err(e) if e == "Réservé à l'administrateur." => {
                 self.admin = false;
-                if self.page == Page::Admin {
+                if !self.page.allowed(false) {
                     self.page = Page::General;
                 }
             }
@@ -501,12 +522,20 @@ impl SettingsWindow {
                 self.models_loading.remove(&id);
                 self.provider_models.insert(id, models);
             }
-            Ok(Response::Me { .. }) | Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
+            Ok(Response::Me { account }) => self.me = Some(account),
+            Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
+            Ok(Response::Done) if self.pw_pending => {
+                self.pw_pending = false;
+                self.toast = Some(("Mot de passe changé.".into(), false));
+            }
             Ok(Response::Done) | Ok(Response::PhoneSaved) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();
                 self.pending_secrets.clear();
                 self.pending_deletes.clear();
+                if self.profile.adopt(&settings.general) {
+                    self.profile.save();
+                }
                 self.settings = *settings;
                 self.secrets = secrets.into_iter().collect();
                 self.loaded = true;
@@ -569,7 +598,7 @@ impl SettingsWindow {
     /// Relit les réglages (Alfred a pu en changer) et va sur la page demandée.
     pub fn goto(&mut self, page: &str, focus: &str) {
         self.send(Request::Settings); // les champs reprendront les valeurs relues
-        if let Some(p) = Page::from_key(page) {
+        if let Some(p) = Page::from_key(page).filter(|p| p.allowed(self.admin)) {
             self.page = p;
         }
         self.focus = focus.to_string();
@@ -964,8 +993,10 @@ impl SettingsWindow {
             Page::Devices => "Appairage, appareils, mises à jour.",
             _ => "",
         };
+        let admin = self.admin;
         let cards: Vec<AnyElement> = Page::ADVANCED
             .into_iter()
+            .filter(|p| p.allowed(admin))
             .map(|p| {
                 ds::components::panel(ds::RADIUS_CARD, &P)
                     .id(SharedString::from(format!("adv-{}", p.title())))
@@ -1026,15 +1057,16 @@ impl Render for SettingsWindow {
             .border_r(px(ds::HAIRLINE))
             .border_color(P.line)
             .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
-            .children(Page::MAIN.into_iter().filter(|p| *p != Page::Admin || self.admin).filter(|p| matches_query(*p, &query) || (*p == Page::Advanced && !query.is_empty() && Page::ADVANCED.iter().any(|a| matches_query(*a, &query)))).flat_map(|p| {
+            .children(Page::MAIN.into_iter().filter(|p| p.allowed(self.admin)).filter(|p| matches_query(*p, &query) || (*p == Page::Advanced && !query.is_empty() && Page::ADVANCED.iter().any(|a| matches_query(*a, &query)))).flat_map(|p| {
                 let mut items = vec![self.nav_item(p, page, cx)];
                 // pages techniques : sous « Avancé », seulement quand on y est ou qu'une recherche les vise
                 if p == Page::Advanced && (page == Page::Advanced || page.is_advanced() || !query.is_empty()) {
-                    items.extend(Page::ADVANCED.into_iter().filter(|a| matches_query(*a, &query)).map(|a| div().pl(px(ds::S4)).child(self.nav_item(a, page, cx)).into_any_element()));
+                    items.extend(Page::ADVANCED.into_iter().filter(|a| a.allowed(self.admin) && matches_query(*a, &query)).map(|a| div().pl(px(ds::S4)).child(self.nav_item(a, page, cx)).into_any_element()));
                 }
                 items
             }));
 
+        let page = if page.allowed(self.admin) { page } else { Page::General };
         let groups = match page {
             Page::Mail => self.mail_page(cx),
             Page::Advanced => self.advanced_page(cx),
@@ -1053,8 +1085,9 @@ impl Render for SettingsWindow {
             Page::Devices => self.devices_page(window, cx),
             Page::Medic => self.medic_page(cx),
             Page::Admin => self.admin_page(window, cx),
+            Page::Account => self.account_page(window, cx),
         };
-        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home | Page::Advanced | Page::Admin) { groups } else { vec![loading("Connexion au noyau…")] };
+        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home | Page::Advanced | Page::Admin | Page::Account) { groups } else { vec![loading("Connexion au noyau…")] };
         // « ✓ Enregistré » quelques secondes après chaque modification
         let saved = self.saved_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         if saved && !self.saved_timer {

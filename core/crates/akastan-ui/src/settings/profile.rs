@@ -37,11 +37,8 @@ impl SettingsWindow {
         let commit: Commit = Rc::new(|this, v| {
             this.profile.name = v.trim().to_string();
             this.profile.save();
-            if this.profile.address == Some(Address::FirstName) {
-                let call = this.profile.call();
-                return this.edit(|s| s.general.user_name = call);
-            }
-            Ok(())
+            let p = this.profile.clone();
+            this.edit(|s| p.write_to(&mut s.general))
         });
         let name_field = self.input("p-name", &name, "Votre prénom", false, commit, window, cx);
         let current = self.profile.address;
@@ -49,10 +46,8 @@ impl SettingsWindow {
             chip(SharedString::from(format!("p-form-{a:?}")), a.label(), current == Some(a)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.profile.address = Some(a);
                 this.profile.save();
-                let call = this.profile.call();
-                if !call.is_empty() {
-                    let _ = this.edit(|s| s.general.user_name = call);
-                }
+                let p = this.profile.clone();
+                let _ = this.edit(|s| p.write_to(&mut s.general));
                 cx.notify();
             }))
         }));
@@ -62,7 +57,7 @@ impl SettingsWindow {
                 row("Prénom", "", div().w(px(260.0)).child(name_field)),
                 row("Comment dois-je m'adresser à vous ?", "", forms),
             ],
-            Some("Gardé sur ce Mac ; rien n'en part."),
+            Some("Gardé par votre serveur Alfred : vos autres appareils le retrouvent."),
         )]
     }
 }

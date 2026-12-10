@@ -117,6 +117,8 @@ pub enum Request {
     /// Inscription par e-mail et mot de passe (10 caractères au moins). L'adresse n'est pas vérifiée : le compte
     /// suit l'inscription ouverte, sinon il attend l'accord de l'administrateur.
     PasswordSignUp { email: String, password: Password },
+    /// Nouveau mot de passe du compte e-mail de l'appareil (l'actuel d'abord).
+    PasswordChange { current: Password, new: Password },
     /// Règle d'inscription : ouverte à tous, domaines d'entreprise admis sans accord.
     PutSignup { public_signup: bool, allowed_domains: Vec<String> },
     /// Nouveau code d'appairage (pour ajouter un appareil).

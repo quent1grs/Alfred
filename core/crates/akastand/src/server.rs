@@ -1,5 +1,6 @@
 //! Le noyau sert ses appareils : appairage, connexion, messages, requêtes des réglages.
 
+use akastan_core::secrets::is_server;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -81,6 +82,23 @@ impl Core {
         let h = Hub::start(&self.layout, profile).await?;
         hubs.insert(profile.to_string(), h.clone());
         Ok(h)
+    }
+
+    /// L'administrateur a changé la partie serveur sur `from` : elle part vers tous les autres profils,
+    /// qui la rechargent aussitôt s'ils tournent.
+    async fn sync_server(&self, from: &str) {
+        for p in self.layout.list().unwrap_or_default().into_iter().filter(|p| p.id != from) {
+            match copy_server(&self.layout, from, &p.id) {
+                Ok(true) => {
+                    let h = self.hubs.lock().await.get(&p.id).cloned();
+                    if let Some(h) = h {
+                        h.engine.handle(HudEvent::SettingsSaved).await;
+                    }
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!(profil = %p.id, erreur = %e, "réglages du serveur non propagés"),
+            }
+        }
     }
 
     /// Tous les profils tournent dès le démarrage : la surveillance n'attend pas qu'un appareil se connecte.
@@ -341,9 +359,9 @@ impl Core {
     fn new_profile(&self, nickname: &str) -> Result<String, String> {
         let nick: String = nickname.trim().chars().take(40).collect();
         let id = self.layout.create(if nick.is_empty() { "Membre" } else { &nick }).map(|p| p.id).map_err(|e| e.to_string())?;
-        // le modèle est l'affaire de l'administrateur : le nouveau membre part avec le sien
-        if let Err(e) = inherit_brain(&self.layout, &id) {
-            tracing::warn!(profil = %id, erreur = %e, "modèle de l'administrateur non repris");
+        // le serveur est l'affaire de l'administrateur : le nouveau membre part avec ses réglages et ses clés
+        if let Err(e) = copy_server(&self.layout, akastan_core::profiles::MAIN, &id) {
+            tracing::warn!(profil = %id, erreur = %e, "réglages du serveur non repris");
         }
         Ok(id)
     }
@@ -392,6 +410,7 @@ impl Core {
                 Ok((resp, relink)) => (Ok(resp), relink),
                 Err(e) => (Err(e), false),
             },
+            Request::PasswordChange { current, new } => (self.password_change(device, current.0, new.0).await.map(|_| Response::Done), false),
             Request::PasswordSignUp { email, password } => match self.password_sign_up(device, &email, password.0).await {
                 Ok((resp, relink)) => (Ok(resp), relink),
                 Err(e) => (Err(e), false),
@@ -508,6 +527,30 @@ impl Core {
         self.bind_account(device, outcome).await
     }
 
+    /// Changement de mot de passe : l'actuel est vérifié, avec les mêmes freins qu'à la connexion.
+    async fn password_change(&self, device: &Device, current: String, new: String) -> Result<(), String> {
+        let a = self.accounts.get(&device.account).filter(|a| a.status == ACTIVE).ok_or("Connectez-vous d'abord à votre compte.")?;
+        if a.provider != crate::accounts::EMAIL {
+            return Err("Ce compte se connecte avec Google ou Discord : pas de mot de passe Akastan.".into());
+        }
+        let now = std::time::Instant::now();
+        let key = format!("mail:{}", a.email);
+        if let Err(wait) = self.throttle.check(&key, now) {
+            return Err(format!("Trop d'essais : réessayez dans {} min.", wait.as_secs().div_ceil(60)));
+        }
+        let hash = Some(a.password_hash.clone());
+        let ok = tokio::task::spawn_blocking(move || crate::accounts::verify_password(&current, hash.as_deref())).await.unwrap_or(false);
+        if !ok {
+            self.throttle.fail(&key, now);
+            return Err("Mot de passe actuel incorrect.".into());
+        }
+        self.throttle.ok(&key);
+        let hash = tokio::task::spawn_blocking(move || crate::accounts::hash_password(&new)).await.map_err(|e| e.to_string())??;
+        self.accounts.set_password(&a.id, hash)?;
+        tracing::info!(appareil = %device.name, "mot de passe du compte changé");
+        Ok(())
+    }
+
     /// Inscription par e-mail et mot de passe (5 au plus par appareil et par quart d'heure).
     async fn password_sign_up(&self, device: &Device, email: &str, password: String) -> Result<(Response, bool), String> {
         let now = std::time::Instant::now();
@@ -546,11 +589,28 @@ impl Core {
     async fn request(&self, hub: &Arc<Hub>, device: &Device, req: Request) -> Result<Response, String> {
         let e = &hub.engine;
         let err = |x: &dyn std::fmt::Display| x.to_string();
+        let admin = self.is_admin(device);
+        if !admin && server_only(&req) {
+            return Err("Réservé à l'administrateur.".into());
+        }
         Ok(match req {
             Request::VoiceId => Response::VoiceId { id: e.vault.get(akastan_core::secrets::names::VOICE_ID).map(|k| k.expose().to_string()) },
             Request::MapKey => Response::MapKey { key: e.vault.get(akastan_core::secrets::names::MAPTILER_KEY).map(|k| k.expose().to_string()) },
-            Request::Settings => Response::Settings { settings: Box::new(e.settings.read().await.clone()), secrets: e.vault.names() },
-            Request::PutSettings { settings } => {
+            Request::Settings => {
+                let s = e.settings.read().await;
+                // un membre ne voit ni la partie serveur des réglages, ni le nom des clés du serveur
+                let (settings, secrets) = if admin { (s.clone(), e.vault.names()) } else { (s.for_member(), e.vault.names().into_iter().filter(|n| !is_server(n)).collect()) };
+                Response::Settings { settings: Box::new(settings), secrets }
+            }
+            Request::PutSettings { mut settings } => {
+                let server_changed = {
+                    let cur = e.settings.read().await;
+                    if !admin {
+                        // la partie serveur d'un membre reste celle du noyau, quoi qu'il envoie
+                        settings.adopt_server(&cur);
+                    }
+                    !settings.same_server(&cur)
+                };
                 settings.validate().map_err(|x| err(&x))?;
                 // un serveur MCP renommé (même adresse) garde sa clé et ses jetons
                 let old = e.settings.read().await.mcp.clone();
@@ -570,16 +630,25 @@ impl Core {
                     tracing::warn!(erreur = %x, "surnom du profil");
                 }
                 e.handle(HudEvent::SettingsSaved).await;
+                if server_changed {
+                    self.sync_server(&e.profile).await;
+                }
                 Response::Done
             }
             Request::SetSecret { name, value } => {
                 validate_secret_name(&name)?;
                 e.vault.set(&name, value.trim()).map_err(|x| err(&x))?;
+                if is_server(&name) {
+                    self.sync_server(&e.profile).await;
+                }
                 Response::Done
             }
             Request::DeleteSecret { name } => {
                 validate_secret_name(&name)?;
                 e.vault.delete(&name).map_err(|x| err(&x))?;
+                if is_server(&name) {
+                    self.sync_server(&e.profile).await;
+                }
                 Response::Done
             }
             Request::DeleteSecretPrefix { prefix } => {
@@ -587,6 +656,7 @@ impl Core {
                     return Err("préfixe refusé".into());
                 }
                 e.vault.delete_prefix(&prefix).map_err(|x| err(&x))?;
+                self.sync_server(&e.profile).await;
                 Response::Done
             }
             Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))?, blocks: e.blocks.list().await.map_err(|x| err(&x))?, people: akastan_core::people::list(&e.db, 40).await.map_err(|x| err(&x))?, rules: e.memory.rules().await.map_err(|x| err(&x))?, autonomy: akastan_core::autonomy::list(&e.db).await.map_err(|x| err(&x))? },
@@ -633,7 +703,7 @@ impl Core {
                 Response::Done
             }
             // traitées par `account_request` avant d'arriver ici
-            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } | Request::PutSignup { .. } | Request::PasswordSignIn { .. } | Request::PasswordSignUp { .. } => return Err("requête de compte inattendue".into()),
+            Request::Me | Request::SsoProviders | Request::SsoStart { .. } | Request::SsoFinish { .. } | Request::SignOut | Request::Accounts | Request::Invite { .. } | Request::Uninvite { .. } | Request::AccountUpdate { .. } | Request::AccountRemove { .. } | Request::SsoConfig | Request::PutSsoConfig { .. } | Request::PutSignup { .. } | Request::PasswordSignIn { .. } | Request::PasswordSignUp { .. } | Request::PasswordChange { .. } => return Err("requête de compte inattendue".into()),
             Request::PairCode => {
                 let (code, invitation) = self.new_pairing();
                 Response::PairCode { code, invitation, expires_in_secs: 600 }
@@ -658,6 +728,7 @@ impl Core {
                 validate_secret_name(&akastan_brain::mcp_auth::key_name(&name))?;
                 let auth = akastan_brain::mcp_auth::try_key(&url, &key).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::key_name(&name), key.trim()).map_err(|x| err(&x))?;
+                self.sync_server(&e.profile).await;
                 e.mcp.forget(&name).await;
                 let en = e.clone();
                 tokio::spawn(async move { en.mcp_changed().await });
@@ -673,6 +744,7 @@ impl Core {
                 let flow = e.mcp.take_flow(&state).await.filter(|f| f.server == name).ok_or("connexion expirée ou inconnue : recommencez")?;
                 let tokens = akastan_brain::mcp_auth::finish(&flow, &code, iss.as_deref()).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::oauth_name(&name), &serde_json::to_string(&tokens).map_err(|x| err(&x))?).map_err(|x| err(&x))?;
+                self.sync_server(&e.profile).await;
                 e.mcp.forget(&name).await;
                 let en = e.clone();
                 tokio::spawn(async move { en.mcp_changed().await });
@@ -694,6 +766,7 @@ impl Core {
                     validate_secret_name(&n)?;
                     let _ = e.vault.delete(&n);
                 }
+                self.sync_server(&e.profile).await;
                 e.mcp.forget(&name).await;
                 Response::Done
             }
@@ -923,28 +996,72 @@ impl Core {
     }
 }
 
-fn inherit_brain(layout: &Layout, id: &str) -> Result<(), String> {
-    use akastan_core::profiles::MAIN;
-    use akastan_core::secrets::{Vault, provider_key};
+/// Requêtes réservées à l'administrateur : elles règlent ou révèlent le serveur.
+fn server_only(req: &Request) -> bool {
+    match req {
+        Request::MapKey | Request::ProviderModels { .. } | Request::RestartCore | Request::DeleteSecretPrefix { .. } => true,
+        Request::McpDetect { .. } | Request::McpSetKey { .. } | Request::McpOauthStart { .. } | Request::McpOauthFinish { .. } | Request::McpTools { .. } | Request::McpSignOut { .. } => true,
+        Request::SetSecret { name, .. } | Request::DeleteSecret { name } => is_server(name),
+        _ => false,
+    }
+}
+
+/// Partie serveur (réglages et clés) de `from` recopiée sur `to` ; vrai si `to` a changé.
+pub(crate) fn copy_server(layout: &Layout, from: &str, to: &str) -> Result<bool, String> {
+    use akastan_core::secrets::Vault;
     use akastan_core::settings::Settings;
-    let main = Settings::load(&layout.settings_path(MAIN)).map_err(|e| e.to_string())?;
-    let path = layout.settings_path(id);
-    let mut s = Settings::load(&path).map_err(|e| e.to_string())?;
-    s.providers = main.providers.clone();
-    s.brain = main.brain.clone();
-    s.save(&path).map_err(|e| e.to_string())?;
-    let (from, to) = (Vault::for_profile(layout, MAIN).map_err(|e| e.to_string())?, Vault::for_profile(layout, id).map_err(|e| e.to_string())?);
-    for p in &main.providers {
-        let k = provider_key(&p.id);
-        if let Some(v) = from.get(&k) {
-            to.set(&k, v.expose()).map_err(|e| e.to_string())?;
+    let src = Settings::load(&layout.settings_path(from)).map_err(|e| e.to_string())?;
+    let path = layout.settings_path(to);
+    let mut dst = Settings::load(&path).map_err(|e| e.to_string())?;
+    let mut changed = !dst.same_server(&src);
+    if changed {
+        dst.adopt_server(&src);
+        dst.save(&path).map_err(|e| e.to_string())?;
+    }
+    let (a, b) = (Vault::for_profile(layout, from).map_err(|e| e.to_string())?, Vault::for_profile(layout, to).map_err(|e| e.to_string())?);
+    for k in a.names().into_iter().filter(|k| is_server(k)) {
+        if let Some(v) = a.get(&k)
+            && b.get(&k).is_none_or(|old| old.expose() != v.expose())
+        {
+            b.set(&k, v.expose()).map_err(|e| e.to_string())?;
+            changed = true;
         }
     }
-    Ok(())
+    // une clé retirée chez l'administrateur l'est partout
+    for k in b.names().into_iter().filter(|k| is_server(k) && a.get(k).is_none()) {
+        b.delete(&k).map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn members_cannot_touch_the_server() {
+        use akastan_link::proto::Request;
+        let server = [
+            Request::MapKey,
+            Request::RestartCore,
+            Request::SetSecret { name: "provider:anthropic".into(), value: "x".into() },
+            Request::DeleteSecret { name: akastan_core::secrets::names::OVH_API_APP_SECRET.into() },
+            Request::DeleteSecretPrefix { prefix: "mcp:notion:".into() },
+            Request::McpSignOut { name: "notion".into() },
+        ];
+        for r in &server {
+            assert!(super::server_only(r), "{r:?}");
+        }
+        let personal = [
+            Request::Settings,
+            Request::SetSecret { name: akastan_core::secrets::names::GOOGLE_OAUTH.into(), value: "x".into() },
+            Request::DeleteSecret { name: "site:impots.gouv.fr:password".into() },
+            Request::Reminders,
+        ];
+        for r in &personal {
+            assert!(!super::server_only(r), "{r:?}");
+        }
+    }
+
     #[test]
     fn lobby_gate_caps_presence_and_arrivals() {
         let g = super::LobbyGate::default();

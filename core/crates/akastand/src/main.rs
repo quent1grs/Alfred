@@ -91,6 +91,7 @@ fn main() {
         (Some("selftest"), _) => std::process::exit(selftest()),
         (Some("migrate"), _) => std::process::exit(migrate(&layout.settings_path(MAIN), args.get(1).map(PathBuf::from))),
         (Some("pair"), _) => std::process::exit(pair(&layout)),
+        (Some("admin"), Some("promote")) => std::process::exit(promote(&layout, args.get(2).map(String::as_str))),
         (Some("devices"), _) => std::process::exit(list_devices(&layout)),
         (Some("banque-cle"), Some(file)) => std::process::exit(bank::key(&layout, file, args.get(2).map(String::as_str))),
         (Some("banque-relier"), Some(name)) => std::process::exit(bank::link(&layout, name, args.get(2).map(String::as_str).unwrap_or("FR"))),
@@ -310,6 +311,33 @@ fn reexec() {
 }
 
 /// `akastand pair` : nouveau code d'appairage.
+/// `akastand admin promote <e-mail>` : rend la main à un administrateur sur un serveur sans écran.
+fn promote(layout: &Layout, email: Option<&str>) -> i32 {
+    let Some(email) = email.filter(|e| e.contains('@')) else {
+        eprintln!("usage : akastand admin promote <e-mail>");
+        return 2;
+    };
+    let accounts = accounts::Accounts::new(&layout.core_dir());
+    let r = accounts.promote(email, |nick| {
+        let id = layout.create(nick).map(|p| p.id).map_err(|e| e.to_string())?;
+        if let Err(e) = server::copy_server(layout, MAIN, &id) {
+            eprintln!("réglages du serveur non repris : {e}");
+        }
+        Ok(id)
+    });
+    match r {
+        Ok(a) => {
+            println!("{} est administrateur (compte {}, profil {}).", a.email, a.provider, a.profile);
+            println!("Ses appareils le verront à leur prochaine liaison.");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
 fn pair(layout: &Layout) -> i32 {
     let dir = layout.core_dir();
     let id = match akastan_link::Identity::load_or_create(&dir, "core") {

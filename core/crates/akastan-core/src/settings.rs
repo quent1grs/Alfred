@@ -336,6 +336,11 @@ impl Default for Settings {
 #[serde(default)]
 pub struct General {
     pub user_name: String,
+    /// Prénom, formule (« monsieur », « madame », « prenom ») et ambiance (0 à 3) : choisis à l'accueil,
+    /// gardés ici pour que chaque appareil de la personne les retrouve.
+    pub first_name: String,
+    pub address_form: String,
+    pub ambience: u8,
     pub timezone: String,
     /// Ville pour la météo (seule la ville est envoyée à Open-Meteo).
     pub home_city: String,
@@ -359,6 +364,9 @@ impl Default for General {
     fn default() -> Self {
         Self {
             user_name: "Monsieur".into(),
+            first_name: String::new(),
+            address_form: String::new(),
+            ambience: 0,
             timezone: "Europe/Paris".into(),
             home_city: String::new(),
             home_address: String::new(),
@@ -730,6 +738,40 @@ impl Default for Hud {
 }
 
 impl Settings {
+    /// Reprend de `from` tout ce qui appartient au serveur (l'administrateur le règle, les membres non) :
+    /// modèles et fournisseurs, serveurs MCP, cartes, recherche, ligne téléphonique,
+    /// mise à jour et veille. Le reste (prénom, voix, e-mails, numéro, rappels…) est personnel.
+    pub fn adopt_server(&mut self, from: &Settings) {
+        self.brain = from.brain.clone();
+        self.providers = from.providers.clone();
+        self.mcp = from.mcp.clone();
+        self.maps = from.maps.clone();
+        self.search = from.search.clone();
+        self.general.update_url = from.general.update_url.clone();
+        self.general.keep_awake_on_ac = from.general.keep_awake_on_ac;
+        let (p, f) = (&mut self.phone, &from.phone);
+        p.ovh_login = f.ovh_login.clone();
+        p.ovh_domain = f.ovh_domain.clone();
+        p.ovh_proxy = f.ovh_proxy.clone();
+        p.ovh_number = f.ovh_number.clone();
+        p.sms_service = f.sms_service.clone();
+        p.max_minutes = f.max_minutes;
+    }
+
+    /// Mêmes réglages du serveur que `other` ?
+    pub fn same_server(&self, other: &Settings) -> bool {
+        let mut a = self.clone();
+        a.adopt_server(other);
+        a == *self
+    }
+
+    /// Copie montrée à un membre : la partie serveur remise aux valeurs par défaut (rien de l'administrateur ne sort).
+    pub fn for_member(&self) -> Settings {
+        let mut s = self.clone();
+        s.adopt_server(&Settings::default());
+        s
+    }
+
     /// Dossier de configuration du système pour Akastan.
     pub fn config_dir() -> Result<PathBuf> {
         directories::ProjectDirs::from("fr", "Akastan", "Akastan")
@@ -979,6 +1021,32 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_part_is_split_from_personal_part() {
+        let mut admin = Settings::default();
+        admin.brain.voice_provider = "anthropic".into();
+        admin.phone.ovh_login = "ligne-boite".into();
+        admin.phone.mobile_to = "+33600000001".into();
+        admin.general.user_name = "Admin".into();
+        let mut member = Settings::default();
+        member.general.user_name = "Ana".into();
+        member.phone.mobile_to = "+33600000002".into();
+        member.brain.voice_provider = "pirate".into();
+        assert!(!member.same_server(&admin));
+        member.adopt_server(&admin);
+        // la partie serveur vient de l'administrateur, le personnel reste
+        assert_eq!(member.brain.voice_provider, "anthropic");
+        assert_eq!(member.phone.ovh_login, "ligne-boite");
+        assert_eq!(member.general.user_name, "Ana");
+        assert_eq!(member.phone.mobile_to, "+33600000002");
+        assert!(member.same_server(&admin));
+        // vue d'un membre : rien de la partie serveur
+        let seen = admin.for_member();
+        assert_eq!(seen.phone.ovh_login, "");
+        assert_eq!(seen.brain, Settings::default().brain);
+        assert_eq!(seen.general.user_name, "Admin");
+    }
 
     #[test]
     fn defaults_are_valid_and_roundtrip() {

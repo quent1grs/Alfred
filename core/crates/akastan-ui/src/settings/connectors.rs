@@ -8,7 +8,9 @@ impl SettingsWindow {
             self.fetch(Request::Medic);
         }
         let mut cards = Vec::new();
-        for (id, title, glyph, tint, purpose, medic, _) in SERVICES {
+        // Internet, cartes et PetKit servent tout le serveur : réglés par l'administrateur
+        let admin = self.admin;
+        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| admin || !matches!(s.0, "internet" | "cartes" | "petkit")) {
             let st = self.service_state(medic, self.service_configured(id));
             let info = self.service_info(id);
             cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
@@ -19,10 +21,10 @@ impl SettingsWindow {
             div()
                 .flex()
                 .justify_end()
-                .child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .when(admin, |d| d.child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.page = Page::Mcp;
                     cx.notify();
-                })))
+                }))))
                 .into_any_element(),
         );
         out

@@ -37,6 +37,18 @@ impl Address {
         }
     }
 
+    pub fn key(self) -> &'static str {
+        match self {
+            Address::Monsieur => "monsieur",
+            Address::Madame => "madame",
+            Address::FirstName => "prenom",
+        }
+    }
+
+    pub fn from_key(k: &str) -> Option<Address> {
+        Address::ALL.into_iter().find(|a| a.key() == k)
+    }
+
     /// Ce qu'Alfred dira : « Monsieur », « Madame » ou le prénom.
     pub fn call(self, name: &str) -> String {
         match self {
@@ -119,6 +131,40 @@ impl Profile {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = std::fs::rename(&tmp, &p);
+        }
+    }
+
+    /// Prénom, formule et ambiance gardés par le noyau : ils priment (vrai si le profil local a changé).
+    pub fn adopt(&mut self, g: &akastan_core::settings::General) -> bool {
+        let before = (self.name.clone(), self.address, self.ambience);
+        if !g.first_name.trim().is_empty() {
+            self.name = g.first_name.trim().to_string();
+        }
+        if let Some(a) = Address::from_key(&g.address_form) {
+            self.address = Some(a);
+        }
+        if !g.first_name.is_empty() || !g.address_form.is_empty() {
+            self.ambience = g.ambience.min(3);
+        }
+        before != (self.name.clone(), self.address, self.ambience)
+    }
+
+    /// Le profil local vers les réglages du noyau.
+    pub fn write_to(&self, g: &mut akastan_core::settings::General) {
+        g.first_name = self.name.clone();
+        g.address_form = self.address.map(|a| a.key().to_string()).unwrap_or_default();
+        g.ambience = self.ambience;
+        let call = self.call();
+        if !call.is_empty() {
+            g.user_name = call;
+        }
+    }
+
+    /// Reprend ce que le noyau sait (au branchement d'un appareil) et l'enregistre s'il y a du neuf.
+    pub fn sync_from(g: &akastan_core::settings::General) {
+        let mut p = Self::load();
+        if p.adopt(g) {
+            p.save();
         }
     }
 

@@ -440,6 +440,18 @@ impl Accounts {
         })
     }
 
+    /// Secours d'un serveur sans écran (`akastand admin promote`) : le compte de cette adresse
+    /// devient administrateur actif, avec un profil s'il n'en avait pas.
+    pub fn promote(&self, email: &str, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Account, String> {
+        let email = email.trim().to_lowercase();
+        let ids: Vec<String> = self.list().into_iter().filter(|a| a.email == email).map(|a| a.id).collect();
+        match ids.as_slice() {
+            [] => Err(format!("aucun compte pour {email} : connectez-vous d'abord une fois avec cette adresse")),
+            [id] => self.update(id, Some(ADMIN), Some(true), new_profile),
+            _ => Err(format!("plusieurs comptes pour {email} (Google, Discord, mot de passe) : réglez-le depuis Administration")),
+        }
+    }
+
     /// Retire un compte (son profil et ses données restent sur le noyau).
     pub fn remove(&self, id: &str) -> Result<(), String> {
         self.edit(|b| {
@@ -465,6 +477,15 @@ impl Accounts {
     }
 
     /// Empreinte du mot de passe d'un compte e-mail (rien s'il n'existe pas).
+    /// Nouvelle empreinte du mot de passe d'un compte e-mail.
+    pub fn set_password(&self, id: &str, hash: String) -> Result<(), String> {
+        self.edit(|b| {
+            let a = b.accounts.iter_mut().find(|a| a.id == id && a.provider == EMAIL).ok_or("ce compte ne se connecte pas par mot de passe")?;
+            a.password_hash = hash;
+            Ok(())
+        })
+    }
+
     pub fn password_hash_of(&self, email: &str) -> Option<String> {
         let e = norm(email);
         self.book().accounts.into_iter().find(|a| a.provider == EMAIL && a.subject == e).map(|a| a.password_hash).filter(|h| !h.is_empty())
@@ -553,6 +574,11 @@ mod tests {
         // l'unique administrateur ne peut pas se suspendre
         assert!(acc.update(&admin.id, None, Some(false), &mut mk).is_err());
         assert!(acc.remove(&admin.id).is_err());
+        assert!(acc.update(&admin.id, Some(MEMBER), None, &mut mk).is_err(), "ni se rétrograder");
+        // un administrateur suspendu ne compte pas : le dernier actif reste protégé
+        let b_admin = acc.update(&b.id, Some(ADMIN), None, &mut mk).unwrap();
+        acc.update(&b_admin.id, None, Some(false), &mut mk).unwrap();
+        assert!(acc.update(&admin.id, Some(MEMBER), None, &mut mk).is_err());
         // accepter un compte en attente lui crée un profil
         let waiting = acc.list().into_iter().find(|a| a.status == PENDING).unwrap();
         let ok = acc.update(&waiting.id, None, Some(true), &mut mk).unwrap();
@@ -568,6 +594,14 @@ mod tests {
         c.public_signup = true;
         std::fs::write(dir.join("sso.json"), serde_json::to_vec(&c).unwrap()).unwrap();
         assert!(matches!(acc.sign_in(&who("5", "d@x.fr", true), &mut mk).unwrap(), Outcome::Active(_)));
+        // secours sans écran : un membre devient administrateur actif
+        let d = acc.promote(" D@x.fr ", &mut mk).unwrap();
+        assert!(d.is_admin());
+        assert!(acc.promote("inconnu@x.fr", &mut mk).is_err());
+        // une adresse à deux comptes : pas de choix à l'aveugle
+        assert!(acc.promote("b@x.fr", &mut mk).is_err());
+        // deux administrateurs actifs : l'un peut redevenir membre
+        acc.update(&d.id, Some(MEMBER), None, &mut mk).unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

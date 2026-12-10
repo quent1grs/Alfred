@@ -42,6 +42,15 @@ impl Drop for Secret {
     }
 }
 
+/// Secret du serveur : réglé par l'administrateur, jamais montré ni modifiable par un membre.
+/// Les autres (boîtes, agenda, banque, GitHub, sites, voix) appartiennent à chaque personne.
+pub fn is_server(name: &str) -> bool {
+    use names::*;
+    name.starts_with("provider:")
+        || name.starts_with("mcp:")
+        || [ELEVENLABS_API_KEY, OVH_SIP_PASSWORD, OVH_API_APP_KEY, OVH_API_APP_SECRET, OVH_API_CONSUMER_KEY, BRAVE_API_KEY, STAAN_API_KEY, NAVITIA_API_KEY, MAPTILER_KEY, CLAUDE_TOKEN, PETKIT_EMAIL, PETKIT_PASSWORD].contains(&name)
+}
+
 impl fmt::Debug for Secret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(if self.0.is_empty() { "Secret(vide)" } else { "Secret(…)" })
@@ -379,6 +388,16 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_secrets_are_told_apart() {
+        for n in ["provider:anthropic", "mcp:notion:token", names::MAPTILER_KEY, names::OVH_API_APP_SECRET, names::BRAVE_API_KEY] {
+            assert!(is_server(n), "{n}");
+        }
+        for n in [names::GOOGLE_OAUTH, names::GMAIL_APP_PASSWORD, names::GITHUB_TOKEN, names::VOICE_ID, "site:impots.gouv.fr:password"] {
+            assert!(!is_server(n), "{n}");
+        }
+    }
 
     #[test]
     fn file_vault_roundtrip_and_wrong_key() {
