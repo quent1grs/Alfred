@@ -847,7 +847,9 @@ impl Welcome {
                 let ink = gpui_kit::rgb(0xededf0);
                 let st = self.link();
                 let (google, discord) = self.sso.unwrap_or((false, false));
-                let ready = st.connected || self.backend.is_none();
+                // appareil déjà relié : la carte reste en place pendant que la liaison se rouvre (après une connexion,
+                // elle se rouvre sur le compte) ; « Rejoindre le serveur » seulement pour un appareil pas encore relié
+                let ready = st.connected || st.paired || self.backend.is_none();
                 let create = self.create_mode;
                 // bouton de verre sombre, pleine largeur, icône à gauche
                 let glass_button = |id: &'static str, label: &'static str, icon: Brand, running: bool| {
