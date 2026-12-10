@@ -732,7 +732,15 @@ impl Core {
             }
             Request::PhoneSendCode { number } => {
                 let n: String = number.chars().filter(|c| c.is_ascii_digit() || *c == '+').collect();
-                let sms = self.ovh_sms()?;
+                // pas encore de compte SMS : le numéro est retenu sans vérification (code OTP à venir)
+                let Ok(sms) = self.ovh_sms() else {
+                    if !crate::sms::french_mobile(&n) {
+                        return Err("Ce numéro ne ressemble pas à un portable (06 ou 07).".into());
+                    }
+                    e.edit_settings(|s| s.phone.mobile_to = n.clone()).await?;
+                    tracing::info!(appareil = %device.name, "numéro de portable enregistré sans vérification (pas de compte SMS)");
+                    return Ok(Response::PhoneSaved);
+                };
                 let code = self.codes.issue(&device.id, &n, std::time::Instant::now())?;
                 tracing::info!(appareil = %device.name, "code de vérification du numéro envoyé par SMS");
                 sms.send(&n, &format!("Alfred : votre code de vérification est {code}. Il expire dans 10 minutes.")).await?;

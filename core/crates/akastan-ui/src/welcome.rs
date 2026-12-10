@@ -602,7 +602,12 @@ impl Welcome {
     fn send_code(&mut self, n: String, cx: &mut Context<Self>) {
         let f = self.services.phone.send_code(n.clone());
         self.run("sms", f, cx, move |w, r, window, cx| match r {
-            Ok(()) => {
+            Ok(false) => {
+                w.profile.phone = Some(n);
+                w.profile.phone_verified = true;
+                w.message = Some(("✓ Numéro enregistré.".into(), false));
+            }
+            Ok(true) => {
                 w.code_for = Some(n);
                 w.message = Some(("Code envoyé par SMS. Il est valable 10 minutes.".into(), false));
                 w.code.read(cx).focus_handle(cx).focus(window, cx);
@@ -1188,7 +1193,7 @@ impl Welcome {
                             }
                         }))))
                     })
-                    .child(caption(if verified { "✓ Numéro vérifié." } else { "Je vous envoie un code par SMS pour vérifier que ce numéro est bien le vôtre." }, p))
+                    .child(caption(if verified { "✓ Numéro enregistré." } else { "Le numéro de votre portable, pour les urgences. Un code par SMS le vérifie si le serveur en envoie." }, p))
                     .when(verified, |c| {
                         c.child(div().flex().child(later_link("phone-try", "M'appeler pour essayer", p).on_click(cx.listener(|w, _: &ClickEvent, _, cx| w.try_call(cx)))))
                     })
@@ -1242,7 +1247,7 @@ impl Welcome {
                 } else if n.is_some() && self.code_for == n {
                     ("Vérifier le code", true)
                 } else {
-                    ("Recevoir un code par SMS", n.is_some())
+                    ("Valider le numéro", n.is_some())
                 }
             }
             Screen::Ready => ("Découvrir Alfred", true),

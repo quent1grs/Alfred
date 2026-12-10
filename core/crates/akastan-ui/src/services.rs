@@ -183,7 +183,8 @@ pub trait MailAccounts: Send + Sync {
 
 /// Téléphone : code reçu par SMS pour vérifier le numéro, puis appel d'essai facultatif.
 pub trait Telephony: Send + Sync {
-    fn send_code(&self, number: String) -> Pending<()>;
+    /// `true` : code envoyé ; `false` : numéro enregistré sans code (le serveur n'envoie pas de SMS).
+    fn send_code(&self, number: String) -> Pending<bool>;
     fn verify_code(&self, number: String, code: String) -> Pending<()>;
     fn test_call(&self, number: String) -> Pending<()>;
 }
@@ -252,8 +253,8 @@ impl MailAccounts for Mock {
 }
 
 impl Telephony for Mock {
-    fn send_code(&self, number: String) -> Pending<()> {
-        later(1200, move || if number.len() >= 12 { Ok(()) } else { Err("Ce numéro semble incomplet.".into()) })
+    fn send_code(&self, number: String) -> Pending<bool> {
+        later(1200, move || if number.len() >= 12 { Ok(true) } else { Err("Ce numéro semble incomplet.".into()) })
     }
     fn verify_code(&self, _number: String, code: String) -> Pending<()> {
         later(600, move || if code.trim() == "123456" { Ok(()) } else { Err("Code incorrect (maquette : 123456).".into()) })

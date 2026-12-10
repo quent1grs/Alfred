@@ -84,11 +84,12 @@ impl MailAccounts for Live {
 }
 
 impl Telephony for Live {
-    fn send_code(&self, number: String) -> Pending<()> {
+    fn send_code(&self, number: String) -> Pending<bool> {
         let r = self.remote.clone();
         on_runtime(async move {
             match r.call(Request::PhoneSendCode { number }).await? {
-                Response::Done => Ok(()),
+                Response::Done => Ok(true),
+                Response::PhoneSaved => Ok(false),
                 _ => Err("Réponse inattendue du noyau.".into()),
             }
         })

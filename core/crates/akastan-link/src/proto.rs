@@ -213,6 +213,8 @@ pub enum ToClient {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Response {
+    /// Numéro enregistré sans code (le serveur n'envoie pas de SMS) : à vérifier plus tard.
+    PhoneSaved,
     SsoProviders { google: bool, discord: bool },
     SsoUrl { url: String, state: String },
     /// Connexion faite. `status` « en_attente » : l'appareil attend l'accord de l'administrateur. `relink` : la

@@ -502,7 +502,7 @@ impl SettingsWindow {
                 self.provider_models.insert(id, models);
             }
             Ok(Response::Me { .. }) | Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
-            Ok(Response::Done) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
+            Ok(Response::Done) | Ok(Response::PhoneSaved) | Ok(Response::MapKey { .. }) | Ok(Response::VoiceId { .. }) => {}
             Ok(Response::Settings { settings, secrets }) => {
                 self.draft = (*settings).clone();
                 self.pending_secrets.clear();
