@@ -36,6 +36,8 @@ fn icon() -> Icon {
 thread_local! {
     /// Ligne « Alfred apprend de vous » du menu (fil principal seulement).
     static LEARNING: std::cell::RefCell<Option<MenuItem>> = const { std::cell::RefCell::new(None) };
+    /// Menu, entrée « Administration… » et sa présence (masquée pour un membre).
+    static ADMIN: std::cell::RefCell<Option<(Menu, MenuItem, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Barre de chargement de la période d'apprentissage, dans le menu : « Alfred apprend de vous ▰▰▰▱▱▱▱▱▱▱ 30 % ».
@@ -58,6 +60,21 @@ pub fn set_learning(progress: f32, watching: bool) {
     });
 }
 
+/// « Administration… » au menu seulement pour l'administrateur (le noyau refuse de toute façon un membre).
+pub fn set_admin(admin: bool) {
+    ADMIN.with(|a| {
+        if let Some((menu, item, shown)) = a.borrow_mut().as_mut()
+            && *shown != admin
+        {
+            // place : après « Réglages… » (apprentissage, séparateur, parler, effacer, séparateur, réglages)
+            let ok = if admin { menu.insert(item, 6).is_ok() } else { menu.remove(item).is_ok() };
+            if ok {
+                *shown = admin;
+            }
+        }
+    });
+}
+
 /// Présence : déduite de l'activité des appareils par le noyau (plus de case « À la maison »).
 pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let talk = MenuItem::with_id("talk", "Parler à Alfred\t⌥Espace", true, None);
@@ -68,9 +85,11 @@ pub fn install(events: UnboundedSender<HudEvent>) -> Result<Tray, String> {
     let quit = MenuItem::with_id("quit", "Quitter Akastan", true, None);
     let learn = MenuItem::with_id("learn", "Alfred apprend de vous…", false, None);
     LEARNING.with(|l| *l.borrow_mut() = Some(learn.clone()));
+
     let menu = Menu::new();
     menu.append_items(&[&learn, &PredefinedMenuItem::separator(), &talk, &hush, &PredefinedMenuItem::separator(), &settings, &admin, &demo, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| e.to_string())?;
+    ADMIN.with(|a| *a.borrow_mut() = Some((menu.clone(), admin.clone(), true)));
 
     let tx = events.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {

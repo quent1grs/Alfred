@@ -332,8 +332,16 @@ impl Ui {
 
     fn open_settings(&mut self, cx: &mut App) {
         let st = self.state.borrow().clone();
-        if !st.paired || (st.connected && !st.onboarded) {
+        // accueil fini sur cet appareil : les réglages s'ouvrent (le noyau apprend l'accueil en passant)
+        if !st.paired || (st.connected && !st.onboarded && !services::Profile::load().done) || needs_sign_in(&st) {
             return self.open_wizard(cx);
+        }
+        if st.connected && !st.onboarded {
+            let remote = self.remote.clone();
+            cx.background_spawn(async move {
+                let _ = remote.call(akastan_link::proto::Request::Onboarded).await;
+            })
+            .detach();
         }
         if let Some((w, _)) = &self.settings
             && w.update(cx, |_, window, _| window.activate_window()).is_ok() {
@@ -531,6 +539,9 @@ pub fn run(cfg: UiConfig) {
         cx.spawn(async move |cx: &mut AsyncApp| {
             loop {
                 let s = st.borrow_and_update().clone();
+                // « Administration… » au menu : l'administrateur seulement (ou un noyau sans comptes)
+                let admin = !s.accounts_required || s.account.as_ref().is_some_and(|a| a.role == "admin" && a.status == "actif");
+                cx.update(|_| tray::set_admin(admin));
                 // nouvel appareil sur un noyau déjà accueilli : son propre accueil (connexion) tant qu'il n'est pas fini
                 if !demo && (!s.paired || (s.connected && (!s.onboarded || !services::Profile::load().done)) || needs_sign_in(&s)) {
                     cx.update(|cx| ui_state.update(cx, |ui, cx| ui.open_wizard(cx)));
