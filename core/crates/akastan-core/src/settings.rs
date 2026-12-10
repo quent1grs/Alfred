@@ -737,6 +737,13 @@ impl Default for Hud {
     }
 }
 
+/// Préfixe des serveurs MCP personnels : réglés par la personne, en HTTPS seulement, clés dans son coffre.
+pub const PERSONAL_MCP: &str = "moi-";
+
+pub fn is_personal_mcp(name: &str) -> bool {
+    name.starts_with(PERSONAL_MCP)
+}
+
 impl Settings {
     /// Reprend de `from` tout ce qui appartient au serveur (l'administrateur le règle, les membres non) :
     /// modèles et fournisseurs, serveurs MCP, cartes, recherche, ligne téléphonique,
@@ -744,7 +751,9 @@ impl Settings {
     pub fn adopt_server(&mut self, from: &Settings) {
         self.brain = from.brain.clone();
         self.providers = from.providers.clone();
-        self.mcp = from.mcp.clone();
+        // MCP : ceux du serveur viennent de l'administrateur, ceux de la personne (« moi-… ») restent
+        let mine: Vec<McpServer> = self.mcp.iter().filter(|m| is_personal_mcp(&m.name)).cloned().collect();
+        self.mcp = from.mcp.iter().filter(|m| !is_personal_mcp(&m.name)).cloned().chain(mine).collect();
         self.maps = from.maps.clone();
         self.search = from.search.clone();
         self.general.update_url = from.general.update_url.clone();
@@ -972,6 +981,12 @@ impl Settings {
                 return bad(format!("serveur MCP en double : {}", m.name));
             }
             match &m.transport {
+                McpTransport::Stdio { .. } if is_personal_mcp(&m.name) => {
+                    return bad(format!("{} : un service personnel est une adresse HTTPS, jamais un programme lancé sur le serveur", m.name));
+                }
+                McpTransport::Http { url, .. } if is_personal_mcp(&m.name) && !url.starts_with("https://") => {
+                    return bad(format!("{} : HTTPS obligatoire", m.name));
+                }
                 McpTransport::Stdio { command, env, .. } => {
                     if command.trim().is_empty() {
                         return bad(format!("{} : commande manquante", m.name));
@@ -1041,6 +1056,15 @@ mod tests {
         assert_eq!(member.general.user_name, "Ana");
         assert_eq!(member.phone.mobile_to, "+33600000002");
         assert!(member.same_server(&admin));
+        // MCP : ceux du serveur remplacés, le personnel gardé
+        admin.brain = Settings::default().brain;
+        admin.mcp = vec![McpServer { name: "notion".into(), transport: McpTransport::Http { url: "https://a".into(), headers: vec![] }, sensitive: true, autonomous_tools: vec![], enabled: true, auth: Default::default() }];
+        member.mcp = vec![McpServer { name: "moi-linear".into(), transport: McpTransport::Http { url: "https://b".into(), headers: vec![] }, sensitive: true, autonomous_tools: vec![], enabled: true, auth: Default::default() }];
+        member.adopt_server(&admin);
+        assert_eq!(member.mcp.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["notion", "moi-linear"]);
+        member.validate().unwrap();
+        member.mcp[1].transport = McpTransport::Stdio { command: "sh".into(), args: vec![], env: vec![] };
+        assert!(member.validate().unwrap_err().to_string().contains("jamais un programme"), "un programme personnel est refusé");
         // vue d'un membre : rien de la partie serveur
         let seen = admin.for_member();
         assert_eq!(seen.phone.ovh_login, "");

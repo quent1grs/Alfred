@@ -25,7 +25,11 @@ fn err(m: impl Into<String>) -> Error {
     Error::Mcp(m.into())
 }
 
-fn http() -> Result<reqwest::Client> {
+/// `guarded` : service personnel d'un membre, garde anti-SSRF (voir [`crate::guard`]).
+fn http(guarded: bool) -> Result<reqwest::Client> {
+    if guarded {
+        return crate::guard::client(TIMEOUT).map_err(|e| err(e.to_string()));
+    }
     reqwest::Client::builder()
         .timeout(TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(3))
@@ -35,8 +39,11 @@ fn http() -> Result<reqwest::Client> {
 }
 
 /// HTTPS, ou la machine elle-même.
-fn safe_url(u: &str) -> Result<url::Url> {
+fn safe_url(u: &str, guarded: bool) -> Result<url::Url> {
     let url = url::Url::parse(u.trim()).map_err(|_| err(format!("adresse invalide : {u}")))?;
+    if guarded {
+        crate::guard::check_url(&url).map_err(err)?;
+    }
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]" | "::1"));
     if url.scheme() == "https" || (url.scheme() == "http" && local) {
         if !url.username().is_empty() || url.password().is_some() {
@@ -114,7 +121,7 @@ fn param<'a>(www: &'a str, name: &str) -> Option<&'a str> {
 }
 
 /// Métadonnées de ressource protégée : celles du 401, sinon les adresses connues.
-async fn resource_metadata(http: &reqwest::Client, url: &url::Url, www: &str) -> Option<Value> {
+async fn resource_metadata(http: &reqwest::Client, url: &url::Url, www: &str, guarded: bool) -> Option<Value> {
     let mut candidates = Vec::new();
     if let Some(m) = param(www, "resource_metadata") {
         candidates.push(m.to_string());
@@ -126,7 +133,7 @@ async fn resource_metadata(http: &reqwest::Client, url: &url::Url, www: &str) ->
     }
     candidates.push(format!("{origin}/.well-known/oauth-protected-resource"));
     for c in candidates {
-        if safe_url(&c).is_err() {
+        if safe_url(&c, guarded).is_err() {
             continue;
         }
         if let Ok(r) = http.get(&c).header("Accept", "application/json").send().await
@@ -149,9 +156,9 @@ pub enum Detected {
 }
 
 /// Ce que demande le serveur, d'après sa seule adresse.
-pub async fn detect(url: &str) -> Result<(Detected, String)> {
-    let u = safe_url(url)?;
-    let http = http()?;
+pub async fn detect(url: &str, guarded: bool) -> Result<(Detected, String)> {
+    let u = safe_url(url, guarded)?;
+    let http = http(guarded)?;
     let mut r = probe(&http, u.as_str(), None).await?;
     let mut status = r.status().as_u16();
     if status < 400 {
@@ -166,16 +173,16 @@ pub async fn detect(url: &str) -> Result<(Detected, String)> {
         return Ok((Detected::None, "le serveur répond sans authentification".into()));
     }
     let www = r.headers().get("www-authenticate").and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
-    if resource_metadata(&http, &u, &www).await.is_some() {
+    if resource_metadata(&http, &u, &www, guarded).await.is_some() {
         return Ok((Detected::Oauth, "connexion par votre compte (OAuth)".into()));
     }
     Ok((Detected::Key, "clé d'accès demandée".into()))
 }
 
 /// Essaie la clé dans les en-têtes habituels ; rend celui que le serveur accepte.
-pub async fn try_key(url: &str, key: &str) -> Result<McpAuth> {
-    let u = safe_url(url)?;
-    let http = http()?;
+pub async fn try_key(url: &str, key: &str, guarded: bool) -> Result<McpAuth> {
+    let u = safe_url(url, guarded)?;
+    let http = http(guarded)?;
     let key = key.trim();
     if key.is_empty() || key.chars().any(|c| c.is_control()) {
         return Err(err("clé vide ou invalide"));
@@ -249,8 +256,8 @@ fn canonical(u: &url::Url) -> String {
 }
 
 /// Métadonnées du serveur d'autorisation (RFC 8414, puis OpenID).
-async fn as_metadata(http: &reqwest::Client, issuer: &str) -> Result<Value> {
-    let iu = safe_url(issuer)?;
+async fn as_metadata(http: &reqwest::Client, issuer: &str, guarded: bool) -> Result<Value> {
+    let iu = safe_url(issuer, guarded)?;
     let origin = iu.origin().ascii_serialization();
     let path = iu.path().trim_end_matches('/');
     let mut c = vec![format!("{origin}/.well-known/oauth-authorization-server{path}"), format!("{origin}/.well-known/openid-configuration{path}")];
@@ -272,17 +279,18 @@ async fn as_metadata(http: &reqwest::Client, issuer: &str) -> Result<Value> {
 
 /// Prépare la connexion : découverte, inscription du client, adresse à ouvrir dans le navigateur.
 pub async fn start(server: &str, url: &str, port: u16) -> Result<(Flow, String)> {
-    let u = safe_url(url)?;
-    let http = http()?;
+    let guarded = akastan_core::settings::is_personal_mcp(server);
+    let u = safe_url(url, guarded)?;
+    let http = http(guarded)?;
     let r = knock(&http, u.as_str(), None).await?;
     let www = r.headers().get("www-authenticate").and_then(|h| h.to_str().ok()).unwrap_or_default().to_string();
-    let prm = resource_metadata(&http, &u, &www).await.ok_or_else(|| err("ce serveur n'annonce pas de connexion OAuth"))?;
+    let prm = resource_metadata(&http, &u, &www, guarded).await.ok_or_else(|| err("ce serveur n'annonce pas de connexion OAuth"))?;
     let issuer = prm["authorization_servers"][0].as_str().ok_or_else(|| err("serveur d'autorisation absent"))?.to_string();
-    let meta = as_metadata(&http, &issuer).await?;
+    let meta = as_metadata(&http, &issuer, guarded).await?;
     let auth_ep = meta["authorization_endpoint"].as_str().unwrap_or_default().to_string();
     let token_ep = meta["token_endpoint"].as_str().unwrap_or_default().to_string();
-    safe_url(&auth_ep)?;
-    safe_url(&token_ep)?;
+    safe_url(&auth_ep, guarded)?;
+    safe_url(&token_ep, guarded)?;
     if let Some(m) = meta["code_challenge_methods_supported"].as_array()
         && !m.iter().any(|x| x == "S256")
     {
@@ -291,7 +299,7 @@ pub async fn start(server: &str, url: &str, port: u16) -> Result<(Flow, String)>
     let redirect = format!("http://127.0.0.1:{port}/callback");
     // inscription du client (l'inscription dynamique est encore la seule possible pour une app sans site)
     let reg = meta["registration_endpoint"].as_str().ok_or_else(|| err("ce serveur n'accepte pas l'inscription automatique d'applications"))?;
-    safe_url(reg)?;
+    safe_url(reg, guarded)?;
     let rr = http
         .post(reg)
         .json(&json!({
@@ -329,8 +337,8 @@ pub async fn start(server: &str, url: &str, port: u16) -> Result<(Flow, String)>
     Ok((flow, au.to_string()))
 }
 
-async fn token_request(form: &[(&str, &str)], endpoint: &str) -> Result<Value> {
-    let r = http()?.post(endpoint).header("Accept", "application/json").form(form).send().await.map_err(|e| err(e.without_url().to_string()))?;
+async fn token_request(form: &[(&str, &str)], endpoint: &str, guarded: bool) -> Result<Value> {
+    let r = http(guarded)?.post(endpoint).header("Accept", "application/json").form(form).send().await.map_err(|e| err(e.without_url().to_string()))?;
     let ok = r.status().is_success();
     let v: Value = r.json().await.unwrap_or(Value::Null);
     if !ok || !v["access_token"].is_string() {
@@ -354,7 +362,7 @@ pub async fn finish(flow: &Flow, code: &str, iss: Option<&str>) -> Result<Tokens
     if let Some(s) = &flow.client_secret {
         form.push(("client_secret", s));
     }
-    let v = token_request(&form, &flow.token_endpoint).await?;
+    let v = token_request(&form, &flow.token_endpoint, akastan_core::settings::is_personal_mcp(&flow.server)).await?;
     Ok(Tokens {
         access_token: v["access_token"].as_str().unwrap_or_default().into(),
         refresh_token: v["refresh_token"].as_str().map(String::from),
@@ -381,7 +389,7 @@ pub async fn access_token(server: &str, vault: &Vault) -> Result<String> {
     if let Some(s) = &t.client_secret {
         form.push(("client_secret", s));
     }
-    let v = token_request(&form, &t.token_endpoint).await?;
+    let v = token_request(&form, &t.token_endpoint, akastan_core::settings::is_personal_mcp(server)).await?;
     t.access_token = v["access_token"].as_str().unwrap_or_default().into();
     if let Some(r) = v["refresh_token"].as_str() {
         t.refresh_token = Some(r.into()); // rotation
@@ -412,9 +420,12 @@ mod tests {
         assert_eq!(param(www, "resource_metadata"), Some("https://mcp.x.com/.well-known/oauth-protected-resource"));
         assert_eq!(param(www, "scope"), Some("read write"));
         assert_eq!(canonical(&url::Url::parse("https://mcp.x.com/mcp/#a").unwrap()), "https://mcp.x.com/mcp");
-        assert!(safe_url("http://evil.com/a").is_err());
-        assert!(safe_url("http://127.0.0.1:3000/mcp").is_ok());
-        assert!(safe_url("https://u:p@x.com/").is_err());
+        assert!(safe_url("http://evil.com/a", false).is_err());
+        assert!(safe_url("http://127.0.0.1:3000/mcp", false).is_ok());
+        assert!(safe_url("https://u:p@x.com/", false).is_err());
+        // service personnel : ni la machine, ni le réseau local
+        assert!(safe_url("http://127.0.0.1:3000/mcp", true).is_err());
+        assert!(safe_url("https://10.0.0.5/as", true).is_err());
     }
 }
 
@@ -427,14 +438,14 @@ mod live {
     #[ignore]
     async fn detects_real_servers() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let (d, why) = detect("https://mcp.notion.com/mcp").await.unwrap();
+        let (d, why) = detect("https://mcp.notion.com/mcp", false).await.unwrap();
         eprintln!("notion : {d:?} ({why})");
         assert_eq!(d, Detected::Oauth);
         let (flow, url) = start("notion", "https://mcp.notion.com/mcp", 47999).await.unwrap();
         eprintln!("autorisation : {}", url.split('?').next().unwrap());
         assert!(url.contains("code_challenge_method=S256") && url.contains("resource="));
         assert_eq!(flow.redirect, "http://127.0.0.1:47999/callback");
-        let (d, why) = detect("https://mcp.exa.ai/mcp").await.unwrap();
+        let (d, why) = detect("https://mcp.exa.ai/mcp", false).await.unwrap();
         eprintln!("exa : {d:?} ({why})");
     }
 }
@@ -447,7 +458,7 @@ mod live_detect {
     async fn detect_remote() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let url = std::env::var("AKASTAN_MCP_URL").unwrap();
-        let r = super::detect(&url).await;
+        let r = super::detect(&url, false).await;
         eprintln!("détection : {:?}", r.map(|(d, s)| (format!("{d:?}"), s)));
     }
 }

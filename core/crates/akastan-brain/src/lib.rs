@@ -6,6 +6,7 @@
 
 pub mod bridge;
 pub mod claude;
+pub mod guard;
 pub mod mcp;
 pub mod mcp_auth;
 pub mod anthropic;

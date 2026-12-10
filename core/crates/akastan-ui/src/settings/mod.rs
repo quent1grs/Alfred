@@ -111,7 +111,7 @@ impl Page {
 
     /// Pages qui règlent le serveur : l'administrateur seulement (le noyau refuse de toute façon le reste).
     fn allowed(self, admin: bool) -> bool {
-        admin || !matches!(self, Page::Admin | Page::Brain | Page::Models | Page::Mcp | Page::Home | Page::Medic)
+        admin || !matches!(self, Page::Admin | Page::Brain | Page::Models | Page::Home | Page::Medic)
     }
 
     /// Page demandée par son nom court (outil `reglages_ouvrir` d'Alfred).

@@ -630,7 +630,7 @@ impl Core {
                     tracing::warn!(erreur = %x, "surnom du profil");
                 }
                 e.handle(HudEvent::SettingsSaved).await;
-                if server_changed {
+                if server_changed && admin {
                     self.sync_server(&e.profile).await;
                 }
                 Response::Done
@@ -638,7 +638,7 @@ impl Core {
             Request::SetSecret { name, value } => {
                 validate_secret_name(&name)?;
                 e.vault.set(&name, value.trim()).map_err(|x| err(&x))?;
-                if is_server(&name) {
+                if admin && is_server(&name) {
                     self.sync_server(&e.profile).await;
                 }
                 Response::Done
@@ -646,7 +646,7 @@ impl Core {
             Request::DeleteSecret { name } => {
                 validate_secret_name(&name)?;
                 e.vault.delete(&name).map_err(|x| err(&x))?;
-                if is_server(&name) {
+                if admin && is_server(&name) {
                     self.sync_server(&e.profile).await;
                 }
                 Response::Done
@@ -656,7 +656,9 @@ impl Core {
                     return Err("préfixe refusé".into());
                 }
                 e.vault.delete_prefix(&prefix).map_err(|x| err(&x))?;
-                self.sync_server(&e.profile).await;
+                if admin && is_server(&prefix) {
+                    self.sync_server(&e.profile).await;
+                }
                 Response::Done
             }
             Request::Memory => Response::Memory { notes: e.notes.list().await.map_err(|x| err(&x))?, episodes: e.journal.episodes(0).await.map_err(|x| err(&x))?, blocks: e.blocks.list().await.map_err(|x| err(&x))?, people: akastan_core::people::list(&e.db, 40).await.map_err(|x| err(&x))?, rules: e.memory.rules().await.map_err(|x| err(&x))?, autonomy: akastan_core::autonomy::list(&e.db).await.map_err(|x| err(&x))? },
@@ -721,14 +723,16 @@ impl Core {
             Request::Medic => Response::Medic { report: crate::medic::report(hub, device).await },
             Request::McpDetect { name, url } => {
                 use akastan_brain::mcp_auth::{Detected, detect};
-                let (d, detail) = detect(&url).await.map_err(|x| err(&x))?;
+                let (d, detail) = detect(&url, akastan_core::settings::is_personal_mcp(&name)).await.map_err(|x| err(&x))?;
                 Response::McpDetected { name, mode: match d { Detected::None => "none", Detected::Key => "key", Detected::Oauth => "oauth" }.into(), detail }
             }
             Request::McpSetKey { name, url, key } => {
                 validate_secret_name(&akastan_brain::mcp_auth::key_name(&name))?;
-                let auth = akastan_brain::mcp_auth::try_key(&url, &key).await.map_err(|x| err(&x))?;
+                let auth = akastan_brain::mcp_auth::try_key(&url, &key, akastan_core::settings::is_personal_mcp(&name)).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::key_name(&name), key.trim()).map_err(|x| err(&x))?;
-                self.sync_server(&e.profile).await;
+                if admin && !akastan_core::settings::is_personal_mcp(&name) {
+                    self.sync_server(&e.profile).await;
+                }
                 e.mcp.forget(&name).await;
                 let en = e.clone();
                 tokio::spawn(async move { en.mcp_changed().await });
@@ -744,7 +748,9 @@ impl Core {
                 let flow = e.mcp.take_flow(&state).await.filter(|f| f.server == name).ok_or("connexion expirée ou inconnue : recommencez")?;
                 let tokens = akastan_brain::mcp_auth::finish(&flow, &code, iss.as_deref()).await.map_err(|x| err(&x))?;
                 e.vault.set(&akastan_brain::mcp_auth::oauth_name(&name), &serde_json::to_string(&tokens).map_err(|x| err(&x))?).map_err(|x| err(&x))?;
-                self.sync_server(&e.profile).await;
+                if admin && !akastan_core::settings::is_personal_mcp(&name) {
+                    self.sync_server(&e.profile).await;
+                }
                 e.mcp.forget(&name).await;
                 let en = e.clone();
                 tokio::spawn(async move { en.mcp_changed().await });
@@ -766,7 +772,9 @@ impl Core {
                     validate_secret_name(&n)?;
                     let _ = e.vault.delete(&n);
                 }
-                self.sync_server(&e.profile).await;
+                if admin && !akastan_core::settings::is_personal_mcp(&name) {
+                    self.sync_server(&e.profile).await;
+                }
                 e.mcp.forget(&name).await;
                 Response::Done
             }
@@ -999,8 +1007,10 @@ impl Core {
 /// Requêtes réservées à l'administrateur : elles règlent ou révèlent le serveur.
 fn server_only(req: &Request) -> bool {
     match req {
-        Request::MapKey | Request::ProviderModels { .. } | Request::RestartCore | Request::DeleteSecretPrefix { .. } => true,
-        Request::McpDetect { .. } | Request::McpSetKey { .. } | Request::McpOauthStart { .. } | Request::McpOauthFinish { .. } | Request::McpTools { .. } | Request::McpSignOut { .. } => true,
+        Request::MapKey | Request::ProviderModels { .. } | Request::RestartCore => true,
+        // MCP : un membre règle seulement les siens (« moi-… », HTTPS public, voir akastan_brain::guard)
+        Request::McpDetect { name, .. } | Request::McpSetKey { name, .. } | Request::McpOauthStart { name, .. } | Request::McpOauthFinish { name, .. } | Request::McpTools { name } | Request::McpSignOut { name } => !akastan_core::settings::is_personal_mcp(name),
+        Request::DeleteSecretPrefix { prefix } => !prefix.starts_with(&format!("mcp:{}", akastan_core::settings::PERSONAL_MCP)),
         Request::SetSecret { name, .. } | Request::DeleteSecret { name } => is_server(name),
         _ => false,
     }
@@ -1047,6 +1057,7 @@ mod tests {
             Request::DeleteSecret { name: akastan_core::secrets::names::OVH_API_APP_SECRET.into() },
             Request::DeleteSecretPrefix { prefix: "mcp:notion:".into() },
             Request::McpSignOut { name: "notion".into() },
+            Request::McpDetect { name: "notion".into(), url: "https://x".into() },
         ];
         for r in &server {
             assert!(super::server_only(r), "{r:?}");
@@ -1056,6 +1067,10 @@ mod tests {
             Request::SetSecret { name: akastan_core::secrets::names::GOOGLE_OAUTH.into(), value: "x".into() },
             Request::DeleteSecret { name: "site:impots.gouv.fr:password".into() },
             Request::Reminders,
+            Request::McpDetect { name: "moi-linear".into(), url: "https://mcp.linear.app/mcp".into() },
+            Request::McpSignOut { name: "moi-linear".into() },
+            Request::DeleteSecretPrefix { prefix: "mcp:moi-linear:".into() },
+            Request::SetSecret { name: "mcp:moi-linear:__key".into(), value: "x".into() },
         ];
         for r in &personal {
             assert!(!super::server_only(r), "{r:?}");

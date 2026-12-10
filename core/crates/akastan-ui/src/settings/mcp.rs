@@ -8,6 +8,8 @@ impl SettingsWindow {
             self.fetch(Request::Medic);
         }
         let servers = self.draft.mcp.clone();
+        // un membre ne voit et n'ajoute que ses services personnels (« moi-… », HTTPS public)
+        let admin = self.admin;
         let mut out: Vec<AnyElement> = Vec::new();
         if servers.is_empty() {
             out.push(group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun serveur. Un serveur MCP donne de nouveaux outils à Alfred (Notion, agenda d'équipe, domotique…).").into_any_element()], None));
@@ -21,15 +23,17 @@ impl SettingsWindow {
             let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
             let st = if st.2.starts_with("activé") { (st.0, st.1, String::new()) } else { st };
             let kind = if matches!(m.transport, McpTransport::Http { .. }) { "Serveur distant" } else { "Programme local" };
+            let kind = if akastan_core::settings::is_personal_mcp(&m.name) { "Service personnel" } else if admin { kind } else { "Service du serveur" };
             cards.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, kind, vec![target], st, Dialog::Mcp(i), cx));
         }
         out.extend(tiles(cards));
         let add = |http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
-                let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("serveur-{n}"))).unwrap_or(1);
+                let pre = if this.admin { "" } else { akastan_core::settings::PERSONAL_MCP };
+                let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("{pre}serveur-{n}"))).unwrap_or(1);
                 this.draft.mcp.push(McpServer {
-                    name: format!("serveur-{n}"),
+                    name: format!("{pre}serveur-{n}"),
                     transport: if http { McpTransport::Http { url: "https://".into(), headers: vec![] } } else { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } },
                     sensitive: true,
                     autonomous_tools: vec![],
@@ -45,10 +49,14 @@ impl SettingsWindow {
                 .justify_end()
                 .gap(px(8.0))
                 .child(small_button("add-mcp-http", "Ajouter un serveur distant (HTTPS)…", true).on_click(cx.listener(add(true))))
-                .child(small_button("add-mcp-stdio", "Ajouter un programme local…", false).on_click(cx.listener(add(false))))
+                .when(admin, |d| d.child(small_button("add-mcp-stdio", "Ajouter un programme local…", false).on_click(cx.listener(add(false)))))
                 .into_any_element(),
         );
-        out.push(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Préférez les serveurs distants (une adresse HTTPS) : rien à installer sur le noyau.").into_any_element());
+        out.push(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(if admin {
+            "Préférez les serveurs distants (une adresse HTTPS) : rien à installer sur le noyau. Ils servent à tous les comptes."
+        } else {
+            "Vos services personnels : une adresse HTTPS sur Internet. Leur clé ou connexion reste dans votre coffre, personne d'autre ne s'en sert."
+        }).into_any_element());
         out
     }
 
@@ -90,7 +98,15 @@ impl SettingsWindow {
                 cx.notify();
             })),
         ));
-        let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(m) = at(s, i) { m.name = v.trim().to_lowercase() }));
+        let c: Commit = Rc::new(move |this, v| {
+            let mut name = v.trim().to_lowercase();
+            // le préfixe personnel ne se retire pas, et ne s'invente pas pour un service du serveur
+            let personal = this.draft.mcp.get(i).is_some_and(|m| akastan_core::settings::is_personal_mcp(&m.name));
+            if personal && !akastan_core::settings::is_personal_mcp(&name) {
+                name = format!("{}{name}", akastan_core::settings::PERSONAL_MCP);
+            }
+            this.edit(|s| if let Some(m) = at(s, i) { m.name = name })
+        });
         rows.push(row("Nom", "Minuscules, chiffres, - ou _.", div().w(px(240.0)).child(self.input(&key("name"), &m.name, "", false, c, window, cx))));
         let c: Commit = Rc::new(move |this, v| {
             this.edit(|s| {

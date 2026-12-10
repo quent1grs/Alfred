@@ -21,10 +21,10 @@ impl SettingsWindow {
             div()
                 .flex()
                 .justify_end()
-                .when(admin, |d| d.child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                .child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.page = Page::Mcp;
                     cx.notify();
-                }))))
+                })))
                 .into_any_element(),
         );
         out

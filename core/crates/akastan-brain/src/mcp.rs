@@ -102,7 +102,15 @@ impl McpClient {
                 Link::Stdio { _child: child, stdin, stdout }
             }
             McpTransport::Http { url, headers } => {
-                let http = reqwest::Client::builder().timeout(TIMEOUT).build().map_err(|e| Error::Mcp(e.to_string()))?;
+                // service personnel : HTTPS vers Internet seulement (ni la machine du serveur, ni son réseau)
+                let http = if akastan_core::settings::is_personal_mcp(&server.name) {
+                    let u = url::Url::parse(url).map_err(|_| Error::Mcp(format!("{} : adresse invalide", server.name)))?;
+                    crate::guard::check_url(&u).map_err(|e| Error::Mcp(format!("{} : {e}", server.name)))?;
+                    crate::guard::client(TIMEOUT)
+                } else {
+                    reqwest::Client::builder().timeout(TIMEOUT).build()
+                }
+                .map_err(|e| Error::Mcp(e.to_string()))?;
                 let mut hs: Vec<(String, String)> = headers.iter().filter_map(|h| vault.get(&mcp_key(&server.name, h)).map(|v| (h.clone(), v.expose().to_string()))).collect();
                 let auth = crate::mcp_auth::header(&server.name, &server.auth, vault).await?;
                 // diagnostic : présence et longueur de l'authentification, jamais sa valeur
