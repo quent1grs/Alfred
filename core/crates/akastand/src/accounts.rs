@@ -333,6 +333,18 @@ impl Accounts {
         let (public, allowed) = (c.public_signup, c.domain_allowed(&who.email, who.email_verified));
         self.edit(|b| {
             let now = now_ms();
+            // inscription par mot de passe sur une adresse déjà prise par un compte Google ou Discord : refusée (adresse
+            // non vérifiée ; elle ne doit ni doubler ni rejoindre ce compte)
+            if password_hash.is_some()
+                && let Some(other) = b.accounts.iter().find(|a| !who.email.is_empty() && norm(&a.email) == norm(&who.email))
+            {
+                let with = match other.provider.as_str() {
+                    "google" => "Google",
+                    "discord" => "Discord",
+                    _ => "votre mot de passe",
+                };
+                return Err(format!("Un compte existe déjà avec cette adresse : connectez-vous avec {with}."));
+            }
             if let Some(a) = b.accounts.iter_mut().find(|a| a.provider == who.provider && a.subject == who.subject) {
                 if password_hash.is_some() {
                     return Err("Un compte existe déjà avec cette adresse : connectez-vous.".into());
@@ -594,6 +606,17 @@ mod tests {
         assert!(t.check("mail:a@x.fr", now + THROTTLE_WINDOW).is_ok());
         t.ok("dev:f");
         assert!(t.check("dev:f", now).is_ok());
+    }
+
+    #[test]
+    fn email_sign_up_refuses_an_address_taken_by_sso() {
+        let dir = std::env::temp_dir().join(format!("akastan-dup-{}", std::process::id()));
+        let book = Accounts::new(&dir);
+        let google = Identity { provider: "google".into(), subject: "g1".into(), email: "Ana@Boite.fr".into(), email_verified: true, name: "Ana".into() };
+        book.enter(&google, None, |_| Ok("p".into())).unwrap();
+        let e = book.password_sign_up("ana@boite.fr", "h".into(), |_| Ok("p".into())).unwrap_err();
+        assert!(e.contains("Google"), "{e}");
+        assert_eq!(book.book().accounts.len(), 1);
     }
 
     #[test]

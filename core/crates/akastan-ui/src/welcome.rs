@@ -306,6 +306,13 @@ impl Welcome {
         if s.connected && self.sso.is_none() {
             self.fetch_sso(cx);
         }
+        // le noyau fait foi : un compte gardé dans le profil local (autre appareil, essai, compte en attente depuis)
+        // ne vaut plus s'il n'est pas celui de la liaison, actif
+        let active = s.account.as_ref().filter(|a| a.status == "actif").map(|a| a.email.clone());
+        if s.connected && s.accounts_required && self.profile.account.is_some() && self.profile.account != active {
+            self.profile.account = None;
+            self.profile.save();
+        }
         if self.profile.account.is_none()
             && let Some(a) = s.account.as_ref().filter(|a| a.status == "actif")
         {
