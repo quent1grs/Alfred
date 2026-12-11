@@ -34,14 +34,15 @@ impl SettingsWindow {
     }
 
     /// Apprentissage et Mac du noyau (section Système et confidentialité).
-    pub(super) fn learning_groups(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn learning_groups(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
         vec![
             group(Some("Il apprend de vous"), vec![
                 self.toggle_row("learn", "Apprentissage du début", &crate::tray::learning_text(s.learning.progress(), s.learning.running()), s.learning.enabled, |s, v| s.learning.enabled = v, cx),
                 self.stepper_row("learnd", "Durée", "Journées actives observées avant d'avoir tout appris.", s.learning.days as f64, 3.0, 60.0, 1.0, " j", |s, v| s.learning.days = v as u32, cx),
                 row("Avancement", "", div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(format!("{} / {} journées", s.learning.learned_days.min(s.learning.days), s.learning.days))),
-            ], Some("Pendant cette période, Alfred regarde ce que vous faites sur le Mac (apps, fenêtres, clics, texte des champs, jamais un mot de passe) pour apprendre vos habitudes. Gardé chiffré sur le noyau, résumé chaque nuit puis effacé.")),
+                self.list_row("learn-excl", "Apps exclues", "Jamais regardées (noms séparés par des virgules).", &s.learning.exclude_apps, |s, v| s.learning.exclude_apps = v, window, cx),
+            ], Some("Apps, fenêtres, clics et champs, jamais un mot de passe. Chiffré sur le noyau, résumé chaque nuit puis effacé.")),
             group(Some("Mac du noyau"), vec![
                 self.toggle_row("awake", "Éveillé sur secteur", "Briefing, débrief et alarmes à l'heure. Un peu plus d'énergie ; l'écran s'éteint comme d'habitude. Pris en compte au prochain démarrage du noyau.", s.general.keep_awake_on_ac, |s, v| s.general.keep_awake_on_ac = v, cx),
             ], None),

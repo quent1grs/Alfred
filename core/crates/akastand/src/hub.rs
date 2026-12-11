@@ -43,6 +43,8 @@ pub struct Hub {
     voice: Arc<RemoteVoice>,
     /// Appareil qui a la conversation.
     speaker: Mutex<Option<String>>,
+    /// Profil à reconstruire (services changés) : le prochain appareil qui se relie en démarre un neuf.
+    stale: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -62,7 +64,7 @@ impl Hub {
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
         };
         tokio::spawn(home.run(home_rx));
-        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
+        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None), stale: Default::default() });
         let weak = Arc::downgrade(&hub);
         crate::screen::set_asker(Box::new(move |msg| {
             if let Some(h) = weak.upgrade() {
@@ -270,6 +272,26 @@ impl Hub {
         }
         self.engine.presence.set(here);
         self.aim_voice();
+    }
+
+    /// Profil arrêté pour être reconstruit.
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reconstruit ce profil seul (comptes Google, services lus au démarrage) : la réponse partie, il s'arrête et
+    /// ses appareils se reconnectent, ce qui en démarre un neuf. Les autres profils ne bougent pas.
+    pub fn reload_soon(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            me.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+            me.stop().await;
+            let ids: Vec<String> = me.clients.lock().unwrap().keys().cloned().collect();
+            for id in ids {
+                me.kick(&id);
+            }
+        });
     }
 
     pub async fn stop(&self) {

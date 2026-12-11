@@ -150,3 +150,89 @@ impl SettingsWindow {
         ]
     }
 }
+
+/// Autorisations macOS de l'app Alfred sur ce Mac : micro, enregistrement de l'écran, accessibilité.
+#[cfg(target_os = "macos")]
+mod tcc {
+    use objc2::runtime::AnyClass;
+    use objc2::msg_send;
+    use objc2_foundation::NSString;
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+
+    /// Micro : `Some(true)` autorisé, `Some(false)` refusé, `None` pas encore demandé.
+    pub fn microphone() -> Option<bool> {
+        let class = AnyClass::get(c"AVCaptureDevice")?;
+        let media = NSString::from_str("soun"); // AVMediaTypeAudio
+        let status: isize = unsafe { msg_send![class, authorizationStatusForMediaType: &*media] };
+        match status {
+            3 => Some(true),
+            0 => None,
+            _ => Some(false),
+        }
+    }
+
+    pub fn screen() -> bool {
+        objc2_core_graphics::CGPreflightScreenCaptureAccess()
+    }
+
+    pub fn accessibility() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+}
+
+impl SettingsWindow {
+    /// Tableau des autorisations : celles d'Alfred sur ce Mac et celles du noyau (agenda, rappels, disque).
+    pub(super) fn permissions_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.caps.is_none() {
+            self.fetch(Request::Capabilities);
+        }
+        let caps = self.caps.clone();
+        #[cfg(target_os = "macos")]
+        let (mic, screen, ax) = (tcc::microphone(), Some(tcc::screen()), Some(tcc::accessibility()));
+        #[cfg(not(target_os = "macos"))]
+        let (mic, screen, ax): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
+        let local = cfg!(target_os = "macos");
+        let core = |f: fn(&akastan_link::proto::Capabilities) -> Option<bool>| caps.as_ref().and_then(f);
+        let mac_core = caps.as_ref().map(|c| c.os == "macos");
+        // (clé, nom, rôle, état, disponible, volet des Réglages Système)
+        type Perm = (&'static str, &'static str, &'static str, Option<bool>, bool, &'static str);
+        let list: [Perm; 6] = [
+            ("mic", "Micro", "Alfred vous entend", mic, local, "Privacy_Microphone"),
+            ("screen", "Écran", "Lecture de ce que vous regardez", screen, local, "Privacy_ScreenCapture"),
+            ("ax", "Accessibilité", "Apprentissage et gestes dans les apps", ax, local, "Privacy_Accessibility"),
+            ("cal", "Calendrier", "Agenda du Mac du noyau", core(|c| c.calendar_access), mac_core != Some(false), "Privacy_Calendars"),
+            ("rem", "Rappels", "Rappels du Mac du noyau", core(|c| c.reminders_access), mac_core != Some(false), "Privacy_Reminders"),
+            ("disk", "Accès complet au disque", "iMessage, pour le noyau (akastand)", core(|c| c.full_disk_access), mac_core != Some(false), "Privacy_AllFiles"),
+        ];
+        let rows = list
+            .into_iter()
+            .map(|(key, name, role, state, available, pane)| {
+                let open = small_button(SharedString::from(format!("perm-{key}")), "Ouvrir les réglages", false).on_click(move |_: &ClickEvent, _, _| {
+                    let _ = std::process::Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}")).spawn();
+                });
+                let right = if !available {
+                    unavailable()
+                } else {
+                    match state {
+                        Some(true) => status_text("Autorisé", c_success()),
+                        Some(false) => div().flex().items_center().gap(px(12.0)).child(status_text("Refusé", c_danger())).child(open).into_any_element(),
+                        None => div().flex().items_center().gap(px(12.0)).child(status_text("Pas encore demandé", rgb(0x8e8e93))).child(open).into_any_element(),
+                    }
+                };
+                line("", name, role, right).into_any_element()
+            })
+            .collect();
+        let refresh = small_button("perm-refresh", "Actualiser", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.caps = None;
+            this.failed.remove("caps");
+            cx.notify();
+        }));
+        group_action("Autorisations macOS", refresh, rows, None)
+    }
+}

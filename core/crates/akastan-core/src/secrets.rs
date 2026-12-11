@@ -117,6 +117,12 @@ pub mod names {
     ];
 }
 
+/// Jetons d'un compte Google relié (`google_oauth:<adresse>`, « @ » devenu « : »).
+pub fn google_key(email: &str) -> String {
+    let id: String = email.trim().to_lowercase().chars().map(|c| if c == '@' { ':' } else if c.is_ascii_alphanumeric() || "_-.".contains(c) { c } else { '_' }).collect();
+    format!("{}:{id}", names::GOOGLE_OAUTH)
+}
+
 pub fn provider_key(provider_id: &str) -> String {
     format!("provider:{provider_id}")
 }
@@ -401,6 +407,12 @@ mod tests {
         for n in [names::GOOGLE_OAUTH, names::GMAIL_APP_PASSWORD, names::GITHUB_TOKEN, names::VOICE_ID, "site:impots.gouv.fr:password", "mcp:moi-linear:__oauth"] {
             assert!(!is_server(n), "{n}");
         }
+    }
+
+    #[test]
+    fn google_keys_are_valid_personal_names() {
+        assert_eq!(google_key(" Quent+pro@Gmail.com "), "google_oauth:quent_pro:gmail.com");
+        assert!(!is_server(&google_key("a@b.fr")));
     }
 
     #[test]

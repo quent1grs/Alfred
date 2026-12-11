@@ -3,15 +3,63 @@
 use super::*;
 use gpui_kit::{Div, Stateful};
 
-/// Fiches deux par ligne.
+/// Anciennes fiches : désormais des lignes plates dans un seul groupe, séparées d'un filet.
 pub(super) fn tiles(cards: Vec<AnyElement>) -> Vec<AnyElement> {
-    let mut out = Vec::new();
-    let mut it = cards.into_iter();
-    while let Some(a) = it.next() {
-        let b = it.next().unwrap_or_else(|| div().flex_1().into_any_element());
-        out.push(div().w_full().flex().gap(px(12.0)).child(a).child(b).into_any_element());
-    }
-    out
+    if cards.is_empty() { Vec::new() } else { vec![group(None, cards, None)] }
+}
+
+/// Ligne de liste façon Linear / GitHub : icône sobre de 18 px, titre, sous-titre d'une ligne ; à droite, ce qu'on
+/// y met (statut discret, interrupteur, bouton secondaire).
+pub(super) fn line(icon: impl IntoElement, title: &str, sub: &str, right: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .min_h(px(52.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .py(px(8.0))
+        .child(div().flex_none().size(px(18.0)).flex().items_center().justify_center().text_size(px(14.0)).text_color(c_muted()).child(icon))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(div().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).truncate().child(title.to_string()))
+                .when(!sub.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).truncate().child(sub.to_string()))),
+        )
+        .child(div().flex_none().flex().items_center().gap(px(10.0)).child(right))
+}
+
+/// Statut discret : un point de couleur et un mot.
+pub(super) fn status_text(text: &str, color: Rgba) -> AnyElement {
+    div().flex().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(color)).child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(text.to_string())).into_any_element()
+}
+
+/// Capacité absente du noyau (agenda du Mac sur un serveur Linux…).
+pub(super) fn unavailable() -> AnyElement {
+    div().px(px(8.0)).py(px(2.0)).rounded(px(6.0)).border(px(ds::HAIRLINE)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child("Indisponible sur ce serveur").into_any_element()
+}
+
+/// Interrupteur précédé de son nom (« Mails », « Agenda ») sur une ligne.
+pub(super) fn labeled_toggle(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
+    div().id(id).flex().items_center().gap(px(6.0)).cursor_pointer().child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(label.to_string())).child(ds::components::toggle("t", if on { 1.0 } else { 0.0 }, &P))
+}
+
+/// Groupe avec une action alignée à droite de son titre (« + Ajouter », « Connecter un compte Google »).
+pub(super) fn group_action(title: &str, action: impl IntoElement, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .child(div().pb(px(ds::S2)).flex().items_center().child(div().flex_1().text_size(px(ds::BODY.size)).font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(action))
+        .child(group(None, rows, footer))
+        .into_any_element()
+}
+
+/// Lien discret (texte accentué, sans bouton).
+pub(super) fn text_link(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+    div().id(id).py(px(ds::S2)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).cursor_pointer().hover(|s| s.text_color(c_text())).child(label.to_string())
 }
 
 /// Pastille d'état (« Connecté », « À configurer »…).
@@ -93,8 +141,7 @@ pub(super) fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&
             div()
                 .flex()
                 .flex_col()
-                .border_t(px(ds::HAIRLINE))
-                .border_color(c_sep())
+                .when(!rows.is_empty(), |d| d.border_t(px(ds::HAIRLINE)).border_color(c_sep()))
                 .children(rows.into_iter().map(|r| div().border_b(px(ds::HAIRLINE)).border_color(c_sep()).child(r))),
         )
         .when_some(footer, |d, f| d.child(div().pt(px(ds::S2)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
@@ -400,47 +447,16 @@ impl SettingsWindow {
         row(title, caption, div().max_w(px(330.0)).child(seg))
     }
 
-    /// Fiche d'une connexion : pictogramme, nom, pastille d'état, rôle et infos du moment (une ligne chacune).
-    /// Toute la fiche est cliquable : elle ouvre la fenêtre de réglage de ce service, enregistrée à part.
+    /// Ligne d'une connexion : icône, nom, une ligne d'infos ; à droite, statut discret et « Configurer » ou
+    /// « Modifier », qui ouvre la fenêtre de réglage de ce service (enregistrée à part).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
-        let mut lines: Vec<String> = info.into_iter().filter(|l| !l.is_empty()).collect();
-        if !state.2.is_empty() && !lines.contains(&state.2) {
-            lines.push(state.2.clone());
-        }
+    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, _tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
         let todo = state.0 == "À configurer";
-        div()
-            .id(SharedString::from(format!("card-{key}")))
-            .flex_1()
-            .min_w_0()
-            .min_h(px(150.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(c_card())
-            .border(px(0.5))
-            .border_color(rgba(0xffffff14))
-            .cursor_pointer()
-            .hover(|d| d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff33)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_none().size(px(32.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(15.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
-                    .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
-                    .child(div().flex_none().child(pill(state.0, state.1))),
-            )
-            .child(div().text_size(px(11.0)).text_color(c_muted()).child(purpose.to_string()))
-            .child(div().flex_1())
-            .children(lines.into_iter().take(2).map(|l| div().text_size(px(11.0)).text_color(c_text()).truncate().child(l)))
-            .child(div().text_size(px(11.0)).text_color(c_accent()).child(if todo { "Configurer ›" } else { "Régler ›" }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.open_dialog(dialog.clone());
-                cx.notify();
-            }))
-            .into_any_element()
+        let sub = info.into_iter().find(|l| !l.is_empty()).unwrap_or_else(|| purpose.to_string());
+        let open = small_button(SharedString::from(format!("cfg-{key}")), if todo { "Configurer" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.open_dialog(dialog.clone());
+            cx.notify();
+        }));
+        line(glyph.to_string(), name, &sub, div().flex().items_center().gap(px(12.0)).when(!todo, |d| d.child(status_text(state.0, state.1))).child(open)).into_any_element()
     }
 }

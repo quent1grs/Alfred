@@ -207,6 +207,8 @@ pub struct Engine {
     pub home: Arc<Mutex<Option<mpsc::UnboundedSender<HomeCommand>>>>,
     pub connectors: Vec<Arc<dyn Connector>>,
     pub gmail: Option<Arc<Gmail>>,
+    /// Autres boîtes Google suivies (Vigile et factures seulement).
+    pub more_gmail: Vec<Arc<Gmail>>,
     /// Agenda (s'il est relié) : personnes rencontrées, corrélation.
     calendar: Option<Arc<Calendar>>,
     pub bank: Option<Arc<Bank>>,
@@ -953,14 +955,36 @@ fn mcp_action(settings: Arc<RwLock<Settings>>, vault: Vault, hub: Arc<McpHub>) -
     .hidden()
 }
 
+/// Ancien compte Google unique (`google_oauth`) : rangé sous son adresse et ajouté à la liste des comptes.
+fn migrate_google(vault: &Vault, settings: &mut Settings, path: &std::path::Path) {
+    let Some(raw) = vault.get(names::GOOGLE_OAUTH) else { return };
+    let Ok(tk) = serde_json::from_str::<crate::sso::GoogleTokens>(raw.expose()) else { return };
+    let email = tk.email.trim().to_lowercase();
+    if email.is_empty() || vault.set(&akastan_core::secrets::google_key(&email), raw.expose()).is_err() {
+        return;
+    }
+    if !settings.mail.google_accounts.iter().any(|a| a.email == email) {
+        settings.mail.google_accounts.insert(0, akastan_core::settings::GoogleAccount { email: email.clone(), ..Default::default() });
+    }
+    // l'adresse manuelle était celle du compte relié : elle n'a pas de mot de passe d'application
+    if settings.mail.gmail_address.trim().eq_ignore_ascii_case(&email) && vault.get(names::GMAIL_APP_PASSWORD).is_none() {
+        settings.mail.gmail_address.clear();
+    }
+    if settings.save(path).is_ok() {
+        let _ = vault.delete(names::GOOGLE_OAUTH);
+        tracing::info!("compte Google rangé dans la liste des comptes");
+    }
+}
+
 impl Engine {
     /// Moteur d'un profil : sa base, ses connecteurs, son coffre. `hud` : vers l'appareil où se trouve la personne.
     pub async fn start(layout: &Layout, profile: &str, vault: Vault, hud: mpsc::UnboundedSender<HudCommand>, home_now: bool) -> anyhow::Result<Arc<Self>> {
         let settings_path = layout.settings_path(profile);
-        let settings = Settings::load(&settings_path).unwrap_or_else(|e| {
+        let mut settings = Settings::load(&settings_path).unwrap_or_else(|e| {
             tracing::warn!(profil = profile, erreur = %e, "réglages illisibles, valeurs par défaut");
             Settings::default()
         });
+        migrate_google(&vault, &mut settings, &settings_path);
         std::fs::create_dir_all(layout.profile_dir(profile))?;
         let key = vault.db_key()?;
         let db = Db::open(&layout.db_path(profile), &key)?;
@@ -970,18 +994,28 @@ impl Engine {
         // connecteurs configurés
         let mut connectors: Vec<Arc<dyn Connector>> = Vec::new();
         let weather = (!settings.general.home_city.is_empty()).then(|| Weather::new(http.clone(), &settings.general.home_city, tz));
-        // compte Google relié (« Continuer avec Google ») d'abord, sinon le mot de passe d'application
-        let google: Option<Arc<dyn akastan_connectors::google::AccessToken>> = vault.get(names::GOOGLE_OAUTH).map(|_| {
-            Arc::new(crate::sso::VaultToken { vault: vault.clone(), core_dir: layout.core_dir(), lock: Default::default() }) as Arc<dyn akastan_connectors::google::AccessToken>
-        });
-        let gmail = match (settings.mail.gmail_address.is_empty(), &google, vault.get(names::GMAIL_APP_PASSWORD)) {
-            (false, Some(t), _) => Some(Gmail::with_auth(&settings.mail.gmail_address, akastan_connectors::gmail::Auth::Google(t.clone()), settings.mail.standard_senders.clone())),
-            (false, None, Some(pw)) => Some(Gmail::new(&settings.mail.gmail_address, pw, settings.mail.standard_senders.clone())),
+        // comptes Google reliés (OAuth) : le premier dont les mails sont suivis est la boîte principale (outils,
+        // brouillons, envois) ; les autres sont seulement surveillés (Vigile, factures). Sans compte Google : le
+        // mot de passe d'application.
+        type Token = Arc<dyn akastan_connectors::google::AccessToken>;
+        let google: Vec<(akastan_core::settings::GoogleAccount, Token)> = settings
+            .mail
+            .google_accounts
+            .iter()
+            .filter(|a| vault.get(&akastan_core::secrets::google_key(&a.email)).is_some())
+            .map(|a| (a.clone(), Arc::new(crate::sso::VaultToken { vault: vault.clone(), key: akastan_core::secrets::google_key(&a.email), core_dir: layout.core_dir(), lock: Default::default() }) as Token))
+            .collect();
+        let mut boxes = google.iter().filter(|(a, _)| a.mail).map(|(a, t)| Gmail::with_auth(&a.email, akastan_connectors::gmail::Auth::Google(t.clone()), settings.mail.standard_senders.clone()));
+        let gmail = match (boxes.next(), settings.mail.gmail_address.is_empty(), vault.get(names::GMAIL_APP_PASSWORD)) {
+            (Some(g), _, _) => Some(g),
+            (None, false, Some(pw)) => Some(Gmail::new(&settings.mail.gmail_address, pw, settings.mail.standard_senders.clone())),
             _ => None,
         };
+        let more_gmail: Vec<Arc<Gmail>> = boxes.collect();
+        let google_calendars: Vec<akastan_connectors::google::GoogleCalendar> = google.iter().filter(|(a, _)| a.calendar).map(|(a, t)| akastan_connectors::google::GoogleCalendar::new(http.clone(), t.clone(), &a.email)).collect();
         // agenda : celui du Mac s'il est choisi (ou en automatique s'il est déjà autorisé), sinon l'adresse iCal
         use akastan_connectors::calendar::Source;
-        let ics = vault.get(names::CALENDAR_ICS_URL).and_then(|u| IcsSource::new(http.clone(), u.expose(), &settings.mail.gmail_address, tz).ok());
+        let ics = vault.get(names::CALENDAR_ICS_URL).and_then(|u| IcsSource::new(http.clone(), u.expose(), &settings.mail.primary_address(), tz).ok());
         let mac = || Source::Mac(akastan_connectors::calendar_mac::MacSource { exclude: settings.calendar.mac_exclude.clone() });
         let calendar = match settings.calendar.source {
             CalendarSource::Mac => {
@@ -990,8 +1024,8 @@ impl Engine {
                 }
                 Some(Calendar::new(mac(), tz))
             }
-            // agenda Google relié : lu directement chez Google
-            CalendarSource::Auto if google.is_some() => google.clone().map(|t| Calendar::new(Source::Google(akastan_connectors::google::GoogleCalendar::new(http.clone(), t, &settings.mail.gmail_address)), tz)),
+            // agendas Google reliés : lus directement chez Google
+            CalendarSource::Auto if !google_calendars.is_empty() => Some(Calendar::new(Source::Google(google_calendars), tz)),
             CalendarSource::Auto if akastan_connectors::calendar_mac::authorized() => Some(Calendar::new(mac(), tz)),
             CalendarSource::Auto | CalendarSource::Ics => ics.map(|s| Calendar::new(Source::Ics(s), tz)),
         };
@@ -1126,7 +1160,7 @@ impl Engine {
 
         // corrélation inter-silos (agenda × trajets × réservations), au rythme de l'agenda
         if let Some(c) = &calendar {
-            let me = settings.read().await.mail.gmail_address.clone();
+            let me = settings.read().await.mail.primary_address();
             let corr = crate::correlation::Correlation::new(c.clone(), maps.clone(), db.clone(), tz, &me, gmail.is_some());
             corr.attach(pipeline.clone());
             connectors.push(corr);
@@ -1150,6 +1184,7 @@ impl Engine {
             web,
             maps,
             gmail,
+            more_gmail,
             bank,
             weather,
             reminders,
@@ -1244,8 +1279,8 @@ impl Engine {
                 }
             });
         }
-        // Gmail en temps réel
-        if let Some(g) = self.gmail.clone() {
+        // Gmail en temps réel (boîte principale et autres comptes Google suivis)
+        for g in self.gmail.iter().chain(self.more_gmail.iter()).cloned() {
             let (tx, mut rx) = mpsc::channel::<Vec<Event>>(8);
             tokio::spawn(g.watch(tx));
             let me = self.clone();
@@ -2033,7 +2068,7 @@ impl Engine {
     pub async fn refresh_people(&self) {
         use akastan_core::people::{self, Observed};
         let mut seen: std::collections::HashMap<String, Observed> = Default::default();
-        let me = self.settings.read().await.mail.gmail_address.to_lowercase();
+        let me = self.settings.read().await.mail.primary_address().to_lowercase();
         if let Some(g) = &self.gmail {
             let received = g.search("newer_than:30d -in:sent", 300).await.unwrap_or_default();
             let sent = g.search("in:sent newer_than:30d", 200).await.unwrap_or_default();

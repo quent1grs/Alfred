@@ -228,6 +228,8 @@ pub async fn google_access(client: &Client, tokens: &GoogleTokens) -> Result<(St
 /// Jeton Google d'un profil, lu dans son coffre et renouvelé au besoin (pour Gmail et l'agenda).
 pub struct VaultToken {
     pub vault: akastan_core::secrets::Vault,
+    /// Entrée du coffre de ce compte ([`akastan_core::secrets::google_key`]).
+    pub key: String,
     /// Dossier du noyau : identifiants OAuth de l'administrateur (`sso.json`).
     pub core_dir: std::path::PathBuf,
     pub lock: tokio::sync::Mutex<()>,
@@ -236,15 +238,14 @@ pub struct VaultToken {
 impl akastan_connectors::google::AccessToken for VaultToken {
     fn token(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>> {
         Box::pin(async move {
-            use akastan_core::secrets::names::GOOGLE_OAUTH;
             let _g = self.lock.lock().await; // un seul renouvellement à la fois
-            let raw = self.vault.get(GOOGLE_OAUTH).ok_or("Gmail n'est pas relié")?;
+            let raw = self.vault.get(&self.key).ok_or("compte Google non relié")?;
             let tk: GoogleTokens = serde_json::from_str(raw.expose()).map_err(|e| e.to_string())?;
             let c = crate::accounts::Accounts::new(&self.core_dir).sso();
             let client = c.client("google").ok_or("connexion Google non réglée sur le noyau")?;
             let (access, next) = google_access(client, &tk).await?;
             if let Some(n) = next {
-                let _ = self.vault.set(GOOGLE_OAUTH, &serde_json::to_string(&n).map_err(|e| e.to_string())?);
+                let _ = self.vault.set(&self.key, &serde_json::to_string(&n).map_err(|e| e.to_string())?);
             }
             Ok(access)
         })

@@ -5,17 +5,36 @@ use super::*;
 impl SettingsWindow {
     pub(super) fn voice(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
-        let adv = vec![self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx)];
+        // voix choisie par son nom (liste du compte ElevenLabs du serveur) ; l'identifiant brut reste en avancé
+        if self.voices.is_none() {
+            self.fetch(Request::Voices);
+        }
+        let current = s.voice.elevenlabs_voice_id.clone();
+        let voice_row = match self.voices.clone().filter(|v| !v.is_empty()) {
+            Some(mut list) => {
+                if !current.is_empty() && !list.iter().any(|(id, _)| *id == current) {
+                    list.insert(0, (current.clone(), "Voix actuelle".into()));
+                }
+                self.choice_row("voice-pick", "Voix", "", list, &current, |s, v| s.voice.elevenlabs_voice_id = v, cx)
+            }
+            None => row("Voix", if self.failed.contains("voices") { "Liste des voix indisponible (clé ElevenLabs du serveur)." } else { "Chargement des voix…" }, div()),
+        };
+        let adv = vec![
+            self.text_row("voice", "Identifiant de la voix", "", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
+            self.text_row("vmodel", "Modèle ElevenLabs", "", s.voice.elevenlabs_model.clone(), |s, v| s.voice.elevenlabs_model = v, window, cx),
+        ];
         let adv = self.advanced("voice", adv, cx);
+        let mut main = Vec::new();
+        if self.admin {
+            main.push(self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé ElevenLabs", window, cx));
+        }
+        main.push(voice_row);
+        main.push(self.stepper_row("gain", "Volume", "", (s.voice.gain * 100.0).round() as f64, 10.0, 100.0, 5.0, " %", |s, v| s.voice.gain = (v / 100.0) as f32, cx));
         vec![
-            group(Some("Voix d'Alfred"), vec![
-                self.secret_row(names::ELEVENLABS_API_KEY.into(), "Clé ElevenLabs", window, cx),
-                self.text_row("voice", "Voix", "Identifiant de la voix ElevenLabs.", s.voice.elevenlabs_voice_id.clone(), |s, v| s.voice.elevenlabs_voice_id = v, window, cx),
-                self.stepper_row("gain", "Volume", "", (s.voice.gain * 100.0).round() as f64, 10.0, 100.0, 5.0, " %", |s, v| s.voice.gain = (v / 100.0) as f32, cx),
-            ], Some("Seul le texte qu'Alfred prononce part chez ElevenLabs.")),
+            group(Some("Voix d'Alfred"), main, Some("Seul le texte prononcé part chez ElevenLabs.")),
             group(Some("Conversation"), vec![
                 self.toggle_row("wake", "Mot « Alfred »", "Écoute locale du mot d'appel sur vos appareils.", s.voice.wake_word, |s, v| s.voice.wake_word = v, cx),
-                self.toggle_row("barge", "Interruption", "Vous coupez Alfred quand il parle. Toujours possible avec l'annulation d'écho du Mac ; sinon, à activer avec un casque.", s.voice.local_barge_in, |s, v| s.voice.local_barge_in = v, cx),
+                self.toggle_row("barge", "Interruption", "Vous coupez Alfred quand il parle.", s.voice.local_barge_in, |s, v| s.voice.local_barge_in = v, cx),
                 self.stepper_row("idle", "Fin de conversation", "Après ce silence.", s.voice.local_idle_secs as f64, 5.0, 120.0, 5.0, " s", |s, v| s.voice.local_idle_secs = v as u32, cx),
             ], Some("Transcription et fin de parole : Modèles par besoin.")),
             self.voice_id_group(cx),

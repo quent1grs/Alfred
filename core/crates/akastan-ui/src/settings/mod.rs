@@ -367,6 +367,14 @@ pub struct SettingsWindow {
     failed: std::collections::HashSet<&'static str>,
     /// Banques reliées par Enable Banking (demandées une fois à l'ouverture de la page).
     bank_links: Option<Vec<akastan_link::proto::BankLinkInfo>>,
+    /// Capacités du noyau (badge « Indisponible sur ce serveur », autorisations du Mac du noyau).
+    caps: Option<akastan_link::proto::Capabilities>,
+    /// Voix ElevenLabs du serveur (identifiant, nom).
+    voices: Option<Vec<(String, String)>>,
+    /// Connexion Google ouverte par l'administrateur sur le noyau.
+    sso_google: Option<bool>,
+    /// Connexion d'un compte Google en cours (fenêtre du navigateur ouverte).
+    google_busy: bool,
     bank_name: String,
     bank_return: String,
     /// Autorisation ouverte dans le navigateur (en attente de l'adresse de retour).
@@ -495,6 +503,10 @@ impl SettingsWindow {
             in_flight: Default::default(),
             failed: Default::default(),
             bank_links: None,
+            caps: None,
+            voices: None,
+            sso_google: None,
+            google_busy: false,
             bank_name: String::new(),
             bank_return: String::new(),
             bank_waiting: None,
@@ -560,7 +572,10 @@ impl SettingsWindow {
                 self.provider_models.insert(id, models);
             }
             Ok(Response::Me { account }) => self.me = Some(account),
-            Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
+            Ok(Response::Capabilities { caps }) => self.caps = Some(caps),
+            Ok(Response::Voices { voices }) => self.voices = Some(voices),
+            Ok(Response::SsoProviders { google, .. }) => self.sso_google = Some(google),
+            Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
             Ok(Response::Done) if self.pw_pending => {
                 self.pw_pending = false;
                 self.toast = Some(("Mot de passe changé.".into(), false));
@@ -826,7 +841,9 @@ impl SettingsWindow {
             self.toast = Some((e.to_string(), true));
             return Err((secrets, deletes));
         }
-        let services = |s: &Settings| (s.mail.clone(), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
+        // comptes Google : le noyau reconstruit le profil de lui-même
+        let mail = |s: &Settings| akastan_core::settings::Mail { google_accounts: Vec::new(), ..s.mail.clone() };
+        let services = |s: &Settings| (mail(s), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
         // clés lues par le noyau à son démarrage seulement
         let service_secret = |n: &str| {
             [
@@ -1111,11 +1128,15 @@ impl Render for SettingsWindow {
                 Page::Phone => self.phone(window, cx),
                 Page::Memory => {
                     let mut v = self.memory(cx);
-                    v.extend(self.learning_groups(cx));
+                    v.extend(self.learning_groups(window, cx));
                     v
                 }
                 Page::Reminders => self.reminders_page(cx),
-                Page::Privacy => self.privacy(window, cx),
+                Page::Privacy => {
+                    let mut v = vec![self.permissions_group(cx)];
+                    v.extend(self.privacy(window, cx));
+                    v
+                }
                 Page::Models => self.models(cx),
                 Page::Map => self.map(cx),
                 Page::Devices => self.devices_page(window, cx),
@@ -1271,6 +1292,9 @@ fn read_key(req: &Request) -> Option<&'static str> {
         Request::Devices => "devices",
         Request::BankLinks => "banks",
         Request::Accounts => "accounts",
+        Request::Capabilities => "caps",
+        Request::Voices => "voices",
+        Request::SsoProviders => "sso",
         _ => return None,
     })
 }

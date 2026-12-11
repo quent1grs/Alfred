@@ -19,6 +19,17 @@ fn on_runtime<T: Send + 'static>(fut: impl std::future::Future<Output = Result<T
     })
 }
 
+/// Relie un compte Google (Gmail et agenda) au profil, depuis les Réglages ; `add` : un compte de plus, choisi dans
+/// la fenêtre de Google. Rend l'adresse reliée.
+pub fn link_google(remote: Remote, add: bool) -> Pending<String> {
+    on_runtime(async move {
+        match akastan_link::client::sso(&remote, "google", if add { "mail_add" } else { "mail" }, open_browser).await? {
+            Response::MailLinked { email } => Ok(email),
+            _ => Err("Réponse inattendue du noyau.".into()),
+        }
+    })
+}
+
 fn open_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
 }

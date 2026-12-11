@@ -10,28 +10,38 @@ impl SettingsWindow {
         let servers = self.draft.mcp.clone();
         // un membre ne voit et n'ajoute que ses services personnels (« moi-… », HTTPS public)
         let admin = self.admin;
-        let mut out: Vec<AnyElement> = Vec::new();
-        if servers.is_empty() {
-            out.push(group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun serveur. Un serveur MCP donne de nouveaux outils à Alfred (Notion, agenda d'équipe, domotique…).").into_any_element()], None));
-        }
-        let mut cards = Vec::new();
+        let mut rows: Vec<AnyElement> = Vec::new();
         for (i, m) in servers.iter().enumerate() {
             let target = match &m.transport {
-                McpTransport::Http { url, .. } => url.clone(),
+                McpTransport::Http { url, .. } => url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string(),
                 McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
             };
-            let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
-            let st = if st.2.starts_with("activé") { (st.0, st.1, String::new()) } else { st };
-            let kind = if akastan_core::settings::is_personal_mcp(&m.name) {
-                "Personnel · vos clés, pour vous seul"
-            } else if matches!(m.transport, McpTransport::Http { .. }) {
-                "Serveur · distant, pour tous les comptes"
-            } else {
-                "Serveur · programme local, pour tous les comptes"
-            };
-            cards.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, kind, vec![target], st, Dialog::Mcp(i), cx));
+            let personal = akastan_core::settings::is_personal_mcp(&m.name);
+            let st = if m.enabled { self.service_state(&format!("MCP {}", m.name), true) } else { ("Désactivé", rgb(0x8e8e93), String::new()) };
+            let (on, name) = (m.enabled, m.name.clone());
+            let right = div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(div().px(px(7.0)).py(px(1.0)).rounded(px(5.0)).border(px(ds::HAIRLINE)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child(if personal { "Personnel" } else { "Serveur" }))
+                .when(on, |d| d.child(status_text(st.0, st.1)))
+                .child(toggle(SharedString::from(format!("mcp-on-{i}")), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let n = name.clone();
+                    this.save_part(move |s| if let Some(x) = s.mcp.iter_mut().find(|x| x.name == n) { x.enabled = !on }, &[], &[]);
+                    if let Some(x) = this.draft.mcp.get_mut(i) {
+                        x.enabled = !on;
+                    }
+                    cx.notify();
+                })))
+                .child(small_button(SharedString::from(format!("mcp-edit-{i}")), "Modifier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.open_dialog(Dialog::Mcp(i));
+                    cx.notify();
+                })));
+            rows.push(line("⌘", &m.name, &target, right).into_any_element());
         }
-        out.extend(tiles(cards));
+        if rows.is_empty() {
+            rows.push(line("", "Aucun outil", "Un outil MCP donne de nouvelles capacités à Alfred : Notion, Linear, domotique…", div()).into_any_element());
+        }
         // (personnel, distant)
         let add = |personal: bool, http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -52,7 +62,7 @@ impl SettingsWindow {
         };
         // un seul bouton ; l'administrateur dit pour qui est l'outil
         let choosing = admin && self.open.contains("mcp-scope");
-        let add_button = small_button("add-mcp", "+ Ajouter un outil MCP", true);
+        let add_button = small_button("add-mcp", "+ Ajouter", false);
         let add_button = if admin {
             add_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 if !this.open.remove("mcp-scope") {
@@ -63,19 +73,14 @@ impl SettingsWindow {
         } else {
             add_button.on_click(cx.listener(add(true, true)))
         };
-        out.push(div().flex().justify_end().child(add_button).into_any_element());
+        let mut out = vec![group_action("Installés", add_button, rows, None)];
         if choosing {
             out.push(group(Some("Pour qui est cet outil ?"), vec![
-                row("Personnel", "Pour vous seul ; sa clé reste dans votre coffre. Adresse HTTPS.", chip("mcp-p", "Choisir", false).on_click(cx.listener(add(true, true)))),
-                row("Serveur, distant", "Pour tous les comptes. Adresse HTTPS : rien à installer.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
-                row("Serveur, programme local", "Pour tous les comptes. Programme lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
+                row("Personnel", "Pour vous seul, clé dans votre coffre. HTTPS.", chip("mcp-p", "Choisir", false).on_click(cx.listener(add(true, true)))),
+                row("Serveur, distant", "Pour tous les comptes. HTTPS.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
+                row("Serveur, programme local", "Pour tous les comptes. Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
             ], None));
         }
-        out.push(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(if admin {
-            "Préférez les serveurs distants (une adresse HTTPS) : rien à installer sur le noyau. Ils servent à tous les comptes."
-        } else {
-            "Vos services personnels : une adresse HTTPS sur Internet. Leur clé ou connexion reste dans votre coffre, personne d'autre ne s'en sert."
-        }).into_any_element());
         out
     }
 

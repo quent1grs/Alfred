@@ -62,11 +62,13 @@ pub struct Learning {
     pub days: u32,
     /// Journées actives déjà apprises (tenu par le noyau, la nuit).
     pub learned_days: u32,
+    /// Apps jamais relevées (noms tels que dans le Dock ; comparaison sans casse, nom partiel admis).
+    pub exclude_apps: Vec<String>,
 }
 
 impl Default for Learning {
     fn default() -> Self {
-        Self { enabled: true, days: 14, learned_days: 0 }
+        Self { enabled: true, days: 14, learned_days: 0, exclude_apps: vec!["1Password".into(), "Trousseaux d'accès".into(), "Keychain Access".into()] }
     }
 }
 
@@ -74,6 +76,11 @@ impl Learning {
     /// La période court encore (active et pas terminée).
     pub fn running(&self) -> bool {
         self.enabled && self.learned_days < self.days
+    }
+    /// Geste dans une app exclue (jamais gardé).
+    pub fn excluded(&self, app: &str) -> bool {
+        let app = app.to_lowercase();
+        !app.is_empty() && self.exclude_apps.iter().map(|x| x.trim().to_lowercase()).any(|x| !x.is_empty() && app.contains(&x))
     }
     /// Avancement, de 0 à 1.
     pub fn progress(&self) -> f32 {
@@ -535,9 +542,13 @@ pub struct McpServer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mail {
+    /// Adresse Gmail ouverte par mot de passe d'application (connexion manuelle, IMAP).
     pub gmail_address: String,
     /// Expéditeurs traités comme du courrier ordinaire (pas d'analyse approfondie).
     pub standard_senders: Vec<String>,
+    /// Comptes Google reliés par OAuth (« Connecter un compte Google »), dans l'ordre : le premier dont les mails
+    /// sont suivis est la boîte principale (recherche, brouillons, envois).
+    pub google_accounts: Vec<GoogleAccount>,
 }
 
 impl Default for Mail {
@@ -545,7 +556,32 @@ impl Default for Mail {
         Self {
             gmail_address: String::new(),
             standard_senders: vec!["notifications@github.com".into(), "noreply@github.com".into()],
+            google_accounts: Vec::new(),
         }
+    }
+}
+
+impl Mail {
+    /// Adresse de Monsieur : le premier compte Google dont les mails sont suivis, sinon l'adresse manuelle.
+    pub fn primary_address(&self) -> String {
+        self.google_accounts.iter().find(|a| a.mail).map(|a| a.email.clone()).unwrap_or_else(|| self.gmail_address.clone())
+    }
+}
+
+/// Compte Google relié : ses jetons sont dans le coffre du profil ([`crate::secrets::google_key`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoogleAccount {
+    pub email: String,
+    /// Mails suivis (Vigile et factures).
+    pub mail: bool,
+    /// Agenda Google lu.
+    pub calendar: bool,
+}
+
+impl Default for GoogleAccount {
+    fn default() -> Self {
+        Self { email: String::new(), mail: true, calendar: true }
     }
 }
 
@@ -1036,6 +1072,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learning_skips_excluded_apps_and_primary_mail_follows_google() {
+        let l = Learning { exclude_apps: vec!["1password".into(), " ".into()], ..Default::default() };
+        assert!(l.excluded("1Password 8") && !l.excluded("Safari") && !l.excluded(""));
+        let mut m = Mail { gmail_address: "manuel@x.fr".into(), ..Default::default() };
+        assert_eq!(m.primary_address(), "manuel@x.fr");
+        m.google_accounts = vec![GoogleAccount { email: "a@gmail.com".into(), mail: false, calendar: true }, GoogleAccount { email: "b@gmail.com".into(), ..Default::default() }];
+        assert_eq!(m.primary_address(), "b@gmail.com");
+    }
 
     #[test]
     fn server_part_is_split_from_personal_part() {

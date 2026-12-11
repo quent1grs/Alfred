@@ -7,27 +7,154 @@ impl SettingsWindow {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
-        let mut cards = Vec::new();
-        // Internet, cartes et PetKit servent tout le serveur : réglés par l'administrateur
+        if self.caps.is_none() {
+            self.fetch(Request::Capabilities);
+        }
+        if self.sso_google.is_none() {
+            self.fetch(Request::SsoProviders);
+        }
+        let mut out = vec![self.google_group(cx)];
+
+        // sur le Mac du noyau : agenda et rappels (EventKit), Messages
+        let caps = self.caps.clone().unwrap_or_default();
+        let known = self.caps.is_some();
+        let mut mac = Vec::new();
+        let st = self.service_state("Agenda", self.service_configured("agenda"));
+        let info = self.service_info("agenda").into_iter().next().unwrap_or_default();
+        mac.push(if known && !caps.eventkit {
+            line("▦", "Agenda et rappels du Mac", "Calendrier et Rappels du Mac du noyau", unavailable()).into_any_element()
+        } else {
+            self.connection_card("agenda", "▦", rgb(0), "Agenda", "Agendas du Mac, iCloud ou adresse iCal", vec![info], st, Dialog::Service("agenda"), cx)
+        });
+        let imsg = self.draft.text.imessage_from.clone();
+        mac.push(if known && !caps.imessage {
+            line("✉", "iMessage", "Messages du Mac du noyau", unavailable()).into_any_element()
+        } else {
+            let go = small_button("cfg-imsg", if imsg.is_empty() { "Configurer" } else { "Modifier" }, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.page = Page::Phone;
+                cx.notify();
+            }));
+            line("✉", "iMessage", if imsg.is_empty() { "Alfred vous répond dans Messages" } else { &imsg }, go).into_any_element()
+        });
+        out.push(group(Some("Sur le Mac du noyau"), mac, None));
+
+        // services : ceux du serveur (Internet, cartes, PetKit) sont réglés par l'administrateur
         let admin = self.admin;
-        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| admin || !matches!(s.0, "internet" | "cartes" | "petkit")) {
+        let mut rows = Vec::new();
+        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| s.0 != "gmail" && s.0 != "agenda" && (admin || !matches!(s.0, "internet" | "cartes" | "petkit"))) {
             let st = self.service_state(medic, self.service_configured(id));
             let info = self.service_info(id);
-            cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
+            rows.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
         }
-        let mut out = vec![div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Cliquez sur un service pour le régler. Alfred lit ; il n'envoie ni ne paie rien sans votre accord.").into_any_element()];
-        out.extend(tiles(cards));
+        out.push(group(Some("Services"), rows, None));
         out.push(
-            div()
-                .flex()
-                .justify_end()
-                .child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            text_link("to-mcp", "Un autre service ? Ajoutez un outil MCP ›")
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.page = Page::Mcp;
                     cx.notify();
-                })))
+                }))
                 .into_any_element(),
         );
         out
+    }
+
+    /// Comptes Google : un bouton pour en relier un (OAuth dans le navigateur), puis une ligne par compte avec ses
+    /// mails et son agenda ; l'adresse IMAP manuelle en dernier recours.
+    fn google_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let accounts = self.draft.mail.google_accounts.clone();
+        let ready = self.sso_google != Some(false);
+        let busy = self.google_busy;
+        let connect = div()
+            .id("google-connect")
+            .h(px(32.0))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(8.0))
+            .border(px(ds::BORDER))
+            .border_color(P.secondary_border)
+            .bg(P.secondary_fill)
+            .text_size(px(ds::CAPTION.size))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(P.secondary_text)
+            .child(crate::design::icons::brand_icon(crate::design::icons::Brand::Google, 14.0))
+            .child(if busy { "Connexion dans le navigateur…" } else { "Connecter un compte Google" })
+            .when(ready && !busy, |d| {
+                d.cursor_pointer().hover(|s| s.bg(P.secondary_hover)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.link_google(cx)))
+            })
+            .when(!ready, |d| d.opacity(0.5));
+        let primary = accounts.iter().find(|a| a.mail).map(|a| a.email.clone());
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (i, a) in accounts.iter().enumerate() {
+            let (mail, cal, email) = (a.mail, a.calendar, a.email.clone());
+            let sub = if primary.as_deref() == Some(a.email.as_str()) { "Boîte principale : recherche, brouillons, envois" } else if a.mail { "Mails surveillés : Vigile et factures" } else { "" };
+            let right = div()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .child(labeled_toggle(SharedString::from(format!("g-mail-{i}")), "Mails", mail).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.save_part(move |s| if let Some(x) = s.mail.google_accounts.get_mut(i) { x.mail = !mail }, &[], &[]);
+                    cx.notify();
+                })))
+                .child(labeled_toggle(SharedString::from(format!("g-cal-{i}")), "Agenda", cal).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.save_part(move |s| if let Some(x) = s.mail.google_accounts.get_mut(i) { x.calendar = !cal }, &[], &[]);
+                    cx.notify();
+                })))
+                .child(small_button(SharedString::from(format!("g-out-{i}")), "Déconnecter", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let e = email.clone();
+                    this.save_part(move |s| s.mail.google_accounts.retain(|x| x.email != e), &[], &[]);
+                    this.toast = Some((format!("{email} déconnecté."), false));
+                    cx.notify();
+                })));
+            rows.push(line(crate::design::icons::brand_icon(crate::design::icons::Brand::Google, 16.0), &a.email, sub, right).into_any_element());
+        }
+        // connexion manuelle (mot de passe d'application) : une ligne si elle sert, sinon un lien discret
+        let manual = !self.draft.mail.gmail_address.is_empty();
+        if manual {
+            let st = self.service_state("Gmail", self.service_configured("gmail"));
+            let addr = self.draft.mail.gmail_address.clone();
+            rows.push(self.connection_card("gmail", "✉", rgb(0), &addr, "", vec!["IMAP · mot de passe d'application".into()], st, Dialog::Service("gmail"), cx));
+        }
+        if rows.is_empty() {
+            rows.push(line("", if ready { "Aucun compte relié" } else { "Connexion Google pas encore ouverte" }, if ready { "Mails (Vigile, factures) et agenda, en un clic." } else { "L'administrateur règle d'abord les identifiants Google (Administration)." }, div()).into_any_element());
+        }
+        let mut el = div().flex().flex_col().child(group_action("Comptes Google", connect, rows, None));
+        if !manual {
+            el = el.child(text_link("imap-manual", "Ajouter une adresse IMAP manuellement").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.open_dialog(Dialog::Service("gmail"));
+                cx.notify();
+            })));
+        }
+        el.into_any_element()
+    }
+
+    /// Relie un compte Google : la fenêtre de Google s'ouvre dans le navigateur ; au retour, le noyau reconstruit
+    /// le profil et les réglages sont relus.
+    fn link_google(&mut self, cx: &mut Context<Self>) {
+        let add = !self.draft.mail.google_accounts.is_empty();
+        let fut = crate::live::link_google(self.remote.clone(), add);
+        self.google_busy = true;
+        self.toast = None;
+        cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+            let r = fut.await;
+            let ok = r.is_ok();
+            let _ = this.update(cx, |w, cx| {
+                w.google_busy = false;
+                w.toast = Some(match r {
+                    Ok(email) => (format!("{email} relié. Alfred lit ses mails et son agenda d'ici quelques secondes."), false),
+                    Err(e) => (e, true),
+                });
+                cx.notify();
+            });
+            if ok {
+                // le profil se reconstruit : réglages relus une fois la liaison rouverte
+                cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                let _ = this.update(cx, |w, _| w.send(Request::Settings));
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn service_configured(&self, id: &str) -> bool {

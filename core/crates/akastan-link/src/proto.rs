@@ -126,6 +126,10 @@ pub enum Request {
     Devices,
     RevokeDevice { id: String },
     Medic,
+    /// Ce que le noyau sait faire sur sa machine (agenda du Mac, iMessage, son, navigateur).
+    Capabilities,
+    /// Voix ElevenLabs du compte du serveur (nom et identifiant), pour les choisir par leur nom.
+    Voices,
     /// Essai d'un besoin (conversation, voix…) : bout de phrase, latence.
     Try { need: String },
     /// Fin de l'assistant de démarrage.
@@ -253,6 +257,9 @@ pub enum Response {
     PairCode { code: String, #[serde(default)] invitation: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },
     Medic { report: MedicReport },
+    Capabilities { caps: Capabilities },
+    /// (identifiant, nom)
+    Voices { voices: Vec<(String, String)> },
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
     BankLinks { items: Vec<BankLinkInfo> },
@@ -406,4 +413,24 @@ impl std::fmt::Debug for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Password(***)")
     }
+}
+
+/// Capacités du noyau, selon le système qui l'héberge : ce qui manque s'affiche « Indisponible sur ce serveur ».
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    /// « macos », « linux »…
+    pub os: String,
+    /// Agenda et rappels du Mac (EventKit).
+    pub eventkit: bool,
+    /// Messages du Mac (iMessage, SMS relayés par l'iPhone).
+    pub imessage: bool,
+    /// Micro et haut-parleur sur la machine du noyau.
+    pub audio: bool,
+    /// Navigateur intégré (Chromium).
+    pub browser: bool,
+    /// Autorisations macOS du noyau (absentes hors Mac) : agenda, rappels, accès complet au disque (iMessage).
+    pub calendar_access: Option<bool>,
+    pub reminders_access: Option<bool>,
+    pub full_disk_access: Option<bool>,
 }
