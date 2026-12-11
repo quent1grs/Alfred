@@ -32,8 +32,28 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::design::{self as ds, Palette, alpha};
 
-/// Les réglages suivent la palette sombre du design system : encre, fond liquide, verre fumé.
-const P: Palette = Palette::dark();
+/// Palette sombre du design system, assagie façon Linear : accent indigo, bouton principal blanc perle,
+/// boutons secondaires mats sans biseau.
+const P: Palette = Palette {
+    accent: ds::rgba_const(0x5e6ad2ff),
+    accent_soft: ds::rgba_const(0x5e6ad233),
+    on_accent: ds::rgba_const(0x0d0e12ff),
+    button_top: ds::rgba_const(0xededefff),
+    button_bottom: ds::rgba_const(0xededefff),
+    button_top_hover: ds::rgba_const(0xffffffff),
+    button_bottom_hover: ds::rgba_const(0xffffffff),
+    button_pressed_top: ds::rgba_const(0xd4d4d8ff),
+    button_pressed_bottom: ds::rgba_const(0xd4d4d8ff),
+    button_border: ds::rgba_const(0xededefff),
+    button_border_hover: ds::rgba_const(0xffffffff),
+    button_bevel: ds::rgba_const(0xffffff00),
+    secondary_fill: ds::rgba_const(0x1b1e28ff),
+    secondary_hover: ds::rgba_const(0x242836ff),
+    secondary_border: ds::rgba_const(0xffffff14),
+    secondary_bevel: ds::rgba_const(0xffffff00),
+    secondary_text: ds::rgba_const(0xd4d4d8ff),
+    ..Palette::dark()
+};
 
 /// Fond principal façon Linear : encre presque noire, surfaces un cran au-dessus, filets à 8 %.
 fn c_window() -> Rgba {
@@ -47,6 +67,16 @@ fn c_card() -> Rgba {
 }
 fn c_sep() -> Rgba {
     rgba(0xffffff14)
+}
+/// Groupe encadré façon Linear : surface un cran au-dessus du fond, bord à 6 %, filets internes à 4 %.
+fn c_group() -> Rgba {
+    rgb(0x13151c)
+}
+fn c_group_border() -> Rgba {
+    rgba(0xffffff0f)
+}
+fn c_inner_sep() -> Rgba {
+    rgba(0xffffff0a)
 }
 fn c_text() -> Rgba {
     P.text
@@ -264,6 +294,8 @@ impl Page {
 }
 
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
+/// Choix d'un menu déroulant.
+type Pick = Rc<dyn Fn(&mut SettingsWindow, String)>;
 
 mod account;
 mod admin;
@@ -295,14 +327,14 @@ enum Dialog {
 type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str, &'static str, Option<&'static str>);
 
 const SERVICES: [ServiceSpec; 8] = [
-    ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
+    ("gmail", "Gmail", "✉", 0xff453a, "Mails triés par le Vigile ; envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
-    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (Enable Banking ou GoCardless, lecture seule).", "Banque", None),
-    ("internet", "Internet", "◍", 0x0a84ff, "Recherche avec les moteurs de votre choix (essayés dans l'ordre) et lecture de pages.", "Internet", Some("internet")),
+    ("banque", "Banque", "€", 0x30d158, "Soldes et prélèvements à venir, en lecture seule.", "Banque", None),
+    ("internet", "Internet", "◍", 0x0a84ff, "Recherche web et lecture de pages.", "Internet", Some("internet")),
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
-    ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets et lieux autour (OpenStreetMap) ; transports en commun (Navitia).", "Cartes", None),
-    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état (niveau, bac plein, passages du chat) et commandes (nettoyer, désodoriser…).", "PetKit", None),
+    ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets, lieux et transports en commun.", "Cartes", None),
+    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état et commandes.", "PetKit", None),
 ];
 
 struct Field {
@@ -953,7 +985,7 @@ impl SettingsWindow {
             Dialog::Mcp(i) => {
                 let m = self.draft.mcp.get(*i)?.clone();
                 let el = self.mcp_group(*i, &m, window, cx);
-                (vec![el], Some("Seulement des serveurs de confiance : leurs outils agissent pour Alfred."), Some(format!("mcp:{}", m.name)))
+                (vec![el], Some("Serveurs de confiance seulement : ils agissent pour Alfred."), Some(format!("mcp:{}", m.name)))
             }
         };
         let testable = self.testable(&d);
@@ -1054,12 +1086,12 @@ impl SettingsWindow {
             .when(!on, |d| d.hover(|s| s.bg(P.tertiary_hover)))
             .cursor_pointer()
             .child(div().w(px(18.0)).flex_none().text_size(px(13.0)).text_color(if on { P.text } else { P.text_secondary }).child(sec.glyph()))
-            .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(sec.title()))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(sec.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 if this.dialog.is_some() {
                     this.close_dialog(false);
                 }
-                this.open.remove("voice-menu");
+                this.open.retain(|o| !o.starts_with("menu:"));
                 this.page = first;
                 this.failed.clear();
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
@@ -1096,7 +1128,7 @@ impl Render for SettingsWindow {
             c.update(cx, |c, _| c.stop());
         }
         let sidebar = div()
-            .w(px(208.0))
+            .w(px(220.0))
             .flex_none()
             .h_full()
             .flex()
@@ -1107,7 +1139,13 @@ impl Render for SettingsWindow {
             .bg(c_sidebar())
             .border_r(px(ds::HAIRLINE))
             .border_color(c_sep())
-            .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
+            .child(
+                div().mb(px(10.0)).child(
+                    Input::new(&self.search)
+                        .prefix(div().text_size(px(12.0)).text_color(c_muted()).child("⌕"))
+                        .suffix(div().px(px(5.0)).h(px(18.0)).flex().items_center().rounded(px(4.0)).border(px(1.0)).border_color(c_sep()).text_size(px(10.0)).text_color(c_faint()).child("⌘F")),
+                ),
+            )
             .children({
                 let admin = self.admin;
                 let current = page.section();
@@ -1140,7 +1178,7 @@ impl Render for SettingsWindow {
                     v.extend(self.privacy(window, cx));
                     v
                 }
-                Page::Models => self.models(cx),
+                Page::Models => self.models(window, cx),
                 Page::Map => self.map(cx),
                 Page::Devices => self.devices_page(window, cx),
                 Page::Medic => self.medic_page(cx),
@@ -1241,11 +1279,11 @@ impl Render for SettingsWindow {
                                 })))
                         })
                         .when(!dirty && needs_restart, |d| {
-                            d.child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Les services modifiés seront pris en compte au redémarrage du noyau."))
+                            d.child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Pris en compte au redémarrage du noyau."))
                                 .child(small_button("restart", "Redémarrer le noyau", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.send(Request::RestartCore);
                                     this.needs_restart = false;
-                                    this.toast = Some(("Le noyau redémarre ; reconnexion automatique dans quelques secondes.".into(), false));
+                                    this.toast = Some(("Le noyau redémarre ; reconnexion dans quelques secondes.".into(), false));
                                     cx.notify();
                                 })))
                         }),
@@ -1267,6 +1305,14 @@ impl Render for SettingsWindow {
             .font_family(FONT)
             .text_color(c_text())
             .bg(c_window())
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                // ⌘F : la recherche des réglages
+                if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
+                    let h = gpui_kit::Focusable::focus_handle(this.search.read(cx), cx);
+                    window.focus(&h, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(sidebar)
             .child(content)
     }

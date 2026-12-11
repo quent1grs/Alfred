@@ -8,7 +8,7 @@ impl SettingsWindow {
             return vec![loading("Lecture du compte…")];
         };
         let Some(a) = me else {
-            return vec![loading("Cet appareil n'est relié à aucun compte : votre serveur Alfred ne demande pas de connexion.")];
+            return vec![loading("Aucun compte : ce serveur ne demande pas de connexion.")];
         };
         let how = match a.provider.as_str() {
             "google" => "Google",
@@ -58,14 +58,14 @@ impl SettingsWindow {
                         })),
                     ),
                 ],
-                Some("Le mot de passe ne quitte cet appareil que chiffré, vers votre serveur Alfred, qui n'en garde qu'une empreinte."),
+                Some("Envoyé chiffré ; le serveur n'en garde qu'une empreinte."),
             ));
         }
         out.push(group(
             Some("Cet appareil"),
             vec![row(
                 "Se déconnecter",
-                "Cet appareil revient à l'écran de connexion. Vos données restent sur le serveur.",
+                "Retour à la connexion ; vos données restent sur le serveur.",
                 small_button("sign-out", "Se déconnecter", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.send(Request::SignOut);
                     this.me = Some(None);

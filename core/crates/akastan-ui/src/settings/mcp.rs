@@ -48,7 +48,7 @@ impl SettingsWindow {
             rows.push(div().flex().flex_col().child(line("⌘", &m.name, &target, right)).when_some(panel, |d, p| d.child(p)).into_any_element());
         }
         if rows.is_empty() {
-            rows.push(line("", "Aucun outil", "Un outil MCP donne de nouvelles capacités à Alfred : Notion, Linear, domotique…", div()).into_any_element());
+            rows.push(line("", "Aucun outil", "De nouvelles capacités : Notion, Linear, domotique…", div()).into_any_element());
         }
         // (personnel, distant)
         let add = |personal: bool, http: bool| {
@@ -161,7 +161,7 @@ impl SettingsWindow {
         });
         let vars_row = row(
             if is_stdio { "Variables secrètes" } else { "En-têtes supplémentaires" },
-            if is_stdio { "Noms séparés par des virgules ; leurs valeurs vont dans le trousseau." } else { "Rarement utile : en-têtes secrets en plus de la connexion détectée." },
+            if is_stdio { "Noms séparés par des virgules ; valeurs au coffre." } else { "Rarement utile : en-têtes secrets supplémentaires." },
             div().w(px(240.0)).child(self.input(&key("vars"), &vars.join(", "), if is_stdio { "NOTION_TOKEN, …" } else { "X-Workspace, …" }, false, c, window, cx)),
         );
         let mut var_rows = Vec::new();
@@ -180,7 +180,7 @@ impl SettingsWindow {
         let sensitive = m.sensitive;
         adv.push(row(
             "Contenu sensible",
-            "Avec un cerveau cloud, chaque appel demande votre accord et ce qu'il renvoie part pseudonymisé.",
+            "Cerveau en ligne : accord à chaque appel, données masquées.",
             toggle(SharedString::from(key("sens")), sensitive).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let _ = this.edit(|s| if let Some(m) = at(s, i) { m.sensitive = !sensitive });
                 cx.notify();
@@ -291,7 +291,7 @@ impl SettingsWindow {
             let n = name.clone();
             rows.push(row(
                 "Outils en lecture seule",
-                "Déclarés comme tels par le serveur : les autoriser sans validation.",
+                "Outils en lecture seule : autorisés sans validation.",
                 small_button(SharedString::from(format!("ro-{name}")), "Autoriser", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let ro = ro.clone();
                     this.set_mcp_autonomous(&n, move |list| {
@@ -325,7 +325,7 @@ impl SettingsWindow {
                 }))),
             ));
         }
-        Some(group(Some("Outils"), rows, Some("Un outil « avec votre accord » est préparé par Alfred puis attend votre feu vert.")))
+        Some(group(Some("Outils"), rows, Some("« Avec accord » : préparé, puis attend votre feu vert.")))
     }
 
     /// Change la liste des outils autonomes d'un serveur et l'enregistre tout de suite.

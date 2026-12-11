@@ -96,8 +96,7 @@ pub(super) fn health_row(name: &str, place: &str, health: Health, latency: Optio
         .flex()
         .items_center()
         .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(8.0))
+        .py(px(10.0))
         .child(div().size(px(9.0)).rounded_full().bg(color))
         .child(div().flex_1().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).child(name.to_string())).child(div().text_size(px(11.0)).text_color(c_muted()).child(caption)))
         .child(div().text_size(px(12.0)).text_color(c_muted()).child(latency.map(|l| format!("{l} ms")).unwrap_or_default()))
@@ -106,7 +105,7 @@ pub(super) fn health_row(name: &str, place: &str, health: Health, latency: Optio
 
 /// Bloc d'attente (données en route depuis le noyau).
 pub(super) fn loading(text: &str) -> AnyElement {
-    group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
+    group(None, vec![div().py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
 }
 
 pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
@@ -132,18 +131,24 @@ pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyE
 }
 
 pub(super) fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
-    // plat, façon réglages de GitHub : un titre, des lignes séparées d'un filet, pas de carte
+    // encadré façon Linear / réglages de macOS : un titre au-dessus, les lignes dans une surface unie, filets internes
+    let last = rows.len().saturating_sub(1);
     div()
         .flex()
         .flex_col()
-        .when_some(title, |d, t| d.child(div().pb(px(ds::S2)).text_size(px(ds::BODY.size)).font_weight(FontWeight::SEMIBOLD).child(t.to_string())))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .when(!rows.is_empty(), |d| d.border_t(px(ds::HAIRLINE)).border_color(c_sep()))
-                .children(rows.into_iter().map(|r| div().border_b(px(ds::HAIRLINE)).border_color(c_sep()).child(r))),
-        )
+        .when_some(title, |d, t| d.child(div().pb(px(ds::S2)).px(px(2.0)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_string())))
+        .when(!rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .bg(c_group())
+                    .border(px(ds::HAIRLINE))
+                    .border_color(c_group_border())
+                    .rounded(px(10.0))
+                    .children(rows.into_iter().enumerate().map(move |(i, r)| div().px(px(16.0)).py(px(2.0)).when(i < last, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_inner_sep())).child(r))),
+            )
+        })
         .when_some(footer, |d, f| d.child(div().pt(px(ds::S2)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
 }
@@ -163,10 +168,11 @@ pub(super) fn small_button(id: impl Into<ElementId>, label: &str, primary: bool)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
+        .rounded(px(7.0))
         .border(px(ds::BORDER))
         .text_size(px(ds::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .cursor_pointer()
         .child(label.to_string());
     if primary {
@@ -203,6 +209,19 @@ pub(super) fn step_button(id: impl Into<ElementId>, label: &'static str) -> gpui
         .hover(|s| s.bg(P.secondary_hover).text_color(c_text()))
         .cursor_pointer()
         .child(label)
+}
+
+/// Barre de progression fine (4 px) remplie d'indigo, pourcentage en chiffres tabulaires à droite.
+pub(super) fn progress_bar(frac: f32) -> AnyElement {
+    let f = frac.clamp(0.0, 1.0);
+    div()
+        .w(px(200.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(div().flex_1().h(px(4.0)).rounded_full().bg(rgba(0xffffff1a)).child(div().h_full().w(gpui_kit::relative(f)).rounded_full().bg(c_accent())))
+        .child(div().w(px(36.0)).flex().justify_end().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(format!("{} %", (f * 100.0).round() as u32)))
+        .into_any_element()
 }
 
 /// Pastille de choix compacte (formule, âge).
@@ -416,30 +435,182 @@ impl SettingsWindow {
         row(title, caption, seg)
     }
 
-    /// Choix parmi une liste construite à la volée (fournisseurs…).
+    /// Choix parmi une liste construite à la volée (fournisseurs…) : menu déroulant fermé sur une ligne.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn choice_row(&self, id: &str, title: &str, caption: &str, options: Vec<(String, String)>, selected: &str, write: fn(&mut Settings, String), cx: &mut Context<Self>) -> AnyElement {
-        let seg = div().flex().flex_wrap().p(px(2.0)).gap(px(2.0)).rounded(px(7.0)).bg(c_control()).children(options.into_iter().map(|(value, label)| {
-            let on = value == selected;
-            div()
-                .id(SharedString::from(format!("{id}-{value}")))
-                .px(px(10.0))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .when(on, |d| d.bg(rgba(0xffffff33)).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let v = value.clone();
-                    let _ = this.edit(|s| write(s, v));
-                    cx.notify();
-                }))
+        let pick: Pick = Rc::new(move |this, v| {
+            let _ = this.edit(|s| write(s, v));
+        });
+        row(title, caption, self.dropdown(id, 220.0, options, selected, pick, cx))
+    }
+
+    /// Menu déroulant : bouton fermé (« Claude (abonnement) ▾ »), liste défilante de 280 px au plus, refermée au
+    /// choix ou au clic à côté. Un seul ouvert à la fois (clé `menu:<id>` dans `open`).
+    pub(super) fn dropdown(&self, id: &str, width: f32, options: Vec<(String, String)>, selected: &str, pick: Pick, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("menu:{id}");
+        let opened = self.open.contains(&key);
+        let shown = options.iter().find(|(v, _)| v == selected).map(|(_, l)| l.clone()).unwrap_or_else(|| if selected.is_empty() { "Aucun".into() } else { selected.to_string() });
+        let k = key.clone();
+        let button = div()
+            .id(SharedString::from(format!("dd-{id}")))
+            .h(px(32.0))
+            .w(px(width))
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .rounded(px(7.0))
+            .border(px(1.0))
+            .border_color(P.secondary_border)
+            .bg(P.secondary_fill)
+            .cursor_pointer()
+            .hover(|s| s.bg(P.secondary_hover))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(ds::CAPTION.size)).text_color(P.secondary_text).child(shown))
+            .child(div().text_size(px(10.0)).text_color(c_muted()).child("▾"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let was = this.open.contains(&k);
+                this.open.retain(|o| !o.starts_with("menu:"));
+                if !was {
+                    this.open.insert(k.clone());
+                }
+                cx.notify();
+            }));
+        let menu = opened.then(|| {
+            let sel = selected.to_string();
+            let items = options.into_iter().enumerate().map(|(n, (value, label))| {
+                let on = value == sel;
+                let (pick, k) = (pick.clone(), key.clone());
+                div()
+                    .id(SharedString::from(format!("{id}-opt-{n}")))
+                    .h(px(30.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .text_size(px(ds::CAPTION.size))
+                    .when(on, |d| d.bg(P.accent_soft).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.hover(|s| s.bg(P.secondary_hover)))
+                    .cursor_pointer()
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(on, |d| d.child(div().text_size(px(11.0)).text_color(c_accent()).child("✓")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        pick(this, value.clone());
+                        this.open.remove(&k);
+                        cx.notify();
+                    }))
+            });
+            let k = key.clone();
+            gpui_kit::deferred(
+                gpui_kit::anchored().snap_to_window_with_margin(px(8.0)).child(
+                    div()
+                        .id(SharedString::from(format!("{id}-menu")))
+                        .occlude()
+                        .mt(px(4.0))
+                        .w(px(width.max(240.0)))
+                        .max_h(px(280.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .bg(c_card())
+                        .border(px(1.0))
+                        .border_color(rgba(0xffffff1f))
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.open.remove(&k);
+                            cx.notify();
+                        }))
+                        .children(items),
+                ),
+            )
+            .with_priority(1)
+        });
+        div().flex().flex_col().child(button).children(menu).into_any_element()
+    }
+
+    /// Pastille supprimable (« 1Password × »).
+    pub(super) fn removable_chip(&self, id: String, label: &str, remove: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h(px(26.0))
+            .pl(px(10.0))
+            .pr(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(6.0))
+            .bg(P.secondary_fill)
+            .border(px(1.0))
+            .border_color(P.secondary_border)
+            .text_size(px(ds::CAPTION.size))
+            .child(label.to_string())
+            .child(
+                div()
+                    .id(SharedString::from(id))
+                    .size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .text_color(c_muted())
+                    .hover(|s| s.bg(P.secondary_hover).text_color(c_text()))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        remove(this, cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Liste en pastilles avec « + Ajouter » (champ qui s'ouvre sous la ligne). Enregistrée aussitôt.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chips_row(&mut self, key: &str, title: &str, caption: &str, values: &[String], write: fn(&mut Settings, Vec<String>), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let adding = self.open.contains(&format!("add:{key}"));
+        let chips: Vec<AnyElement> = values
+            .iter()
+            .map(|v| {
+                let (all, gone) = (values.to_vec(), v.clone());
+                self.removable_chip(format!("{key}-x-{v}"), v, move |this, _| {
+                    let list = all.iter().filter(|x| **x != gone).cloned().collect();
+                    let _ = this.edit(|s| write(s, list));
+                }, cx)
+            })
+            .collect();
+        let k = key.to_string();
+        let add = small_button(SharedString::from(format!("{key}-add")), if adding { "Fermer" } else { "+ Ajouter" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let o = format!("add:{k}");
+            if !this.open.remove(&o) {
+                this.open.insert(o);
+            }
+            this.fields.remove(&format!("{k}-new"));
+            this.admin_draft.remove(&format!("{k}-new"));
+            cx.notify();
         }));
-        row(title, caption, div().max_w(px(330.0)).child(seg))
+        let mut body = div().flex().flex_col().child(row(title, caption, add)).child(
+            div().pb(px(12.0)).flex().flex_wrap().gap(px(6.0)).when(values.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).text_color(c_faint()).child("Aucune."))).children(chips),
+        );
+        if adding {
+            let fk = format!("{key}-new");
+            let field = self.admin_input(&fk, "", "Nom", false, window, cx);
+            let (k, list) = (key.to_string(), values.to_vec());
+            let ok = small_button(SharedString::from(format!("{key}-ok")), "Ajouter", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let fk = format!("{k}-new");
+                let typed = this.admin_draft.remove(&fk).unwrap_or_default();
+                let mut l = list.clone();
+                for t in typed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if !l.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        l.push(t.to_string());
+                    }
+                }
+                let _ = this.edit(|s| write(s, l));
+                this.fields.remove(&fk);
+                this.open.remove(&format!("add:{k}"));
+                cx.notify();
+            }));
+            body = body.child(div().pb(px(12.0)).flex().items_center().gap(px(8.0)).child(field).child(ok));
+        }
+        body.into_any_element()
     }
 
     /// Ligne d'une connexion : icône, nom, une ligne d'infos ; à droite, statut discret et « Configurer » ou

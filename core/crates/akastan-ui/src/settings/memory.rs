@@ -61,7 +61,7 @@ impl SettingsWindow {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… », ou laissez-le noter ce que vous lui confiez.").into_any_element());
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… ».").into_any_element());
         }
         let count = notes.len();
         // personnes : déduites des échanges, jamais saisies
@@ -199,7 +199,7 @@ impl SettingsWindow {
                 .into_any_element()
         });
         folds.push(self.fold("mem:episodes", "Conversations", &format!("{ep_n} résumé(s) · gardés 30 jours"), clear_history, rows, cx));
-        vec![group(Some("Mémoire d'Alfred"), folds, Some("Chiffrée sur le noyau. Jamais de mot de passe ni de code. Rangée chaque nuit par le modèle local."))]
+        vec![group(Some("Mémoire d'Alfred"), folds, Some("Chiffrée sur le noyau, rangée chaque nuit en local."))]
     }
 
     /// Ligne repliée : titre, résumé, « Afficher » et une action ; le contenu se déplie dessous.

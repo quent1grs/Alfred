@@ -16,15 +16,15 @@ impl SettingsWindow {
         // la conversation part-elle vers un modèle cloud ? (cerveau de la maison ou du téléphone)
         let cloud = s.conversation_in_cloud();
         let (state, caption) = if cloud {
-            ("Active", "Votre cerveau de conversation est dans le cloud : mails, banque, agenda et serveurs MCP sensibles y partent pseudonymisés.")
+            ("Active", "Cerveau en ligne : les données sensibles partent masquées.")
         } else {
-            ("Inutile", "Votre cerveau de conversation est local : rien ne quitte la maison.")
+            ("Inutile", "Cerveau local : rien ne quitte la maison.")
         };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
                 row("Pseudonymisation", caption, div().text_size(px(13.0)).text_color(c_muted()).child(state)),
-            ], Some("Noms, adresses, courriels, téléphones et IBAN sont remplacés en local (« [PERSON_1] ») avant l'envoi, puis remis dans les phrases d'Alfred. Les noms demandent le modèle local (Ollama) ; sans lui, seuls courriels, téléphones, IBAN et cartes sont masqués.")),
-            group(Some("Identifiants de sites"), sites, Some("Pour le navigateur d'Alfred : le noyau les remplit lui-même sur ce site seulement ; le modèle ne les voit jamais. ⚠️ Pas de carte bancaire.")),
+            ], Some("Noms, adresses, IBAN… masqués en local avant l'envoi.")),
+            group(Some("Identifiants de sites"), sites, Some("Remplis par le noyau, jamais vus du modèle. Pas de carte.")),
             div()
                 .id("to-map")
                 .flex()
@@ -146,7 +146,7 @@ impl SettingsWindow {
         }
         vec![
             board.into_any_element(),
-            div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Vert : local (rien ne sort de chez vous). Orange : service en ligne. Un clic ouvre le réglage ; l'état et les latences sont dans Alfred Medic.").into_any_element(),
+            div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Vert : local. Orange : en ligne. Un clic ouvre le réglage.").into_any_element(),
         ]
     }
 }

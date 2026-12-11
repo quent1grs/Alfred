@@ -6,7 +6,7 @@ use akastan_link::proto::AccountInfo;
 
 impl SettingsWindow {
     /// Champ de la page Administration : la saisie reste dans `admin_draft` jusqu'au bouton de son groupe.
-    fn admin_input(&mut self, key: &str, value: &str, placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn admin_input(&mut self, key: &str, value: &str, placeholder: &str, masked: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let k = key.to_string();
         let commit: Commit = Rc::new(move |this, v| {
             this.admin_draft.insert(k.clone(), v);
@@ -125,7 +125,7 @@ impl SettingsWindow {
             })))),
             div().py(px(10.0)).flex().flex_wrap().gap(px(6.0)).when(cfg.allowed_domains.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Aucun domaine."))).children(chips).into_any_element(),
         ];
-        out.push(group(Some("Inscription"), rows, Some("Les autres attendent votre accord, sauf si l'inscription est ouverte.")));
+        out.push(group(Some("Inscription"), rows, Some("Les autres attendent votre accord.")));
 
         // comptes
         let mut rows: Vec<AnyElement> = Vec::new();
@@ -133,9 +133,9 @@ impl SettingsWindow {
             rows.push(self.account_row(a, cx));
         }
         if rows.is_empty() {
-            rows.push(row("Aucun compte", "Le premier qui se connecte (Google ou Discord) devient administrateur et garde le profil actuel.", div()));
+            rows.push(row("Aucun compte", "Le premier connecté devient administrateur.", div()));
         }
-        out.push(group(Some("Comptes"), rows, Some("Chaque membre a son propre Alfred : ses mails, son agenda, sa mémoire, sa voix. Une personne non invitée attend votre accord.")));
+        out.push(group(Some("Comptes"), rows, Some("Chaque membre a son Alfred : mails, agenda, mémoire, voix.")));
 
         // invitations
         let mut rows = vec![row("Inviter par courriel", "Entre aussitôt avec cette adresse vérifiée.", div().flex().items_center().gap(px(8.0)).child(self.admin_input("invite", "", "prenom@exemple.fr", false, window, cx)).child(small_button("invite-go", "Inviter", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {

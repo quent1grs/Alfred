@@ -40,7 +40,7 @@ impl SettingsWindow {
             cx.notify();
         }));
         let code = self.pair_code.clone();
-        let mut rows = vec![row("Code d'appairage", "Sur le même Wi-Fi : à saisir dans Akastan sur le nouvel appareil.", match &code {
+        let mut rows = vec![row("Code d'appairage", "Même Wi-Fi : à saisir sur le nouvel appareil.", match &code {
             // le texte ne se sélectionne pas : bouton « Copier » à côté
             Some((c, _)) => {
                 let typed = c.clone();
@@ -64,14 +64,14 @@ impl SettingsWindow {
                 this.toast = Some(("Invitation copiée : envoyez-la au nouvel appareil.".into(), false));
                 cx.notify();
             }));
-            rows.push(row("De n'importe où", "L'invitation joint ce noyau sans être à la maison : collez-la dans Akastan sur le nouvel appareil.", copy));
+            rows.push(row("De n'importe où", "À coller sur le nouvel appareil, même hors de la maison.", copy));
         }
-        out.push(group(Some("Ajouter un appareil"), rows, Some("Valable 10 minutes, une seule fois. Le lien est chiffré de bout en bout ; aucun port n'est ouvert sur la box.")));
+        out.push(group(Some("Ajouter un appareil"), rows, Some("10 minutes, une fois. Chiffré de bout en bout.")));
         if self.loaded {
             let url = self.draft.general.update_url.clone();
             out.push(group(Some("Mises à jour"), vec![
-                self.text_row("upd", "Adresse du manifeste", "HTTPS ; seule une mise à jour signée par votre clé est proposée.", url, |s, v| s.general.update_url = v, window, cx),
-            ], Some("Le noyau vérifie chaque jour et vous prévient ; l'installation reste votre geste.")));
+                self.text_row("upd", "Adresse du manifeste", "HTTPS ; seules les mises à jour signées passent.", url, |s, v| s.general.update_url = v, window, cx),
+            ], Some("Vérifiées chaque jour ; vous décidez de l'installation.")));
         }
         out
     }
