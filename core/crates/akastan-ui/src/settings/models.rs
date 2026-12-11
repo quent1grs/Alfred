@@ -77,7 +77,7 @@ impl SettingsWindow {
                 _ => true,
             };
             let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", c_success(), String::new()) } else { ("Clé manquante", c_warning(), String::new()) };
-            cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), cx));
+            cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), window, cx));
         }
         out.extend(tiles(cards));
         out.push(
@@ -88,7 +88,7 @@ impl SettingsWindow {
                 .gap(px(8.0))
                 .child(div().text_size(px(12.0)).text_color(c_muted()).child("Ajouter :"))
                 .children(CATALOGUE.iter().enumerate().map(|(n, c)| {
-                    small_button(SharedString::from(format!("add-prov-{n}")), c.label, n == 0).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    small_button(SharedString::from(format!("add-prov-{n}")), c.label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let c = &CATALOGUE[n];
                         this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                         let _ = this.edit(|st| {

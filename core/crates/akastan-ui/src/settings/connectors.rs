@@ -3,7 +3,7 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn connectors(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
@@ -13,7 +13,7 @@ impl SettingsWindow {
         if self.sso_google.is_none() {
             self.fetch(Request::SsoProviders);
         }
-        let mut out = vec![self.google_group(cx)];
+        let mut out = vec![self.google_group(window, cx)];
 
         // sur le Mac du noyau : agenda et rappels (EventKit), Messages
         let caps = self.caps.clone().unwrap_or_default();
@@ -24,7 +24,7 @@ impl SettingsWindow {
         mac.push(if known && !caps.eventkit {
             line("▦", "Agenda et rappels du Mac", "Calendrier et Rappels du Mac du noyau", unavailable()).into_any_element()
         } else {
-            self.connection_card("agenda", "▦", rgb(0), "Agenda", "Agendas du Mac, iCloud ou adresse iCal", vec![info], st, Dialog::Service("agenda"), cx)
+            self.connection_card("agenda", "▦", rgb(0), "Agenda", "Agendas du Mac, iCloud ou adresse iCal", vec![info], st, Dialog::Service("agenda"), window, cx)
         });
         let imsg = self.draft.text.imessage_from.clone();
         mac.push(if known && !caps.imessage {
@@ -44,7 +44,7 @@ impl SettingsWindow {
         for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| s.0 != "gmail" && s.0 != "agenda" && (admin || !matches!(s.0, "internet" | "cartes" | "petkit"))) {
             let st = self.service_state(medic, self.service_configured(id));
             let info = self.service_info(id);
-            rows.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
+            rows.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), window, cx));
         }
         out.push(group(Some("Services"), rows, None));
         out.push(
@@ -60,7 +60,7 @@ impl SettingsWindow {
 
     /// Comptes Google : un bouton pour en relier un (OAuth dans le navigateur), puis une ligne par compte avec ses
     /// mails et son agenda ; l'adresse IMAP manuelle en dernier recours.
-    fn google_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn google_group(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let accounts = self.draft.mail.google_accounts.clone();
         let ready = self.sso_google != Some(false);
         let busy = self.google_busy;
@@ -114,17 +114,28 @@ impl SettingsWindow {
         if manual {
             let st = self.service_state("Gmail", self.service_configured("gmail"));
             let addr = self.draft.mail.gmail_address.clone();
-            rows.push(self.connection_card("gmail", "✉", rgb(0), &addr, "", vec!["IMAP · mot de passe d'application".into()], st, Dialog::Service("gmail"), cx));
+            rows.push(self.connection_card("gmail", "✉", rgb(0), &addr, "", vec!["IMAP · mot de passe d'application".into()], st, Dialog::Service("gmail"), window, cx));
         }
         if rows.is_empty() {
             rows.push(line("", if ready { "Aucun compte relié" } else { "Connexion Google pas encore ouverte" }, if ready { "Mails (Vigile, factures) et agenda, en un clic." } else { "L'administrateur règle d'abord les identifiants Google (Administration)." }, div()).into_any_element());
         }
         let mut el = div().flex().flex_col().child(group_action("Comptes Google", connect, rows, None));
         if !manual {
-            el = el.child(text_link("imap-manual", "Ajouter une adresse IMAP manuellement").on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.open_dialog(Dialog::Service("gmail"));
+            let opened = self.dialog == Some(Dialog::Service("gmail"));
+            el = el.child(text_link("imap-manual", if opened { "Connexion IMAP manuelle ▾" } else { "Connexion IMAP manuelle ›" }).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if opened {
+                    this.close_dialog(false);
+                } else {
+                    if this.dialog.is_some() {
+                        this.close_dialog(false);
+                    }
+                    this.open_dialog(Dialog::Service("gmail"));
+                }
                 cx.notify();
             })));
+            if let Some(p) = self.inline_panel(Dialog::Service("gmail"), window, cx) {
+                el = el.child(p);
+            }
         }
         el.into_any_element()
     }

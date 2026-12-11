@@ -127,7 +127,7 @@ pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyE
                 .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
                 .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string()))),
         )
-        .child(div().flex_none().max_w(px(320.0)).child(control))
+        .child(div().flex_none().child(control))
         .into_any_element()
 }
 
@@ -146,11 +146,6 @@ pub(super) fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&
         )
         .when_some(footer, |d, f| d.child(div().pt(px(ds::S2)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
-}
-
-/// Titre d'une partie dans une section (« Compte », « Profil »…).
-pub(super) fn subhead(title: &str) -> AnyElement {
-    div().pt(px(ds::S4)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(title.to_uppercase()).into_any_element()
 }
 
 /// Interrupteur du design system.
@@ -450,13 +445,28 @@ impl SettingsWindow {
     /// Ligne d'une connexion : icône, nom, une ligne d'infos ; à droite, statut discret et « Configurer » ou
     /// « Modifier », qui ouvre la fenêtre de réglage de ce service (enregistrée à part).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, _tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, _tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let todo = state.0 == "À configurer";
         let sub = info.into_iter().find(|l| !l.is_empty()).unwrap_or_else(|| purpose.to_string());
-        let open = small_button(SharedString::from(format!("cfg-{key}")), if todo { "Configurer" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            this.open_dialog(dialog.clone());
+        let opened = self.dialog.as_ref() == Some(&dialog);
+        let d = dialog.clone();
+        let open = small_button(SharedString::from(format!("cfg-{key}")), if opened { "Replier" } else if todo { "Configurer" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if this.dialog.as_ref() == Some(&d) {
+                this.close_dialog(false);
+            } else {
+                if this.dialog.is_some() {
+                    this.close_dialog(false);
+                }
+                this.open_dialog(d.clone());
+            }
             cx.notify();
         }));
-        line(glyph.to_string(), name, &sub, div().flex().items_center().gap(px(12.0)).when(!todo, |d| d.child(status_text(state.0, state.1))).child(open)).into_any_element()
+        let panel = self.inline_panel(dialog, window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .child(line(glyph.to_string(), name, &sub, div().flex().items_center().gap(px(12.0)).when(!todo, |d| d.child(status_text(state.0, state.1))).child(open)))
+            .when_some(panel, |d, p| d.child(p))
+            .into_any_element()
     }
 }

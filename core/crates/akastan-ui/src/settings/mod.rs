@@ -35,17 +35,18 @@ use crate::design::{self as ds, Palette, alpha};
 /// Les réglages suivent la palette sombre du design system : encre, fond liquide, verre fumé.
 const P: Palette = Palette::dark();
 
+/// Fond principal façon Linear : encre presque noire, surfaces un cran au-dessus, filets à 8 %.
 fn c_window() -> Rgba {
-    P.window
+    rgb(0x0d0e12)
 }
 fn c_sidebar() -> Rgba {
     alpha(rgb(0xffffff), 0.025)
 }
 fn c_card() -> Rgba {
-    P.surface
+    rgb(0x15171e)
 }
 fn c_sep() -> Rgba {
-    P.line
+    rgba(0xffffff14)
 }
 fn c_text() -> Rgba {
     P.text
@@ -243,7 +244,7 @@ impl Section {
             Section::Services => &[Page::Connectors, Page::Phone],
             Section::Voice => &[Page::Voice, Page::Models, Page::Brain],
             Section::Mcp => &[Page::Mcp],
-            Section::System => &[Page::Memory, Page::Privacy, Page::Devices, Page::Home, Page::Medic, Page::Map],
+            Section::System => &[Page::Privacy, Page::Medic, Page::Devices, Page::Home, Page::Map, Page::Memory],
             Section::Admin => &[Page::Admin],
         }
     }
@@ -405,7 +406,6 @@ pub struct SettingsWindow {
     autosave_armed: bool,
     /// Profil de l'accueil (prénom, formule, âge), gardé sur ce Mac.
     profile: crate::services::Profile,
-    aurora: Entity<crate::design::aurora::Aurora>,
     dark_applied: bool,
     /// Lien au noyau, pour l'enregistrement de la voix (ses phrases se jugent sur ce Mac).
     remote: Remote,
@@ -526,7 +526,6 @@ impl SettingsWindow {
             autosave_at: None,
             autosave_armed: false,
             profile: crate::services::Profile::load(),
-            aurora: cx.new(crate::design::aurora::Aurora::new),
             dark_applied: false,
             remote: link,
             calib: None,
@@ -910,120 +909,122 @@ impl SettingsWindow {
         self.dialog_base = None;
     }
 
-    /// Fenêtre de configuration : en-tête, champs, Tester / Annuler / Enregistrer.
-    fn dialog_view(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (title, subtitle, glyph, tint, body, footer, test): (String, String, String, Rgba, Vec<AnyElement>, Option<&'static str>, Option<String>) = match &d {
+    /// L'élément visé par le réglage ouvert existe-t-il encore ?
+    fn dialog_exists(&self, d: &Dialog) -> bool {
+        match d {
+            Dialog::Service(id) => SERVICES.iter().any(|x| x.0 == *id),
+            Dialog::Provider(i) => *i < self.draft.providers.len(),
+            Dialog::Mcp(i) => *i < self.draft.mcp.len(),
+        }
+    }
+
+    /// L'essai a-t-il de quoi tourner ? Pas sans la clé qu'il demande.
+    fn testable(&self, d: &Dialog) -> bool {
+        match d {
+            Dialog::Service(id) => self.service_configured(id),
+            Dialog::Provider(i) => self.draft.providers.get(*i).is_some_and(|p| match p.kind {
+                ProviderKind::OpenAi | ProviderKind::Anthropic if !p.local => {
+                    let k = secrets::provider_key(&p.id);
+                    self.secrets.contains(&k) || self.pending_secrets.contains_key(&k)
+                }
+                _ => true,
+            }),
+            Dialog::Mcp(_) => true,
+        }
+    }
+
+    /// Réglage d'une connexion, déplié sous sa ligne (plus de fenêtre flottante) : champs, puis Tester / Annuler /
+    /// Enregistrer. Rien n'est enregistré avant « Enregistrer » : il contient des clés.
+    fn inline_panel(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.dialog.as_ref() != Some(&d) {
+            return None;
+        }
+        let (body, footer, test): (Vec<AnyElement>, Option<&'static str>, Option<String>) = match &d {
             Dialog::Service(id) => {
-                let (_, t, g, tint, purpose, _, test) = SERVICES.iter().find(|x| x.0 == *id).copied()?;
+                let test = SERVICES.iter().find(|x| x.0 == *id)?.6;
                 let (rows, footer) = self.service_rows(id, window, cx);
-                (t.into(), purpose.into(), g.into(), rgb(tint), rows, footer, test.map(String::from))
+                (rows, footer, test.map(String::from))
             }
             Dialog::Provider(i) => {
                 let p = self.draft.providers.get(*i)?.clone();
                 let el = self.provider_group(*i, &p, window, cx);
-                (p.label.clone(), "Fournisseur de modèles".into(), "✦".into(), Page::Brain.tint(), vec![el], None, Some(format!("fournisseur:{}", p.id)))
+                (vec![el], None, Some(format!("fournisseur:{}", p.id)))
             }
             Dialog::Mcp(i) => {
                 let m = self.draft.mcp.get(*i)?.clone();
                 let el = self.mcp_group(*i, &m, window, cx);
-                (m.name.clone(), "Serveur MCP : de nouveaux outils pour Alfred".into(), "⌘".into(), Page::Mcp.tint(), vec![el], Some("Ajoutez seulement des serveurs de confiance : leurs outils agissent pour Alfred. Les actions qui écrivent demandent votre accord."), Some(format!("mcp:{}", m.name)))
+                (vec![el], Some("Seulement des serveurs de confiance : leurs outils agissent pour Alfred."), Some(format!("mcp:{}", m.name)))
             }
         };
+        let testable = self.testable(&d);
         let result = test.as_ref().and_then(|t| self.tries.get(t).cloned());
-        let dialog_dirty = self.dialog_base.as_ref().is_none_or(|b| b.0 != self.draft || b.1 != self.pending_secrets || b.2 != self.pending_deletes);
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(20.0))
-            .py(px(16.0))
-            .border_b(px(0.5))
-            .border_color(c_sep())
-            .child(div().size(px(36.0)).rounded(px(9.0)).bg(tint).flex().items_center().justify_center().text_size(px(17.0)).text_color(rgb(0xffffff)).child(glyph))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(px(12.0)).text_color(c_muted()).child(subtitle)));
+        let dirty = self.dialog_base.as_ref().is_none_or(|b| b.0 != self.draft || b.1 != self.pending_secrets || b.2 != self.pending_deletes);
         let n = body.len();
         let content = div()
-            .id("dialog-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(20.0))
-            .py(px(16.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(div().flex().flex_col().rounded(px(10.0)).bg(c_card()).border(px(0.5)).border_color(rgba(0xffffff0f)).children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r))))
-                    .when_some(footer, |d, f| d.child(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(f.to_string()))),
-            );
-        let test_key = test.clone();
+            .px(px(16.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)))
+            .when_some(footer, |d, f| d.child(div().pb(px(8.0)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(f.to_string())));
         let foot = div()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .px(px(20.0))
-            .py(px(14.0))
-            .border_t(px(0.5))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t(px(ds::HAIRLINE))
             .border_color(c_sep())
-            .when_some(test_key, |d, t| {
-                d.child(small_button("dlg-test", "Tester", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    // l'essai porte sur ce qui est enregistré : on enregistre d'abord
-                    if this.dirty() {
-                        this.save_dialog();
-                        if this.toast.as_ref().is_some_and(|t| t.1) {
-                            cx.notify();
-                            return;
+            .when_some(test, |d, t| {
+                let b = small_button("dlg-test", "Tester", false);
+                d.child(if testable {
+                    b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // l'essai porte sur ce qui est enregistré : on enregistre d'abord
+                        if this.dirty() {
+                            this.save_dialog();
+                            if this.toast.as_ref().is_some_and(|t| t.1) {
+                                cx.notify();
+                                return;
+                            }
                         }
-                    }
-                    this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
-                    this.send(Request::Try { need: t.clone() });
-                    cx.notify();
-                })))
+                        this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
+                        this.send(Request::Try { need: t.clone() });
+                        cx.notify();
+                    }))
+                } else {
+                    b.opacity(0.4).cursor_default()
+                })
             })
-            .child(div().flex_1().min_w_0().text_size(px(12.0)).truncate().when_some(result, |d, (ok, ms, detail)| {
+            .child(div().flex_1().min_w_0().text_size(px(ds::CAPTION.size)).truncate().when_some(result, |d, (ok, ms, detail)| {
                 let color = if detail.ends_with('…') { c_muted() } else if ok { c_success() } else { c_danger() };
                 d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
             }))
-            .when(dialog_dirty, |d| {
+            .when(dirty, |d| {
                 d.child(small_button("dlg-cancel", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.close_dialog(false);
                     cx.notify();
                 })))
             })
-            .child(small_button("dlg-save", if dialog_dirty { "Tout enregistrer" } else { "Fermer" }, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(small_button("dlg-save", if dirty { "Enregistrer" } else { "Fermer" }, dirty).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.save_dialog();
                 if !this.toast.as_ref().is_some_and(|t| t.1) {
                     this.close_dialog(true);
                 }
                 cx.notify();
             })));
-        let toast = self.toast.clone().filter(|t| t.1);
-        let card = div()
-            .w(px(560.0))
-            .max_h(px(620.0))
-            .flex()
-            .flex_col()
-            .rounded(px(14.0))
-            .bg(c_window())
-            .border(px(0.5))
-            .border_color(rgba(0xffffff26))
-            .shadow_lg()
-            .child(header)
-            .child(content)
-            .when_some(toast, |d, (m, _)| d.child(div().px(px(20.0)).py(px(8.0)).text_size(px(12.0)).text_color(c_danger()).child(m)))
-            .child(foot);
+        let error = self.toast.clone().filter(|t| t.1);
         Some(
             div()
-                .id("dialog-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000099))
+                .mb(px(12.0))
                 .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .child(card)
+                .flex_col()
+                .rounded(px(8.0))
+                .bg(c_card())
+                .border(px(1.0))
+                .border_color(c_sep())
+                .child(content)
+                .when_some(error, |d, (m, _)| d.child(div().px(px(16.0)).py(px(6.0)).text_size(px(ds::CAPTION.size)).text_color(c_danger()).child(m)))
+                .child(foot)
                 .into_any_element(),
         )
     }
@@ -1055,6 +1056,10 @@ impl SettingsWindow {
             .child(div().w(px(18.0)).flex_none().text_size(px(13.0)).text_color(if on { P.text } else { P.text_secondary }).child(sec.glyph()))
             .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(sec.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.dialog.is_some() {
+                    this.close_dialog(false);
+                }
+                this.open.remove("voice-menu");
                 this.page = first;
                 this.failed.clear();
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
@@ -1091,7 +1096,8 @@ impl Render for SettingsWindow {
             c.update(cx, |c, _| c.stop());
         }
         let sidebar = div()
-            .w(px(236.0))
+            .w(px(208.0))
+            .flex_none()
             .h_full()
             .flex()
             .flex_col()
@@ -1100,7 +1106,7 @@ impl Render for SettingsWindow {
             .px(px(ds::S3))
             .bg(c_sidebar())
             .border_r(px(ds::HAIRLINE))
-            .border_color(P.line)
+            .border_color(c_sep())
             .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
             .children({
                 let admin = self.admin;
@@ -1115,7 +1121,6 @@ impl Render for SettingsWindow {
         let page = if page.allowed(self.admin) { page } else { Page::General };
         let section = page.section();
         let pages: Vec<Page> = section.pages().iter().copied().filter(|p| p.allowed(self.admin)).collect();
-        let many = pages.len() > 1;
         let mut groups = Vec::new();
         for p in pages {
             let part = match p {
@@ -1126,14 +1131,12 @@ impl Render for SettingsWindow {
                 Page::Connectors => self.connectors(window, cx),
                 Page::Voice => self.voice(window, cx),
                 Page::Phone => self.phone(window, cx),
-                Page::Memory => {
-                    let mut v = self.memory(cx);
-                    v.extend(self.learning_groups(window, cx));
-                    v
-                }
+                Page::Memory => self.memory(cx),
                 Page::Reminders => self.reminders_page(cx),
                 Page::Privacy => {
+                    // en haut, ce qui s'actionne : autorisations, apprentissage et apps exclues
                     let mut v = vec![self.permissions_group(cx)];
+                    v.extend(self.learning_groups(window, cx));
                     v.extend(self.privacy(window, cx));
                     v
                 }
@@ -1152,9 +1155,7 @@ impl Render for SettingsWindow {
                 Page::Mail | Page::Advanced => Vec::new(),
             };
             let part = if self.loaded || matches!(p, Page::Devices | Page::Medic | Page::Home | Page::Admin | Page::Account) { part } else { vec![loading("Connexion au noyau…")] };
-            if many && !part.is_empty() {
-                groups.push(subhead(p.title()));
-            }
+            // chaque groupe porte déjà son titre : pas de second en-tête de page
             groups.extend(part);
         }
         self.autosave_tick(cx);
@@ -1178,27 +1179,31 @@ impl Render for SettingsWindow {
         let dirty = self.dialog.is_none() && (url_pending || invalid || !self.pending_deletes.is_empty());
         let needs_restart = self.needs_restart;
         let pending_text = if url_pending { "Nouvelle adresse de mise à jour : à confirmer." } else if invalid { "Réglage invalide : corrigez-le, il s'enregistrera tout seul." } else { "Clés à retirer du coffre." };
+        // colonne centrée de 820 px au plus : rien ne déborde à 760 px de fenêtre, pas de vide à droite en plein écran
+        let column = || div().w_full().max_w(px(820.0)).mx_auto().px(px(32.0));
         let content = div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .child(
-                div()
-                    .h(px(76.0))
-                    .flex()
-                    .items_end()
-                    .pb(px(ds::S3))
-                    .px(px(ds::S8))
-                    .child(div().flex_1().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(section.title()))
-                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
+                div().h(px(76.0)).flex_none().flex().items_end().pb(px(ds::S3)).child(
+                    column()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(section.title()))
+                        .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
+                ),
             )
             .child(
                 div()
-                    .id("content")
+                    // une zone de défilement par section : chaque section s'ouvre en haut
+                    .id(SharedString::from(format!("content-{}", section.title())))
                     .flex_1()
+                    .min_w_0()
                     .overflow_y_scroll()
-                    .child(div().w_full().flex().flex_col().gap(px(ds::S6)).px(px(ds::S8)).pt(px(ds::S4)).pb(px(90.0)).max_w(px(760.0)).children(groups)),
+                    .child(column().flex().flex_col().gap(px(ds::S6)).pt(px(ds::S4)).pb(px(90.0)).children(groups)),
             )
             .when_some(toast, |d, (msg, err)| {
                 d.child(
@@ -1247,8 +1252,7 @@ impl Render for SettingsWindow {
                 )
             });
 
-        let dialog = self.dialog.clone().and_then(|d| self.dialog_view(d, window, cx));
-        if self.dialog.is_some() && dialog.is_none() {
+        if self.dialog.as_ref().is_some_and(|d| !self.dialog_exists(d)) {
             self.close_dialog(true); // l'élément a été retiré
         }
         if !self.dark_applied {
@@ -1263,10 +1267,8 @@ impl Render for SettingsWindow {
             .font_family(FONT)
             .text_color(c_text())
             .bg(c_window())
-            .child(self.aurora.clone())
             .child(sidebar)
             .child(content)
-            .when_some(dialog, |d, dl| d.child(dl))
     }
 }
 
@@ -1275,7 +1277,7 @@ pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalCheck
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some("Réglages d'Akastan".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
-        window_min_size: Some(size(px(860.0), px(560.0))),
+        window_min_size: Some(size(px(760.0), px(520.0))),
         focus: true,
         ..Default::default()
     };

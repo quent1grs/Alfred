@@ -3,7 +3,7 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn mcp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
@@ -33,11 +33,19 @@ impl SettingsWindow {
                     }
                     cx.notify();
                 })))
-                .child(small_button(SharedString::from(format!("mcp-edit-{i}")), "Modifier", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_dialog(Dialog::Mcp(i));
+                .child(small_button(SharedString::from(format!("mcp-edit-{i}")), if self.dialog == Some(Dialog::Mcp(i)) { "Replier" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if this.dialog == Some(Dialog::Mcp(i)) {
+                        this.close_dialog(false);
+                    } else {
+                        if this.dialog.is_some() {
+                            this.close_dialog(false);
+                        }
+                        this.open_dialog(Dialog::Mcp(i));
+                    }
                     cx.notify();
                 })));
-            rows.push(line("⌘", &m.name, &target, right).into_any_element());
+            let panel = self.inline_panel(Dialog::Mcp(i), window, cx);
+            rows.push(div().flex().flex_col().child(line("⌘", &m.name, &target, right)).when_some(panel, |d, p| d.child(p)).into_any_element());
         }
         if rows.is_empty() {
             rows.push(line("", "Aucun outil", "Un outil MCP donne de nouvelles capacités à Alfred : Notion, Linear, domotique…", div()).into_any_element());
@@ -46,6 +54,9 @@ impl SettingsWindow {
         let add = |personal: bool, http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.open.remove("mcp-scope");
+                if this.dialog.is_some() {
+                    this.close_dialog(false);
+                }
                 this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
                 let pre = if personal || !this.admin { akastan_core::settings::PERSONAL_MCP } else { "" };
                 let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("{pre}serveur-{n}"))).unwrap_or(1);
@@ -93,35 +104,21 @@ impl SettingsWindow {
             McpTransport::Stdio { command, args, env } => (true, std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "), env.clone()),
             McpTransport::Http { url, headers } => (false, url.clone(), headers.clone()),
         };
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .child(div().size(px(26.0)).rounded(px(6.0)).bg(Page::Mcp.tint()).flex().items_center().justify_center().text_size(px(13.0)).child("⌘"))
-            .child(div().flex().flex_col().child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).child(m.name.clone())).child(div().text_size(px(11.0)).text_color(c_muted()).child(if is_stdio { "Commande locale" } else { "Serveur distant" })))
-            .child(div().flex_1())
-            .child(small_button(SharedString::from(format!("rm-mcp-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        // la ligne de la liste porte déjà l'icône, le nom et l'interrupteur : ici, seulement ce qui se règle
+        let header = row(
+            if is_stdio { "Commande locale" } else { "Serveur distant" },
+            "",
+            small_button(SharedString::from(format!("rm-mcp-{name}")), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 let name = name.clone();
                 this.delete_secret_prefix(&format!("mcp:{name}:"));
                 let _ = this.edit(|s| s.mcp.retain(|m| m.name != name));
                 this.fields.retain(|k, _| !k.starts_with("mcp:"));
                 cx.notify();
-            })))
-            .into_any_element();
+            })),
+        );
         // clé stable pendant qu'on renomme le serveur (sinon chaque lettre recrée le champ et lui fait perdre la main)
         let key = |f: &str| format!("mcp:{i}:{f}");
         let mut rows = vec![header];
-        let enabled = m.enabled;
-        rows.push(row(
-            "Activé",
-            if enabled { "Ses outils sont proposés à Alfred." } else { "Renseignez-le, puis activez-le." },
-            toggle(SharedString::from(key("on")), enabled).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                let _ = this.edit(|s| if let Some(m) = at(s, i) { m.enabled = !enabled });
-                cx.notify();
-            })),
-        ));
         let c: Commit = Rc::new(move |this, v| {
             let mut name = v.trim().to_lowercase();
             // le préfixe personnel ne se retire pas, et ne s'invente pas pour un service du serveur

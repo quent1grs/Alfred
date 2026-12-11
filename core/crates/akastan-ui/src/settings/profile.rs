@@ -68,12 +68,35 @@ impl SettingsWindow {
         let name_field = self.input("p-name", &name, "Votre prénom", false, commit, window, cx);
         let current = self.profile.address;
         let custom = current.is_none() && (self.open.contains("custom-call") || !self.draft.general.user_name.trim().is_empty());
+        // contrôle segmenté sur une ligne : Monsieur | Madame | Prénom | Personnalisé
+        let seg = |id: SharedString, label: String, on: bool| {
+            div()
+                .id(id)
+                .flex_none()
+                .px(px(10.0))
+                .h(px(28.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .text_size(px(ds::CAPTION.size))
+                .whitespace_nowrap()
+                .when(on, |d| d.bg(P.secondary_hover).border(px(ds::BORDER)).border_color(P.line_strong).font_weight(FontWeight::MEDIUM))
+                .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
+                .cursor_pointer()
+                .child(label)
+        };
         let forms = div()
             .flex()
-            .flex_wrap()
-            .gap(px(ds::S2))
+            .flex_none()
+            .p(px(2.0))
+            .gap(px(2.0))
+            .rounded(px(8.0))
+            .bg(c_card())
+            .border(px(1.0))
+            .border_color(c_sep())
             .children(Address::ALL.into_iter().map(|a| {
-                chip(SharedString::from(format!("p-form-{a:?}")), a.label(), current == Some(a)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let label = if a.label().starts_with("Par ") { "Prénom".to_string() } else { a.label().to_string() };
+                seg(SharedString::from(format!("p-form-{a:?}")), label, current == Some(a)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.profile.address = Some(a);
                     this.profile.save();
                     this.open.remove("custom-call");
@@ -83,7 +106,7 @@ impl SettingsWindow {
                     cx.notify();
                 }))
             }))
-            .child(chip("p-form-custom", "Personnalisé", custom).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(seg("p-form-custom".into(), "Personnalisé".into(), custom).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.profile.address = None;
                 this.profile.save();
                 this.open.insert("custom-call".into());
@@ -91,13 +114,13 @@ impl SettingsWindow {
                 cx.notify();
             })));
         let mut rows = vec![
-            row("Prénom", "Pour vos e-mails et vos signatures.", div().w(px(260.0)).child(name_field)),
+            row("Prénom", "Pour vos e-mails et signatures.", div().w(px(240.0)).child(name_field)),
             row("Alfred vous appelle", "", forms),
         ];
         if custom {
             let call = self.draft.general.user_name.clone();
             let c: Commit = Rc::new(|this, v| this.edit(|s| s.general.user_name = v.trim().to_string()));
-            rows.push(row("", "Comme il vous appellera, par exemple « Docteur » ou « Capitaine ».", div().w(px(260.0)).child(self.input("call", &call, "Votre appellation", false, c, window, cx))));
+            rows.push(row("Appellation", "Par exemple « Docteur ».", div().w(px(240.0)).child(self.input("call", &call, "Votre appellation", false, c, window, cx))));
         }
         vec![group(
             Some("Identité"),
