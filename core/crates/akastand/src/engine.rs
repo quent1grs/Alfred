@@ -2457,8 +2457,16 @@ impl Engine {
     async fn system_action(self: &Arc<Self>, name: &str, context: &Value) {
         let note = match name {
             "akastan.reglage.annuler" => {
+                // Alfred se tait net (haut-parleur vidé, réponse en cours abandonnée), puis dit ce qui est annulé
+                let home = self.home.lock().await.clone();
+                if let Some(h) = &home {
+                    let _ = h.send(HomeCommand::Interrupt);
+                }
                 let said = self.personal.undo(context["id"].as_u64()).await.unwrap_or_else(|e| e);
-                Some(format!("[Monsieur a annulé le dernier réglage depuis le HUD : {said}]"))
+                if let Some(h) = &home {
+                    let _ = h.send(HomeCommand::Say { note: format!("[Monsieur a annulé le dernier réglage depuis le HUD : {said}]"), text: said });
+                }
+                None
             }
             "akastan.alarme.arreter" => self.alarms.stop().await.map(|_| "[Monsieur a arrêté l'alarme depuis le HUD]".to_string()),
             "akastan.alarme.activer" => {

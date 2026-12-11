@@ -119,6 +119,8 @@ pub enum HomeCommand {
     Act { text: String, speak: bool },
     /// Monsieur coupe la parole à Alfred (son appareil a déjà vidé le haut-parleur).
     Interrupt,
+    /// Phrase fixe dite telle quelle, sans passer par le cerveau (« Débrief annulé. ») ; `note` est notée pour Alfred.
+    Say { text: String, note: String },
     Stop,
 }
 

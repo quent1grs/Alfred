@@ -144,12 +144,31 @@ impl Personal {
         let before = before.ok_or("Plus rien à annuler : les 15 secondes sont passées.")?;
         tracing::info!("réglage annulé");
         self.change(move |s| {
+            let said = undone(&PersonalPart::of(s), &before);
             before.apply(s);
-            Ok("C'est annulé.".into())
+            Ok(said)
         })
         .await
         .map(|(said, _)| said)
     }
+}
+
+/// Ce qu'une annulation défait, à dire tel quel : « Débrief annulé. »
+fn undone(now: &PersonalPart, before: &PersonalPart) -> String {
+    let said: Vec<&str> = [
+        (now.debrief != before.debrief, "Débrief annulé."),
+        (now.briefing != before.briefing, "Briefing annulé."),
+        (now.quiet != before.quiet, "Heures calmes annulées."),
+        (now.city != before.city, "Changement de ville annulé."),
+        (now.away_min != before.away_min, "Délai d'absence annulé."),
+        (now.form != before.form, "Changement de formule annulé."),
+        (now.first_name != before.first_name, "Changement de prénom annulé."),
+        (now.ambience != before.ambience, "Changement d'ambiance annulé."),
+    ]
+    .into_iter()
+    .filter_map(|(changed, s)| changed.then_some(s))
+    .collect();
+    if said.is_empty() { "C'est annulé.".into() } else { said.join(" ") }
 }
 
 /// Changement vérifié : la partie serveur ne bouge pas, les réglages restent valides.
@@ -275,7 +294,7 @@ pub fn undo_action(p: Arc<Personal>) -> ActionSpec {
         json!({"type": "object", "properties": {}}),
         move |_: Value| {
             let p = p.clone();
-            async move { p.undo(None).await.map(|said| json!({"ok": true, "a_dire": said})).map_err(Error::InvalidParams) }
+            async move { p.undo(None).await.map(|said| json!({"ok": true, "a_dire": said, "consigne": "Dis exactement a_dire, rien de plus."})).map_err(Error::InvalidParams) }
         },
     )
     .autonomous()
@@ -340,5 +359,19 @@ mod tests {
         s.phone.debrief_time = "19:30".into();
         before.apply(&mut s);
         assert_eq!(PersonalPart::of(&s), before);
+    }
+    #[test]
+    fn undo_says_what_it_undoes() {
+        let mut s = Settings::default();
+        let before = PersonalPart::of(&s);
+        s.phone.debrief_time = "19:30".into();
+        assert_eq!(undone(&PersonalPart::of(&s), &before), "Débrief annulé.");
+        let before = PersonalPart::of(&s);
+        set_personal(&mut s, &json!({"reglage": "ville", "valeur": "Paris"})).unwrap();
+        assert_eq!(undone(&PersonalPart::of(&s), &before), "Changement de ville annulé.");
+        let before = PersonalPart::of(&s);
+        set_personal(&mut s, &json!({"reglage": "heures_calmes", "debut": 21, "fin": 9})).unwrap();
+        assert_eq!(undone(&PersonalPart::of(&s), &before), "Heures calmes annulées.");
+        assert_eq!(undone(&before, &before), "C'est annulé.");
     }
 }

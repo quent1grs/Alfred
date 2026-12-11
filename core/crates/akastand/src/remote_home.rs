@@ -417,6 +417,16 @@ impl RemoteHome {
                     hide_at = None;
                 }
                 HomeCommand::Interrupt => self.voice.flush(),
+                HomeCommand::Say { text, note } => {
+                    if let Some(c) = conv.as_mut() {
+                        c.session.note(&note).await;
+                        c.last_activity = Instant::now();
+                    }
+                    self.say_text(&text).await;
+                    if conv.is_some() {
+                        self.hud(HudCommand::Presence(Presence::Listening));
+                    }
+                }
                 HomeCommand::Alert { urgent, summary } => {
                     // alertes arrivées ensemble : une seule annonce, concrète
                     let mut alerts = vec![(urgent, summary)];
