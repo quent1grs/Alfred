@@ -27,6 +27,8 @@ impl SettingsWindow {
                 self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions de la journée partent chez ce fournisseur." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
                 self.choice_row("m-local", "Modèle local (Vigile, données sensibles)", "Ollama du noyau ou serveur de votre réseau compatible OpenAI (vLLM, LM Studio, ferme de modèles…). Il lit tout ce qui arrive : jamais en ligne.", self.providers(|p| p.kind == ProviderKind::Ollama || p.local), &s.brain.local_provider, |s, v| s.brain.local_provider = v, cx),
                 row("Vigile (tri des mails, de la banque…)", "Modèle du fournisseur local (pour Ollama : réglable dans « Cerveau »).", div().text_size(px(12.0)).text_color(c_muted()).child(match s.provider(&s.brain.local_provider) { Some(p) if p.kind != ProviderKind::Ollama => p.model.clone(), _ => s.brain.vigile_model.clone() })),
+                self.choice_row("m-heavy", "Cerveau fort", "Appelé pour une tâche qui demande de la réflexion ; vide : la conversation fait tout.", { let mut v = vec![(String::new(), "Aucun".to_string())]; v.extend(self.providers(|_| true)); v }, &s.brain.heavy_provider, |s, v| s.brain.heavy_provider = v, cx),
+                self.stepper_row("m-timeout", "Délai de réponse", "Au-delà, la demande est abandonnée.", s.brain.timeout_secs as f64, 30.0, 600.0, 10.0, " s", |s, v| s.brain.timeout_secs = v as u64, cx),
                 self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
                 self.stepper_row("m-budget", "Plafond mensuel", "Au-delà, les veilles s'arrêtent jusqu'au mois suivant ; les conversations continuent. 0 = aucun. Coûts dans Alfred Medic.", s.brain.monthly_budget_usd, 0.0, 500.0, 5.0, " $", |s, v| s.brain.monthly_budget_usd = v, cx),
             ], None),
@@ -169,6 +171,15 @@ impl SettingsWindow {
             }));
             let hint = if more > 0 { format!("{} modèles ; {more} de plus : tapez une partie du nom pour filtrer.", list.len()) } else { format!("{} modèles chez ce fournisseur.", list.len()) };
             rows.push(row("", &hint, chips));
+        }
+        if matches!(p.kind, ProviderKind::OpenAi | ProviderKind::Ollama) {
+            let chips = div().flex().flex_wrap().gap(px(6.0)).children([("", "Auto"), ("none", "Aucune"), ("low", "Faible"), ("medium", "Moyenne"), ("high", "Forte")].into_iter().map(|(v, label)| {
+                chip(SharedString::from(format!("{}-{v}", key("effort"))), label, p.reasoning_effort == v).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.edit(|s| if let Some(p) = s.providers.get_mut(i) { p.reasoning_effort = v.into() });
+                    cx.notify();
+                }))
+            }));
+            rows.push(row("Réflexion", "Moins de réflexion : premier mot plus tôt. « Auto » : le fournisseur décide.", chips));
         }
         if p.kind == ProviderKind::Anthropic {
             rows.push(self.secret_row(secrets::provider_key(&p.id), "Clé d'API", window, cx));

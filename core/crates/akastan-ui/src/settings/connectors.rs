@@ -15,7 +15,7 @@ impl SettingsWindow {
             let info = self.service_info(id);
             cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
         }
-        let mut out = vec![div().px(px(4.0)).text_size(px(12.0)).text_color(c_muted()).child("Cliquez sur un service pour le régler : chacun s'enregistre à part.").into_any_element()];
+        let mut out = vec![div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Cliquez sur un service pour le régler. Alfred lit ; il n'envoie ni ne paie rien sans votre accord.").into_any_element()];
         out.extend(tiles(cards));
         out.push(
             div()
@@ -30,35 +30,6 @@ impl SettingsWindow {
         out
     }
 
-    /// Les vrais services du noyau (Gmail, agenda) ; la connexion des comptes par le navigateur viendra avec le
-    /// serveur de comptes.
-    pub(super) fn mail_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.medic.is_none() {
-            self.fetch(Request::Medic); // états des services
-        }
-        let mut cards = Vec::new();
-        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| matches!(s.0, "gmail" | "agenda")) {
-            let st = self.service_state(medic, self.service_configured(id));
-            let info = self.service_info(id);
-            cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
-        }
-        let mut out = vec![div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Cliquez sur un service pour le régler. Alfred lit vos e-mails et votre agenda ; il n'envoie rien sans votre accord.").into_any_element()];
-        out.extend(tiles(cards));
-        out.push(
-            div()
-                .flex()
-                .justify_end()
-                .child(small_button("mail-adv", "Autres services (banque, Internet, marchés…)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.page = Page::Connectors;
-                    this.medic = None;
-                    cx.notify();
-                })))
-                .into_any_element(),
-        );
-        out
-    }
-
-    /// « ✓ Enregistrée » / « Configuré » : ce qui manque à un service intégré.
     pub(super) fn service_configured(&self, id: &str) -> bool {
         let s = &self.draft;
         let has = |n: &str| self.secrets.contains(n) || self.pending_secrets.contains_key(n);
@@ -116,8 +87,7 @@ impl SettingsWindow {
             }));
             rows.push(row(&format!("Adresse de retour ({bank})"), "À la fin, la page « localhost » ne s'affiche pas : copiez son adresse ici.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(done)));
         }
-        rows.push(self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", self.draft.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx));
-        rows.push(self.stepper_row("horizon", "Horizon", "Jours de projection.", self.draft.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx));
+        rows.push(self.stepper_row("bank-poll", "Lecture toutes les", "La plupart des banques limitent à 4 lectures par jour et par compte.", self.draft.bank.poll_minutes as f64, 60.0, 1440.0, 30.0, " min", |s, v| s.bank.poll_minutes = v as u32, cx));
         rows
     }
 
@@ -128,6 +98,7 @@ impl SettingsWindow {
             "gmail" => (vec![
                 self.text_row("gmail", "Adresse Gmail", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
                 self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
+                self.list_row("std-senders", "Courrier ordinaire", "Expéditeurs que le Vigile ne lit pas en détail (lettres d'information, notifications).", &s.mail.standard_senders, |s, v| s.mail.standard_senders = v, window, cx),
             ], Some("Mot de passe d'application : myaccount.google.com › Sécurité › Mots de passe des applications (validation en deux étapes requise).")),
             "agenda" => {
                 let cal = match s.calendar.source {
@@ -144,6 +115,7 @@ impl SettingsWindow {
                         }
                     }, cx),
                     self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
+                    self.list_row("cal-excl", "Agendas ignorés", "Noms d'agendas du Mac qu'Alfred ne lit pas (Anniversaires, Jours fériés…).", &s.calendar.mac_exclude, |s, v| s.calendar.mac_exclude = v, window, cx),
                 ], Some("L'adresse iCal secrète se trouve dans les réglages de partage de votre agenda."))
             }
             "banque" if !s.bank.enablebanking_app_id.is_empty() => (self.bank_rows(window, cx), Some("Accès en lecture seule à vos comptes (Enable Banking, DSP2). Chaque banque donne son accord pour 180 jours environ ; renouvelez-le ici.")),
@@ -151,9 +123,8 @@ impl SettingsWindow {
                 self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
                 self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
                 self.text_row("bank-acc", "Comptes", "Identifiants de comptes GoCardless, séparés par des virgules (obtenus en reliant la banque).", s.bank.account_ids.join(", "), |s, v| s.bank.account_ids = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(), window, cx),
-                self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
-                self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
-            ], Some("Accès en lecture seule à vos comptes (GoCardless Bank Account Data).")),
+                self.stepper_row("bank-poll", "Lecture toutes les", "La plupart des banques limitent à 4 lectures par jour et par compte.", s.bank.poll_minutes as f64, 60.0, 1440.0, 30.0, " min", |s, v| s.bank.poll_minutes = v as u32, cx),
+            ], Some("Seuil d'alerte dans Général › Alertes de trésorerie. Accès en lecture seule à vos comptes (GoCardless Bank Account Data).")),
             "internet" => (self.engine_rows(window, cx), Some("Moteurs essayés de haut en bas : si l'un échoue, le suivant prend le relais. Ce qui vient du web demande votre accord avant toute action. La lecture de pages marche sans moteur.")),
             "marches" => (vec![
                 self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
@@ -174,6 +145,9 @@ impl SettingsWindow {
             "github" => (vec![
                 self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
                 self.secret_row(names::GITHUB_TOKEN.into(), "Jeton d'accès", window, cx),
+                self.stepper_row("gh-poll", "Lecture toutes les", "", s.github.poll_minutes as f64, 1.0, 120.0, 1.0, " min", |s, v| s.github.poll_minutes = v as u32, cx),
+                self.stepper_row("gh-hook", "Port des webhooks", "0 = désactivé. Signature HMAC obligatoire (secret ci-dessous).", s.github.webhook_port as f64, 0.0, 65535.0, 1.0, "", |s, v| s.github.webhook_port = v as u16, cx),
+                self.secret_row(names::GITHUB_WEBHOOK_SECRET.into(), "Secret des webhooks", window, cx),
             ], Some("Jeton à créer sur github.com › Settings › Developer settings (droits : notifications, repo en lecture).")),
             _ => (Vec::new(), None),
         }

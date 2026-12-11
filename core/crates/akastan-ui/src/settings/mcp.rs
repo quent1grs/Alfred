@@ -22,15 +22,22 @@ impl SettingsWindow {
             };
             let st = if !m.enabled { ("Désactivé", rgb(0x8e8e93), target.clone()) } else { self.service_state(&format!("MCP {}", m.name), true) };
             let st = if st.2.starts_with("activé") { (st.0, st.1, String::new()) } else { st };
-            let kind = if matches!(m.transport, McpTransport::Http { .. }) { "Serveur distant" } else { "Programme local" };
-            let kind = if akastan_core::settings::is_personal_mcp(&m.name) { "Service personnel" } else if admin { kind } else { "Service du serveur" };
+            let kind = if akastan_core::settings::is_personal_mcp(&m.name) {
+                "Personnel · vos clés, pour vous seul"
+            } else if matches!(m.transport, McpTransport::Http { .. }) {
+                "Serveur · distant, pour tous les comptes"
+            } else {
+                "Serveur · programme local, pour tous les comptes"
+            };
             cards.push(self.connection_card(&format!("mcp-{i}"), "⌘", Page::Mcp.tint(), &m.name, kind, vec![target], st, Dialog::Mcp(i), cx));
         }
         out.extend(tiles(cards));
-        let add = |http: bool| {
+        // (personnel, distant)
+        let add = |personal: bool, http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.open.remove("mcp-scope");
                 this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
-                let pre = if this.admin { "" } else { akastan_core::settings::PERSONAL_MCP };
+                let pre = if personal || !this.admin { akastan_core::settings::PERSONAL_MCP } else { "" };
                 let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("{pre}serveur-{n}"))).unwrap_or(1);
                 this.draft.mcp.push(McpServer {
                     name: format!("{pre}serveur-{n}"),
@@ -43,15 +50,27 @@ impl SettingsWindow {
                 cx.notify();
             }
         };
-        out.push(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.0))
-                .child(small_button("add-mcp-http", "Ajouter un serveur distant (HTTPS)…", true).on_click(cx.listener(add(true))))
-                .when(admin, |d| d.child(small_button("add-mcp-stdio", "Ajouter un programme local…", false).on_click(cx.listener(add(false)))))
-                .into_any_element(),
-        );
+        // un seul bouton ; l'administrateur dit pour qui est l'outil
+        let choosing = admin && self.open.contains("mcp-scope");
+        let add_button = small_button("add-mcp", "+ Ajouter un outil MCP", true);
+        let add_button = if admin {
+            add_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if !this.open.remove("mcp-scope") {
+                    this.open.insert("mcp-scope".into());
+                }
+                cx.notify();
+            }))
+        } else {
+            add_button.on_click(cx.listener(add(true, true)))
+        };
+        out.push(div().flex().justify_end().child(add_button).into_any_element());
+        if choosing {
+            out.push(group(Some("Pour qui est cet outil ?"), vec![
+                row("Personnel", "Pour vous seul ; sa clé reste dans votre coffre. Adresse HTTPS.", chip("mcp-p", "Choisir", false).on_click(cx.listener(add(true, true)))),
+                row("Serveur, distant", "Pour tous les comptes. Adresse HTTPS : rien à installer.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
+                row("Serveur, programme local", "Pour tous les comptes. Programme lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
+            ], None));
+        }
         out.push(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(if admin {
             "Préférez les serveurs distants (une adresse HTTPS) : rien à installer sur le noyau. Ils servent à tous les comptes."
         } else {

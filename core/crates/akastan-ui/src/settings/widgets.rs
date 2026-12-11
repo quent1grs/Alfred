@@ -67,8 +67,7 @@ pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyE
         .flex()
         .items_center()
         .gap(px(ds::S4))
-        .px(px(ds::S4))
-        .min_h(px(52.0))
+        .min_h(px(48.0))
         .py(px(ds::S3))
         .child(
             div()
@@ -85,23 +84,26 @@ pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyE
 }
 
 pub(super) fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
-    let n = rows.len();
+    // plat, façon réglages de GitHub : un titre, des lignes séparées d'un filet, pas de carte
     div()
         .flex()
         .flex_col()
-        .gap(px(ds::S2))
-        .when_some(title, |d, t| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_uppercase())))
+        .when_some(title, |d, t| d.child(div().pb(px(ds::S2)).text_size(px(ds::BODY.size)).font_weight(FontWeight::SEMIBOLD).child(t.to_string())))
         .child(
-            ds::components::panel(ds::RADIUS_CARD, &P)
+            div()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
-                .children(rows.into_iter().enumerate().map(move |(i, r)| {
-                    div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)
-                })),
+                .border_t(px(ds::HAIRLINE))
+                .border_color(c_sep())
+                .children(rows.into_iter().map(|r| div().border_b(px(ds::HAIRLINE)).border_color(c_sep()).child(r))),
         )
-        .when_some(footer, |d, f| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
+        .when_some(footer, |d, f| d.child(div().pt(px(ds::S2)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
+}
+
+/// Titre d'une partie dans une section (« Compte », « Profil »…).
+pub(super) fn subhead(title: &str) -> AnyElement {
+    div().pt(px(ds::S4)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(title.to_uppercase()).into_any_element()
 }
 
 /// Interrupteur du design system.
@@ -193,8 +195,10 @@ impl SettingsWindow {
                 let Some(f) = this.fields.get(&k) else { return };
                 let commit = f.commit.clone();
                 let text = s.read(cx).value().to_string();
-                // le brouillon suit la saisie ; rien ne part avant « Enregistrer »
+                // le brouillon suit la saisie ; il part au noyau à la sortie du champ (ou après une pause de frappe)
                 let _ = commit(this, text);
+                let wait = if matches!(ev, InputEvent::Change) { 1200 } else { 0 };
+                this.autosave_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait));
                 let _ = (masked, &window);
                 cx.notify();
             });
@@ -209,6 +213,14 @@ impl SettingsWindow {
     pub(super) fn text_row(&mut self, key: &str, title: &str, caption: &str, value: String, write: fn(&mut Settings, String), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.trim().to_string())));
         let input = self.input(key, &value, "", false, commit, window, cx);
+        row(title, caption, div().w(px(260.0)).child(input))
+    }
+
+    /// Liste saisie en une ligne, séparée par des virgules.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn list_row(&mut self, key: &str, title: &str, caption: &str, value: &[String], write: fn(&mut Settings, Vec<String>), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())));
+        let input = self.input(key, &value.join(", "), "Séparés par des virgules", false, commit, window, cx);
         row(title, caption, div().w(px(260.0)).child(input))
     }
 
