@@ -99,7 +99,7 @@ impl SettingsWindow {
                 catalog.push(self.catalog_card("imessage", app_logo("✉", false), "iMessage", "Alfred vous répond dans Messages.", go, cx));
             }
         }
-        catalog.push(self.catalog_card("mcp", app_logo("⌘", false), "Outil MCP", "Notion, Linear, domotique… tout service MCP.", Some(Box::new(|this: &mut Self, _: &mut Context<Self>| this.page = Page::Mcp)), cx));
+        catalog.push(self.catalog_card("mcp", app_logo("⌘", false), "MCP ou API REST", "Serveur MCP, ou API décrite par OpenAPI.", Some(Box::new(|this: &mut Self, _: &mut Context<Self>| this.page = Page::Mcp)), cx));
 
         if self.svc_tab == 1 {
             // grille de 2 colonnes, 1 sous 640 px de liste

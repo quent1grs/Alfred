@@ -1400,7 +1400,20 @@ impl Engine {
         let s = self.settings.read().await;
         crate::code_mode::McpView {
             tools: self.mcp_catalog.read().await.clone(),
-            autonomous: s.mcp.iter().map(|m| (m.name.clone(), m.autonomous_tools.clone())).collect(),
+            // API REST : les lectures (GET, HEAD) marchent seules ; les écritures demandent l'accord
+            autonomous: {
+                let ro = self.mcp_read_only.read().await;
+                s.mcp
+                    .iter()
+                    .map(|m| {
+                        let mut t = m.autonomous_tools.clone();
+                        if m.transport.is_rest() {
+                            t.extend(ro.iter().filter(|x| x.0 == m.name).map(|x| x.1.clone()));
+                        }
+                        (m.name.clone(), t)
+                    })
+                    .collect()
+            },
             not_sensitive: s.mcp.iter().filter(|m| !m.sensitive).map(|m| m.name.clone()).collect(),
         }
     }

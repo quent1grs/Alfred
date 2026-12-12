@@ -826,6 +826,55 @@ impl Core {
                 e.mcp.forget(&name).await;
                 Response::Done
             }
+            Request::RestDetect { name, spec } => {
+                use akastan_brain::rest::{Security, fetch, parse, security};
+                use akastan_core::settings::McpAuth;
+                let guarded = akastan_core::settings::is_personal_mcp(&name);
+                let doc = fetch(&spec, guarded).await.map_err(|x| err(&x))?;
+                let base = e.settings.read().await.mcp.iter().find_map(|m| match &m.transport {
+                    akastan_core::settings::McpTransport::Rest { base_url, .. } if m.name == name => Some(base_url.clone()),
+                    _ => None,
+                });
+                let api = parse(&doc, &spec, base.as_deref().unwrap_or_default()).map_err(|x| err(&x))?;
+                let (auth, how) = match security(&doc) {
+                    Security::None => (McpAuth::None, "sans authentification".to_string()),
+                    Security::Bearer => (McpAuth::Key { header: "Authorization".into(), prefix: "Bearer ".into() }, "jeton Bearer".into()),
+                    Security::Header(h) => (McpAuth::Key { header: h.clone(), prefix: String::new() }, format!("clé en en-tête {h}")),
+                    Security::Query(p) => (McpAuth::Query { param: p.clone() }, format!("clé en paramètre {p}")),
+                    Security::Oauth { .. } => (McpAuth::Oauth, "OAuth 2".into()),
+                };
+                let more = if api.dropped > 0 { format!(" (+{} écartées)", api.dropped) } else { String::new() };
+                Response::RestDetected { name, auth, detail: format!("{} opérations{more} · {how}", api.ops.len()) }
+            }
+            Request::RestSetKey { name, key } => {
+                let k = akastan_brain::mcp_auth::key_name(&name);
+                validate_secret_name(&k)?;
+                let key = key.trim();
+                if key.is_empty() || key.chars().any(|c| c.is_control()) {
+                    return Err("clé vide ou invalide".into());
+                }
+                e.vault.set(&k, key).map_err(|x| err(&x))?;
+                let auth = e.settings.read().await.mcp.iter().find(|m| m.name == name).map(|m| m.auth.clone()).unwrap_or_default();
+                if admin && !akastan_core::settings::is_personal_mcp(&name) {
+                    self.sync_server(&e.profile).await;
+                }
+                e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
+                Response::McpAuthSet { name, auth }
+            }
+            Request::RestOauthStart { name, port } => {
+                use akastan_brain::rest::{Security, fetch, security};
+                validate_secret_name(&akastan_brain::mcp_auth::oauth_name(&name))?;
+                let server = e.settings.read().await.mcp.iter().find(|m| m.name == name).cloned().ok_or("API inconnue (enregistrez d'abord)")?;
+                let akastan_core::settings::McpTransport::Rest { spec, client_id, .. } = &server.transport else { return Err("ce n'est pas une API REST".into()) };
+                let doc = fetch(spec, akastan_core::settings::is_personal_mcp(&name)).await.map_err(|x| err(&x))?;
+                let Security::Oauth { auth_url, token_url, scopes } = security(&doc) else { return Err("cette API n'annonce pas de connexion OAuth 2".into()) };
+                let secret = e.vault.get(&akastan_brain::mcp_auth::client_secret_name(&name)).map(|s| s.expose().to_string());
+                let (flow, url) = akastan_brain::mcp_auth::start_manual(&name, &auth_url, &token_url, &scopes, client_id, secret, port).await.map_err(|x| err(&x))?;
+                e.mcp.add_flow(flow).await;
+                Response::McpOauthUrl { name, url }
+            }
             Request::Try { need } => crate::medic::try_need(hub, &need).await?,
             Request::RestartCore => {
                 tracing::info!(appareil = %device.name, "redémarrage du noyau demandé");
@@ -1057,7 +1106,7 @@ fn server_only(req: &Request) -> bool {
     match req {
         Request::MapKey | Request::ProviderModels { .. } | Request::RestartCore => true,
         // MCP : un membre règle seulement les siens (« moi-… », HTTPS public, voir akastan_brain::guard)
-        Request::McpDetect { name, .. } | Request::McpSetKey { name, .. } | Request::McpOauthStart { name, .. } | Request::McpOauthFinish { name, .. } | Request::McpTools { name } | Request::McpSignOut { name } => !akastan_core::settings::is_personal_mcp(name),
+        Request::McpDetect { name, .. } | Request::McpSetKey { name, .. } | Request::McpOauthStart { name, .. } | Request::McpOauthFinish { name, .. } | Request::McpTools { name } | Request::McpSignOut { name } | Request::RestDetect { name, .. } | Request::RestSetKey { name, .. } | Request::RestOauthStart { name, .. } => !akastan_core::settings::is_personal_mcp(name),
         Request::DeleteSecretPrefix { prefix } => !prefix.starts_with(&format!("mcp:{}", akastan_core::settings::PERSONAL_MCP)),
         Request::SetSecret { name, .. } | Request::DeleteSecret { name } => is_server(name),
         _ => false,

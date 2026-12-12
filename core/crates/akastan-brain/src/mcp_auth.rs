@@ -354,11 +354,14 @@ fn expires(v: &Value) -> Option<i64> {
 /// Retour du navigateur : vérifie l'émetteur, échange le code contre les jetons.
 pub async fn finish(flow: &Flow, code: &str, iss: Option<&str>) -> Result<Tokens> {
     match iss {
-        Some(i) if i != flow.issuer => return Err(err("émetteur inattendu : connexion refusée")),
+        Some(i) if !flow.issuer.is_empty() && i != flow.issuer => return Err(err("émetteur inattendu : connexion refusée")),
         None if flow.iss_required => return Err(err("émetteur absent : connexion refusée")),
         _ => {}
     }
-    let mut form = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", flow.redirect.as_str()), ("client_id", flow.client_id.as_str()), ("code_verifier", flow.verifier.as_str()), ("resource", flow.resource.as_str())];
+    let mut form = vec![("grant_type", "authorization_code"), ("code", code), ("redirect_uri", flow.redirect.as_str()), ("client_id", flow.client_id.as_str()), ("code_verifier", flow.verifier.as_str())];
+    if !flow.resource.is_empty() {
+        form.push(("resource", flow.resource.as_str()));
+    }
     if let Some(s) = &flow.client_secret {
         form.push(("client_secret", s));
     }
@@ -385,7 +388,10 @@ pub async fn access_token(server: &str, vault: &Vault) -> Result<String> {
         return Ok(t.access_token);
     }
     let Some(refresh) = t.refresh_token.clone() else { return Err(err(format!("{server} : session expirée, reconnectez-vous"))) };
-    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", t.client_id.as_str()), ("resource", t.resource.as_str())];
+    let mut form = vec![("grant_type", "refresh_token"), ("refresh_token", refresh.as_str()), ("client_id", t.client_id.as_str())];
+    if !t.resource.is_empty() {
+        form.push(("resource", t.resource.as_str()));
+    }
     if let Some(s) = &t.client_secret {
         form.push(("client_secret", s));
     }
@@ -399,10 +405,49 @@ pub async fn access_token(server: &str, vault: &Vault) -> Result<String> {
     Ok(t.access_token)
 }
 
+/// Authentification d'une API REST : en-tête (clé, jeton OAuth) ou paramètre d'adresse.
+pub async fn rest_cred(server: &str, auth: &McpAuth, vault: &Vault) -> Result<Option<crate::rest::Cred>> {
+    use crate::rest::Cred;
+    Ok(match auth {
+        McpAuth::Query { param } => vault.get(&key_name(server)).map(|k| Cred::Query(param.clone(), k.expose().to_string())),
+        other => header(server, other, vault).await?.map(|(k, v)| Cred::Header(k, v)),
+    })
+}
+
+/// Nom de secret du secret client OAuth d'une API REST (facultatif : PKCE suffit à beaucoup de fournisseurs).
+pub fn client_secret_name(server: &str) -> String {
+    akastan_core::secrets::mcp_key(server, "__client_secret")
+}
+
+/// Connexion OAuth 2 d'une API REST : application déclarée chez le fournisseur (identifiant, secret éventuel),
+/// adresses lues dans la description OpenAPI. PKCE S256, retour sur la boucle locale de l'appareil.
+#[allow(clippy::too_many_arguments)]
+pub async fn start_manual(server: &str, auth_url: &str, token_url: &str, scopes: &[String], client_id: &str, client_secret: Option<String>, port: u16) -> Result<(Flow, String)> {
+    let guarded = akastan_core::settings::is_personal_mcp(server);
+    if client_id.trim().is_empty() {
+        return Err(err("identifiant de l'application OAuth manquant"));
+    }
+    let mut au = safe_url(auth_url, guarded)?;
+    safe_url(token_url, guarded)?;
+    let redirect = format!("http://127.0.0.1:{port}/callback");
+    let verifier = random(48)?;
+    let state = random(24)?;
+    let scope = scopes.join(" ");
+    {
+        let mut q = au.query_pairs_mut();
+        q.append_pair("response_type", "code").append_pair("client_id", client_id.trim()).append_pair("redirect_uri", &redirect).append_pair("code_challenge", &challenge(&verifier)).append_pair("code_challenge_method", "S256").append_pair("state", &state);
+        if !scope.is_empty() {
+            q.append_pair("scope", &scope);
+        }
+    }
+    let flow = Flow { server: server.into(), state, verifier, redirect, client_id: client_id.trim().into(), client_secret, token_endpoint: token_url.into(), issuer: String::new(), iss_required: false, resource: String::new(), scope, created: std::time::Instant::now() };
+    Ok((flow, au.to_string()))
+}
+
 /// En-tête d'authentification d'un serveur, d'après son réglage.
 pub async fn header(server: &str, auth: &McpAuth, vault: &Vault) -> Result<Option<(String, String)>> {
     Ok(match auth {
-        McpAuth::Auto | McpAuth::None => None,
+        McpAuth::Auto | McpAuth::None | McpAuth::Query { .. } => None,
         McpAuth::Key { header, prefix } => vault.get(&key_name(server)).map(|k| (header.clone(), format!("{prefix}{}", k.expose()))),
         McpAuth::Oauth => Some(("Authorization".into(), format!("Bearer {}", access_token(server, vault).await?))),
     })

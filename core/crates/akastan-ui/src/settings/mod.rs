@@ -169,7 +169,7 @@ impl Page {
             Page::Home => "État d'Alfred",
             Page::General => "Profil",
             Page::Brain => "Fournisseurs",
-            Page::Mcp => "Outils MCP",
+            Page::Mcp => "MCP & API REST",
             Page::Connectors => "Services",
             Page::Voice => "Voix",
             Page::Phone => "Téléphone",
@@ -250,7 +250,7 @@ impl Section {
             Section::General => "Général",
             Section::Services => "Comptes et services",
             Section::Voice => "Voix et modèles",
-            Section::Mcp => "Outils MCP",
+            Section::Mcp => "MCP & API REST",
             Section::System => "Système et confidentialité",
             Section::Admin => "Administration",
         }
@@ -314,6 +314,7 @@ mod reminders;
 mod voice;
 mod widgets;
 mod inspector;
+mod rest;
 
 use inspector::{DRAWER_W, GoogleView, NARROW_OPEN_W, NARROW_W, app_logo};
 
@@ -667,8 +668,11 @@ impl SettingsWindow {
                 self.mcp_detect.insert(name, (mode, detail));
             }
             Ok(Response::McpAuthSet { name, auth }) => {
-                if matches!(auth, McpAuth::Key { .. }) {
+                if matches!(auth, McpAuth::Key { .. } | McpAuth::Query { .. }) {
                     self.secrets.insert(format!("mcp:{name}:__key"));
+                }
+                if matches!(auth, McpAuth::Oauth) {
+                    self.secrets.insert(format!("mcp:{name}:__oauth"));
                 }
                 self.mcp_busy.remove(&name);
                 self.mcp_tools_asked.remove(&name);
@@ -678,6 +682,13 @@ impl SettingsWindow {
                 self.mcp_tools.remove(&name);
             }
             Ok(Response::McpOauthUrl { url, .. }) => crate::tiles::open_url(&url),
+            Ok(Response::RestDetected { name, auth, detail }) => {
+                self.mcp_busy.remove(&name);
+                self.mcp_detect.insert(name.clone(), ("rest".into(), detail));
+                self.set_mcp_auth(&name, auth);
+                self.mcp_tools.remove(&name);
+                self.mcp_tools_asked.remove(&name);
+            }
             Ok(Response::McpTools { name, tools }) => {
                 self.mcp_busy.remove(&format!("tools:{name}"));
                 self.mcp_tools.insert(name, tools);

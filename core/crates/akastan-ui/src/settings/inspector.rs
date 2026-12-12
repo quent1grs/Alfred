@@ -290,7 +290,7 @@ impl SettingsWindow {
                     let personal = akastan_core::settings::is_personal_mcp(&m.name);
                     let st = self.mcp_light(&m);
                     let panel = self.inline_panel(d.clone(), window, cx)?;
-                    (app_logo("⌘", false), m.name.clone(), personal, Some(st), vec![panel])
+                    (app_logo(if m.transport.is_rest() { "{ }" } else { "⌘" }, false), m.name.clone(), personal, Some(st), vec![panel])
                 }
                 Dialog::Provider(_) => return None,
             }

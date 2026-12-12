@@ -472,6 +472,8 @@ pub enum McpAuth {
     None,
     /// Clé fixe (coffre : `mcp:<nom>:__key`) envoyée dans `header`, précédée de `prefix` (« Bearer »).
     Key { header: String, prefix: String },
+    /// Clé fixe (coffre : `mcp:<nom>:__key`) ajoutée à l'adresse en paramètre `param` (API REST).
+    Query { param: String },
     /// OAuth 2.1 (jetons dans le coffre : `mcp:<nom>:__oauth`, renouvelés seuls).
     Oauth,
 }
@@ -519,6 +521,22 @@ pub enum McpTransport {
     Stdio { command: String, #[serde(default)] args: Vec<String>, #[serde(default)] env: Vec<String> },
     /// Serveur MCP distant (HTTP « streamable ») ; `headers` liste les en-têtes dont la valeur est dans le coffre.
     Http { url: String, #[serde(default)] headers: Vec<String> },
+    /// API REST décrite par un fichier OpenAPI (`spec`, JSON ou YAML) : chaque opération devient un outil.
+    /// `base_url` remplace l'adresse annoncée par le fichier ; `client_id` : application OAuth 2 déclarée chez le
+    /// fournisseur (son secret éventuel est dans le coffre, `mcp:<nom>:__client_secret`).
+    Rest {
+        spec: String,
+        #[serde(default)]
+        base_url: String,
+        #[serde(default)]
+        client_id: String,
+    },
+}
+
+impl McpTransport {
+    pub fn is_rest(&self) -> bool {
+        matches!(self, McpTransport::Rest { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1029,6 +1047,17 @@ impl Settings {
                     }
                     if let Some(v) = env.iter().find(|v| !ENV_VAR.is_match(v)) {
                         return bad(format!("{} : variable invalide {v}", m.name));
+                    }
+                }
+                McpTransport::Rest { spec, base_url, client_id } => {
+                    let personal = is_personal_mcp(&m.name);
+                    for u in [spec, base_url].into_iter().filter(|u| !u.is_empty()) {
+                        if !u.starts_with("https://") && (personal || !crate::llm::is_local_url(u)) {
+                            return bad(format!("{} : HTTPS obligatoire", m.name));
+                        }
+                    }
+                    if client_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return bad(format!("{} : identifiant OAuth invalide", m.name));
                     }
                 }
                 McpTransport::Http { url, headers } => {

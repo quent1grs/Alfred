@@ -55,6 +55,8 @@ enum Era {
 enum Link {
     Stdio { _child: Child, stdin: ChildStdin, stdout: Lines<BufReader<ChildStdout>> },
     Http { http: reqwest::Client, url: String, headers: Vec<(String, String)>, session: Option<String> },
+    /// API REST (OpenAPI) : pas de JSON-RPC, un appel HTTP par outil.
+    Rest { http: reqwest::Client, base: String, ops: HashMap<String, crate::rest::Op>, order: Vec<String>, cred: Option<crate::rest::Cred> },
 }
 
 pub struct McpClient {
@@ -121,9 +123,23 @@ impl McpClient {
                 }
                 Link::Http { http, url: url.clone(), headers: hs, session: None }
             }
+            McpTransport::Rest { spec, base_url, .. } => {
+                let guarded = akastan_core::settings::is_personal_mcp(&server.name);
+                let named = |e: Error| Error::Mcp(format!("{} : {}", server.name, e.to_string().trim_start_matches("MCP : ")));
+                let doc = crate::rest::fetch(spec, guarded).await.map_err(named)?;
+                let api = crate::rest::parse(&doc, spec, base_url).map_err(named)?;
+                crate::rest::checked(&api.base, guarded).map_err(named)?;
+                let cred = crate::mcp_auth::rest_cred(&server.name, &server.auth, vault).await?;
+                tracing::info!(serveur = %server.name, operations = api.ops.len(), ecartees = api.dropped, jointe = cred.is_some(), "API REST");
+                let order = api.ops.iter().map(|o| o.name.clone()).collect();
+                Link::Rest { http: crate::rest::http(guarded)?, base: api.base.clone(), ops: crate::rest::index(&api), order, cred }
+            }
         };
+        let rest = matches!(link, Link::Rest { .. });
         let c = Self { server: server.clone(), link: Mutex::new(link), ids: AtomicU64::new(0), era: std::sync::Mutex::new(Era::Modern(MODERN.into())), header_params: Default::default() };
-        c.negotiate().await?;
+        if !rest {
+            c.negotiate().await?;
+        }
         Ok(c)
     }
 
@@ -159,6 +175,9 @@ impl McpClient {
     }
 
     pub async fn list_tools(&self) -> Result<Vec<RemoteTool>> {
+        if let Link::Rest { ops, order, .. } = &*self.link.lock().await {
+            return Ok(order.iter().filter_map(|n| ops.get(n)).map(|o| RemoteTool { name: o.name.clone(), description: o.description.clone(), schema: o.schema.clone(), read_only: o.read_only }).collect());
+        }
         let mut out = Vec::new();
         let mut cursor: Option<String> = None;
         let mut headers = HashMap::new();
@@ -200,6 +219,13 @@ impl McpClient {
 
     /// Appelle un outil ; renvoie le texte des contenus (borné).
     pub async fn call(&self, tool: &str, args: Value) -> Result<String> {
+        let rest = match &*self.link.lock().await {
+            Link::Rest { http, base, ops, cred, .. } => Some((http.clone(), base.clone(), ops.get(tool).cloned().ok_or_else(|| Error::Mcp(format!("outil inconnu : {tool}")))?, cred.clone())),
+            _ => None,
+        };
+        if let Some((http, base, op, cred)) = rest {
+            return crate::rest::call(&http, &base, &op, &args, cred.as_ref()).await;
+        }
         let mut extra = vec![("Mcp-Name".to_string(), header_value(tool))];
         if let Some(hp) = self.header_params.lock().unwrap().get(tool) {
             for (p, h) in hp {
@@ -238,6 +264,7 @@ impl McpClient {
         let era = self.era.lock().unwrap().clone();
         let mut link = self.link.lock().await;
         match &mut *link {
+            Link::Rest { .. } => Ok(()),
             Link::Stdio { stdin, .. } => write_line(stdin, &msg).await,
             Link::Http { http, url, headers, session } => {
                 let mut req = http.post(url.as_str()).header("Accept", "application/json, text/event-stream").json(&msg);
@@ -275,6 +302,7 @@ impl McpClient {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut link = self.link.lock().await;
         let reply = match &mut *link {
+            Link::Rest { .. } => return Err(Error::Mcp("API REST : pas de JSON-RPC".into())),
             Link::Stdio { stdin, stdout, .. } => {
                 write_line(stdin, &msg).await?;
                 // la découverte v2 n'attend pas longtemps : un ancien serveur peut ne rien répondre

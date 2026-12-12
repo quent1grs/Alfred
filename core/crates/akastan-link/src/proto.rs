@@ -179,6 +179,12 @@ pub enum Request {
     McpSignOut { name: String },
     /// Outils d'un serveur MCP (pour choisir ceux qui marchent sans validation).
     McpTools { name: String },
+    /// API REST : lit la description OpenAPI (opérations, authentification annoncée).
+    RestDetect { name: String, spec: String },
+    /// Clé d'une API REST, gardée telle quelle dans le coffre (l'en-tête ou le paramètre vient de la description).
+    RestSetKey { name: String, key: String },
+    /// Connexion OAuth 2 d'une API REST enregistrée (application déclarée chez le fournisseur).
+    RestOauthStart { name: String, port: u16 },
 }
 
 /// Noyau → client.
@@ -270,6 +276,8 @@ pub enum Response {
     McpAuthSet { name: String, auth: akastan_core::settings::McpAuth },
     McpOauthUrl { name: String, url: String },
     McpTools { name: String, tools: Vec<McpToolInfo> },
+    /// Description OpenAPI lue : authentification à utiliser, résumé (opérations, mode).
+    RestDetected { name: String, auth: akastan_core::settings::McpAuth, detail: String },
 }
 
 /// Un outil d'un serveur MCP, pour les réglages.

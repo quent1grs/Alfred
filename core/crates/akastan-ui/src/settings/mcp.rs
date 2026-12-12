@@ -21,7 +21,9 @@ impl SettingsWindow {
             let target = match &m.transport {
                 McpTransport::Http { url, .. } => url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string(),
                 McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
+                McpTransport::Rest { spec, .. } => format!("API REST · {}", url::Url::parse(spec).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()),
             };
+            let logo = if m.transport.is_rest() { "{ }" } else { "⌘" };
             let (label, color) = self.mcp_light(m);
             let (on, name) = (m.enabled, m.name.clone());
             let right = div()
@@ -46,7 +48,7 @@ impl SettingsWindow {
                     .relative()
                     .cursor_pointer()
                     .when(selected, |d| d.child(div().absolute().left(px(-16.0)).top_0().bottom_0().w(px(2.0)).bg(c_accent())))
-                    .child(line(app_logo("⌘", false), &m.name, &target, right))
+                    .child(line(app_logo(logo, false), &m.name, &target, right))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.inspect(Dialog::Mcp(i));
                         cx.notify();
@@ -55,10 +57,10 @@ impl SettingsWindow {
             );
         }
         if rows.is_empty() {
-            rows.push(line("", "Aucun outil", "De nouvelles capacités : Notion, Linear, domotique…", div()).into_any_element());
+            rows.push(line("", "Aucun outil", "Serveurs MCP ou API REST (OpenAPI) : Notion, Linear, domotique…", div()).into_any_element());
         }
-        // (personnel, distant)
-        let add = |personal: bool, http: bool| {
+        // (personnel, genre : 0 MCP distant, 1 programme local, 2 API REST)
+        let add = |personal: bool, kind: u8| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.open.remove("mcp-kind");
                 if this.dialog.is_some() {
@@ -66,10 +68,15 @@ impl SettingsWindow {
                 }
                 this.open_dialog(Dialog::Mcp(this.draft.mcp.len()));
                 let pre = if personal || !this.admin { akastan_core::settings::PERSONAL_MCP } else { "" };
-                let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("{pre}serveur-{n}"))).unwrap_or(1);
+                let stem = if kind == 2 { "api" } else { "serveur" };
+                let n = (1..).find(|n| !this.draft.mcp.iter().any(|m| m.name == format!("{pre}{stem}-{n}"))).unwrap_or(1);
                 this.draft.mcp.push(McpServer {
-                    name: format!("{pre}serveur-{n}"),
-                    transport: if http { McpTransport::Http { url: "https://".into(), headers: vec![] } } else { McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] } },
+                    name: format!("{pre}{stem}-{n}"),
+                    transport: match kind {
+                        0 => McpTransport::Http { url: "https://".into(), headers: vec![] },
+                        2 => McpTransport::Rest { spec: "https://".into(), base_url: String::new(), client_id: String::new() },
+                        _ => McpTransport::Stdio { command: "npx".into(), args: vec![], env: vec![] },
+                    },
                     sensitive: true,
                     autonomous_tools: vec![],
                     enabled: true,
@@ -78,25 +85,25 @@ impl SettingsWindow {
                 cx.notify();
             }
         };
-        // la portée dit pour qui est l'outil ; sur le serveur, l'administrateur choisit distant ou programme local
-        let choosing = server && self.open.contains("mcp-kind");
-        let add_button = small_button("add-mcp", "+ Ajouter un MCP", true);
-        let add_button = if server {
-            add_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if !this.open.remove("mcp-kind") {
-                    this.open.insert("mcp-kind".into());
-                }
-                cx.notify();
-            }))
-        } else {
-            add_button.on_click(cx.listener(add(true, true)))
-        };
+        // la portée dit pour qui est l'outil ; puis le genre : MCP distant, API REST, programme local (serveur seulement)
+        let choosing = self.open.contains("mcp-kind");
+        let add_button = small_button("add-mcp", "+ Ajouter", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if !this.open.remove("mcp-kind") {
+                this.open.insert("mcp-kind".into());
+            }
+            cx.notify();
+        }));
         let mut out = vec![group_action(if server { "Outils du serveur" } else { "Mes outils" }, add_button, rows, None)];
         if choosing {
-            out.push(group(Some("Nouvel outil du serveur"), vec![
-                row("Distant", "Pour tous les comptes. HTTPS.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
-                row("Programme local", "Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
-            ], None));
+            let personal = !server;
+            let mut kinds = vec![
+                row("Serveur MCP distant", "Adresse HTTPS d'un serveur MCP.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(personal, 0)))),
+                row("API REST", "Fichier OpenAPI : chaque opération devient un outil.", chip("mcp-sr", "Choisir", false).on_click(cx.listener(add(personal, 2)))),
+            ];
+            if server {
+                kinds.push(row("Programme local", "Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, 1)))));
+            }
+            out.push(group(Some(if server { "Nouvel outil du serveur" } else { "Nouvel outil" }), kinds, None));
         }
         out
     }
@@ -109,6 +116,7 @@ impl SettingsWindow {
         let (is_stdio, target, vars) = match &m.transport {
             McpTransport::Stdio { command, args, env } => (true, std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "), env.clone()),
             McpTransport::Http { url, headers } => (false, url.clone(), headers.clone()),
+            McpTransport::Rest { .. } => return self.rest_group(i, m, window, cx),
         };
         // la ligne de la liste porte déjà l'icône, le nom et l'interrupteur : ici, seulement ce qui se règle
         let header = row(
@@ -145,6 +153,7 @@ impl SettingsWindow {
                             *args = parts.collect();
                         }
                         McpTransport::Http { url, .. } => *url = v.trim().into(),
+                        McpTransport::Rest { .. } => {}
                     }
                 }
             })
@@ -161,6 +170,7 @@ impl SettingsWindow {
                     match &mut m.transport {
                         McpTransport::Stdio { env, .. } => *env = list,
                         McpTransport::Http { headers, .. } => *headers = list,
+                        McpTransport::Rest { .. } => {}
                     }
                 }
             })
@@ -229,6 +239,11 @@ impl SettingsWindow {
 
     /// Connexion OAuth : écoute le retour du navigateur sur cet appareil, puis ouvre la page de connexion.
     pub(super) fn mcp_login(&mut self, name: String, url: String) {
+        self.oauth_login(name, Some(url));
+    }
+
+    /// Connexion OAuth : `url` pour un serveur MCP, `None` pour une API REST (adresses lues dans son OpenAPI).
+    pub(super) fn oauth_login(&mut self, name: String, url: Option<String>) {
         let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(l) => l,
             Err(e) => {
@@ -277,11 +292,14 @@ impl SettingsWindow {
             }
         });
         self.mcp_busy.insert(name.clone());
-        self.send(Request::McpOauthStart { name, url, port });
+        match url {
+            Some(url) => self.send(Request::McpOauthStart { name, url, port }),
+            None => self.send(Request::RestOauthStart { name, port }),
+        }
     }
 
     /// Catalogue d'outils exposés par le serveur, en pastilles ; « Redécouvrir » le redemande au serveur.
-    fn mcp_catalog(&mut self, m: &McpServer, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn mcp_catalog(&mut self, m: &McpServer, cx: &mut Context<Self>) -> AnyElement {
         let saved = self.settings.mcp.iter().any(|x| x.name == m.name);
         let busy = self.mcp_busy.contains(&format!("tools:{}", m.name));
         let tools = self.mcp_tools.get(&m.name).cloned();
@@ -313,7 +331,8 @@ impl SettingsWindow {
     /// Outils d'un serveur : un interrupteur « sans validation » chacun (enregistré aussitôt).
     pub(super) fn mcp_tool_rows(&mut self, m: &McpServer, cx: &mut Context<Self>) -> Option<AnyElement> {
         let saved = self.settings.mcp.iter().any(|x| x.name == m.name);
-        let ready = !matches!((&m.transport, &m.auth), (McpTransport::Http { .. }, McpAuth::Auto));
+        let rest = m.transport.is_rest();
+        let ready = !matches!((&m.transport, &m.auth), (McpTransport::Http { .. } | McpTransport::Rest { .. }, McpAuth::Auto));
         let Some(tools) = self.mcp_tools.get(&m.name).cloned() else {
             let ask = format!("tools:{}", m.name);
             if saved && ready && m.enabled && !self.mcp_busy.contains(&ask) && self.mcp_tools_asked.insert(m.name.clone()) {
@@ -325,7 +344,8 @@ impl SettingsWindow {
         let name = m.name.clone();
         let mut rows = Vec::new();
         let ro: Vec<String> = tools.iter().filter(|t| t.read_only).map(|t| t.name.clone()).collect();
-        if !ro.is_empty() {
+        // API REST : les lectures (GET) marchent déjà seules
+        if !ro.is_empty() && !rest {
             let n = name.clone();
             rows.push(row(
                 "Outils en lecture seule",
@@ -344,6 +364,10 @@ impl SettingsWindow {
             ));
         }
         for (k, t) in tools.iter().enumerate() {
+            if rest && t.read_only {
+                rows.push(row(&t.name, &t.description, div().text_size(px(11.0)).text_color(c_muted()).child("lecture, sans validation")));
+                continue;
+            }
             let on = m.autonomous_tools.contains(&t.name);
             let (n, tn) = (name.clone(), t.name.clone());
             let caption = format!("{}{}", if t.read_only { "Lecture seule. " } else { "" }, t.description);
@@ -441,7 +465,7 @@ impl SettingsWindow {
                     })))
                     .into_any_element()
             }
-            McpAuth::None => pill("Aucune nécessaire", c_success()),
+            McpAuth::None | McpAuth::Query { .. } => pill("Aucune nécessaire", c_success()),
             McpAuth::Auto if busy => pill("Vérification…", rgb(0x8e8e93)),
             McpAuth::Auto => match self.mcp_detect.get(&name).map(|d| d.0.clone()).as_deref() {
                 Some("oauth") => {
@@ -501,7 +525,7 @@ impl SettingsWindow {
         let caption = match &m.auth {
             McpAuth::Oauth => "Jetons dans le coffre du noyau, renouvelés seuls.".to_string(),
             McpAuth::Key { header, prefix } => format!("Envoyée en {header}{}.", if prefix.is_empty() { String::new() } else { format!(" ({})", prefix.trim()) }),
-            McpAuth::None => "Le serveur répond sans authentification.".into(),
+            McpAuth::None | McpAuth::Query { .. } => "Le serveur répond sans authentification.".into(),
             McpAuth::Auto => self.mcp_detect.get(&name).map(|d| d.1.clone()).unwrap_or_else(|| "Détectée d'après l'adresse.".into()),
         };
         let redetect = {

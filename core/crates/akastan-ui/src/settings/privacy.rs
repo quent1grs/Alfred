@@ -70,7 +70,7 @@ impl SettingsWindow {
             nodes.push(("Marchés".into(), format!("{} valeur(s)", s.markets.watchlist.len()), true, Page::Connectors));
         }
         for m in &s.mcp {
-            nodes.push((format!("MCP {}", m.name), if m.enabled { "activé".into() } else { "désactivé".into() }, matches!(m.transport, McpTransport::Http { .. }), Page::Mcp));
+            nodes.push((format!("MCP {}", m.name), if m.enabled { "activé".into() } else { "désactivé".into() }, matches!(m.transport, McpTransport::Http { .. } | McpTransport::Rest { .. }), Page::Mcp));
         }
         if !s.phone.linphone_to.is_empty() {
             nodes.push(("Linphone".into(), s.phone.linphone_to.clone(), true, Page::Phone));
