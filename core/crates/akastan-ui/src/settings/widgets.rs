@@ -103,7 +103,69 @@ pub(super) fn loading(text: &str) -> AnyElement {
     group(None, vec![div().py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
 }
 
+thread_local! {
+    /// Vrai pendant le rendu du tiroir inspecteur (368 px) : les champs s'y empilent sous leur titre.
+    static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Empile les champs de formulaire tant qu'il vit (rendu du tiroir inspecteur).
+pub(super) struct StackGuard;
+
+impl StackGuard {
+    pub(super) fn new() -> Self {
+        STACKED.with(|c| c.set(true));
+        StackGuard
+    }
+}
+
+impl Drop for StackGuard {
+    fn drop(&mut self) {
+        STACKED.with(|c| c.set(false));
+    }
+}
+
+fn stacked() -> bool {
+    STACKED.with(|c| c.get())
+}
+
+fn row_label(title: &str, caption: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
+        .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string())))
+}
+
 pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
+    // le titre garde 140 px au moins ; faute de place, le contrôle passe à la ligne au lieu d'écraser le texte
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(ds::S4))
+        .gap_y(px(8.0))
+        .min_h(px(48.0))
+        .py(px(ds::S3))
+        .child(row_label(title, caption).flex_1().min_w(px(140.0)))
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// Ligne à champ texte : le champ s'adapte (jusqu'à `max` px) ; dans l'inspecteur, titre au-dessus et champ en pleine largeur.
+pub(super) fn field_row(title: &str, caption: &str, max: f32, field: impl IntoElement) -> AnyElement {
+    if stacked() {
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .py(px(ds::S3))
+            .child(row_label(title, caption))
+            .child(div().w_full().child(field))
+            .into_any_element();
+    }
     div()
         .w_full()
         .flex()
@@ -111,17 +173,8 @@ pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyE
         .gap(px(ds::S4))
         .min_h(px(48.0))
         .py(px(ds::S3))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
-                .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string()))),
-        )
-        .child(div().flex_none().child(control))
+        .child(row_label(title, caption).flex_1().min_w(px(140.0)))
+        .child(div().flex_1().min_w(px(120.0)).max_w(px(max)).child(field))
         .into_any_element()
 }
 
@@ -269,7 +322,7 @@ impl SettingsWindow {
     pub(super) fn text_row(&mut self, key: &str, title: &str, caption: &str, value: String, write: fn(&mut Settings, String), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.trim().to_string())));
         let input = self.input(key, &value, "", false, commit, window, cx);
-        row(title, caption, div().w(px(260.0)).child(input))
+        field_row(title, caption, 260.0, input)
     }
 
     /// Liste saisie en une ligne, séparée par des virgules.
@@ -277,7 +330,7 @@ impl SettingsWindow {
     pub(super) fn list_row(&mut self, key: &str, title: &str, caption: &str, value: &[String], write: fn(&mut Settings, Vec<String>), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())));
         let input = self.input(key, &value.join(", "), "Séparés par des virgules", false, commit, window, cx);
-        row(title, caption, div().w(px(260.0)).child(input))
+        field_row(title, caption, 260.0, input)
     }
 
     /// Clé ou mot de passe : « ✓ Enregistrée » avec Remplacer / Retirer ; le champ n'apparaît que pour saisir.

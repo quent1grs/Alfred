@@ -134,7 +134,7 @@ impl SettingsWindow {
             }
             this.edit(|s| if let Some(m) = at(s, i) { m.name = name })
         });
-        rows.push(row("Nom", "Minuscules, chiffres, - ou _.", div().w(px(240.0)).child(self.input(&key("name"), &m.name, "", false, c, window, cx))));
+        rows.push(field_row("Nom", "Minuscules, chiffres, - ou _.", 240.0, self.input(&key("name"), &m.name, "", false, c, window, cx)));
         let c: Commit = Rc::new(move |this, v| {
             this.edit(|s| {
                 if let Some(m) = at(s, i) {
@@ -149,10 +149,10 @@ impl SettingsWindow {
                 }
             })
         });
-        rows.push(row(
+        rows.push(field_row(
             if is_stdio { "Commande" } else { "Adresse" },
             if is_stdio { "Programme lancé par Akastan, avec ses arguments." } else { "HTTPS obligatoire." },
-            div().w(px(280.0)).child(self.input(&key("target"), &target, "", false, c, window, cx)),
+            280.0, self.input(&key("target"), &target, "", false, c, window, cx),
         ));
         let c: Commit = Rc::new(move |this, v| {
             let list: Vec<String> = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect();
@@ -165,10 +165,11 @@ impl SettingsWindow {
                 }
             })
         });
-        let vars_row = row(
+        let vars_row = field_row(
             if is_stdio { "Variables secrètes" } else { "En-têtes supplémentaires" },
             if is_stdio { "Noms séparés par des virgules ; valeurs au coffre." } else { "Rarement utile : en-têtes secrets supplémentaires." },
-            div().w(px(240.0)).child(self.input(&key("vars"), &vars.join(", "), if is_stdio { "NOTION_TOKEN, …" } else { "X-Workspace, …" }, false, c, window, cx)),
+            240.0,
+            self.input(&key("vars"), &vars.join(", "), if is_stdio { "NOTION_TOKEN, …" } else { "X-Workspace, …" }, false, c, window, cx),
         );
         let mut var_rows = Vec::new();
         for var in &vars {
@@ -195,10 +196,10 @@ impl SettingsWindow {
         let c: Commit = Rc::new(move |this, v| {
             this.edit(|s| if let Some(m) = at(s, i) { m.autonomous_tools = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect() })
         });
-        adv.push(row(
+        adv.push(field_row(
             "Outils sans validation",
             "Les autres outils demandent votre accord.",
-            div().w(px(240.0)).child(self.input(&key("auto"), &m.autonomous_tools.join(", "), "search, …", false, c, window, cx)),
+            240.0, self.input(&key("auto"), &m.autonomous_tools.join(", "), "search, …", false, c, window, cx),
         ));
         let adv = self.advanced(&format!("mcp-{i}"), adv, cx);
         let tools = self.mcp_tool_rows(m, cx);

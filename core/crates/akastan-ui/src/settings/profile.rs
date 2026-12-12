@@ -114,13 +114,13 @@ impl SettingsWindow {
                 cx.notify();
             })));
         let mut rows = vec![
-            row("Prénom", "Pour vos e-mails et signatures.", div().w(px(240.0)).child(name_field)),
+            field_row("Prénom", "Pour vos e-mails et signatures.", 240.0, name_field),
             row("Alfred vous appelle", "", forms),
         ];
         if custom {
             let call = self.draft.general.user_name.clone();
             let c: Commit = Rc::new(|this, v| this.edit(|s| s.general.user_name = v.trim().to_string()));
-            rows.push(row("Appellation", "Par exemple « Docteur ».", div().w(px(240.0)).child(self.input("call", &call, "Votre appellation", false, c, window, cx))));
+            rows.push(field_row("Appellation", "Par exemple « Docteur ».", 240.0, self.input("call", &call, "Votre appellation", false, c, window, cx)));
         }
         vec![group(
             Some("Identité"),

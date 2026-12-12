@@ -485,6 +485,6 @@ impl SettingsWindow {
         let id = self.draft.search.engines.get(i).map(|e| e.id.clone()).unwrap_or_default();
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { write(e, v.trim().to_string()) }));
         let input = self.input(&format!("eng:{id}:{f}"), value, "", false, commit, window, cx);
-        row(title, caption, div().w(px(280.0)).child(input))
+        field_row(title, caption, 280.0, input)
     }
 }

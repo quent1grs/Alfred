@@ -315,7 +315,7 @@ mod voice;
 mod widgets;
 mod inspector;
 
-use inspector::{DRAWER_W, GoogleView, NARROW_W, app_logo};
+use inspector::{DRAWER_W, GoogleView, NARROW_OPEN_W, NARROW_W, app_logo};
 
 use widgets::*;
 
@@ -1236,7 +1236,7 @@ impl Render for SettingsWindow {
         let column = || div().w_full().max_w(px(820.0)).mx_auto().px(px(32.0));
         // trois zones : barre latérale, liste, inspecteur (368 px) ; sous 860 px, l'inspecteur prend la place de la liste
         let win_w = window.viewport_size().width / px(1.0);
-        let narrow = win_w < NARROW_W;
+        let narrow = win_w < if self.inspector_open() { NARROW_OPEN_W } else { NARROW_W };
         let scoped = matches!(section, Section::Services | Section::Mcp);
         let tabs = (section == Section::Services).then(|| self.service_tabs(cx));
         let scope = scoped.then(|| self.scope_switch(cx));

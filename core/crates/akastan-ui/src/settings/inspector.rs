@@ -8,6 +8,8 @@ use crate::design::icons::{Brand, brand_icon};
 pub(super) const DRAWER_W: f32 = 368.0;
 /// Sous cette largeur de fenêtre, l'inspecteur prend toute la place (avec « ← Retour »).
 pub(super) const NARROW_W: f32 = 860.0;
+/// Seuil quand l'inspecteur est ouvert : 220 + 368 px de colonnes laissent trop peu à la liste en dessous.
+pub(super) const NARROW_OPEN_W: f32 = 1080.0;
 
 /// Ce que montre l'inspecteur hors des réglages enregistrés à part : les comptes Google.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,6 +265,8 @@ impl SettingsWindow {
         if !self.inspector_open() {
             return None;
         }
+        // champs empilés (titre au-dessus, champ en pleine largeur) dans les 368 px du tiroir
+        let _stack = StackGuard::new();
         let (logo, name, personal, state, body): (AnyElement, String, bool, Option<(String, Rgba)>, Vec<AnyElement>) = if let Some(v) = self.google_view {
             let body = self.google_inspector(v, cx);
             let (n, st) = match v {
@@ -462,13 +466,15 @@ impl SettingsWindow {
 
 /// Compte dans l'inspecteur : logo du fournisseur, adresse, voyant, pastilles ; action à droite.
 fn account_row(email: &str, tags: Vec<String>, state: Option<(String, Rgba)>, action: AnyElement) -> AnyElement {
+    // adresse IMAP manuelle : enveloppe neutre, pas le logo Google
+    let icon = if tags.iter().any(|t| t == "IMAP manuel") { Brand::Mail } else { Brand::Google };
     div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(10.0))
         .py(px(10.0))
-        .child(div().flex_none().child(brand_icon(Brand::Google, 16.0)))
+        .child(div().flex_none().child(brand_icon(icon, 16.0)))
         .child(
             div()
                 .flex_1()

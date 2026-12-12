@@ -140,10 +140,10 @@ impl SettingsWindow {
         let key = |f: &str| format!("prov:{}:{f}", p.id);
         let mut rows = vec![header];
         let commit_label: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.label = v.trim().into() }));
-        rows.push(row("Nom", "", div().w(px(240.0)).child(self.input(&key("label"), &p.label, "", false, commit_label, window, cx))));
+        rows.push(field_row("Nom", "", 240.0, self.input(&key("label"), &p.label, "", false, commit_label, window, cx)));
         if p.kind != ProviderKind::ClaudeCli {
             let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.base_url = v.trim().into() }));
-            rows.push(row("Adresse de l'API", "HTTPS pour un service distant.", div().w(px(240.0)).child(self.input(&key("url"), &p.base_url, "https://…/v1", false, c, window, cx))));
+            rows.push(field_row("Adresse de l'API", "HTTPS pour un service distant.", 240.0, self.input(&key("url"), &p.base_url, "https://…/v1", false, c, window, cx)));
         }
         let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.model = v.trim().into() }));
         let loading = self.models_loading.contains(&p.id);
