@@ -30,7 +30,6 @@ pub struct Settings {
     pub phone: Phone,
     pub finance: Finance,
     pub antispam: AntiSpam,
-    pub hud: Hud,
     pub markets: Markets,
     pub alarms: Alarms,
     pub search: Search,
@@ -326,7 +325,6 @@ impl Default for Settings {
             phone: Phone::default(),
             finance: Finance::default(),
             antispam: AntiSpam::default(),
-            hud: Hud::default(),
             markets: Markets::default(),
             search: Search::default(),
             maps: Maps::default(),
@@ -720,7 +718,6 @@ pub struct Phone {
     pub ovh_login: String,
     pub ovh_domain: String,
     pub ovh_proxy: String,
-    pub ovh_number: String,
     /// Seul numéro de portable appelé (+33…).
     pub mobile_to: String,
     /// Compte SMS OVH (`sms-ab12345-1`) : envoi du code qui vérifie le numéro.
@@ -738,7 +735,6 @@ impl Default for Phone {
             ovh_login: String::new(),
             ovh_domain: String::new(),
             ovh_proxy: String::new(),
-            ovh_number: String::new(),
             mobile_to: String::new(),
             sms_service: String::new(),
             ring_seconds: 45,
@@ -775,22 +771,6 @@ impl Default for AntiSpam {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Hud {
-    /// Écran du HUD (0 = écran principal).
-    pub display: u32,
-    /// Délai avant que le HUD disparaisse une fois la conversation finie.
-    /// Plus utilisé (phase 4 : le HUD part avec Alfred, persistance apprise) ; gardé pour relire les anciens réglages.
-    pub hide_after_secs: u32,
-}
-
-impl Default for Hud {
-    fn default() -> Self {
-        Self { display: 0, hide_after_secs: 8 }
-    }
-}
-
 /// Préfixe des serveurs MCP personnels : réglés par la personne, en HTTPS seulement, clés dans son coffre.
 pub const PERSONAL_MCP: &str = "moi-";
 
@@ -816,7 +796,6 @@ impl Settings {
         p.ovh_login = f.ovh_login.clone();
         p.ovh_domain = f.ovh_domain.clone();
         p.ovh_proxy = f.ovh_proxy.clone();
-        p.ovh_number = f.ovh_number.clone();
         p.sms_service = f.sms_service.clone();
         p.max_minutes = f.max_minutes;
     }
