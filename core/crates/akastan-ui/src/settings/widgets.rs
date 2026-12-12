@@ -42,11 +42,6 @@ pub(super) fn unavailable() -> AnyElement {
     div().px(px(8.0)).py(px(2.0)).rounded(px(6.0)).border(px(ds::HAIRLINE)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child("Indisponible sur ce serveur").into_any_element()
 }
 
-/// Interrupteur précédé de son nom (« Mails », « Agenda ») sur une ligne.
-pub(super) fn labeled_toggle(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
-    div().id(id).flex().items_center().gap(px(6.0)).cursor_pointer().child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(label.to_string())).child(ds::components::toggle("t", if on { 1.0 } else { 0.0 }, &P))
-}
-
 /// Groupe avec une action alignée à droite de son titre (« + Ajouter », « Connecter un compte Google »).
 pub(super) fn group_action(title: &str, action: impl IntoElement, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
     div()

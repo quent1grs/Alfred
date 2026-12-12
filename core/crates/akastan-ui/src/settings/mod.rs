@@ -37,18 +37,18 @@ use crate::design::{self as ds, Palette, alpha};
 const P: Palette = Palette {
     accent: ds::rgba_const(0x5e6ad2ff),
     accent_soft: ds::rgba_const(0x5e6ad233),
-    on_accent: ds::rgba_const(0x0d0e12ff),
-    button_top: ds::rgba_const(0xededefff),
-    button_bottom: ds::rgba_const(0xededefff),
+    on_accent: ds::rgba_const(0x0b0c0eff),
+    button_top: ds::rgba_const(0xf4f4f6ff),
+    button_bottom: ds::rgba_const(0xf4f4f6ff),
     button_top_hover: ds::rgba_const(0xffffffff),
     button_bottom_hover: ds::rgba_const(0xffffffff),
     button_pressed_top: ds::rgba_const(0xd4d4d8ff),
     button_pressed_bottom: ds::rgba_const(0xd4d4d8ff),
-    button_border: ds::rgba_const(0xededefff),
+    button_border: ds::rgba_const(0xf4f4f6ff),
     button_border_hover: ds::rgba_const(0xffffffff),
     button_bevel: ds::rgba_const(0xffffff00),
-    secondary_fill: ds::rgba_const(0x1b1e28ff),
-    secondary_hover: ds::rgba_const(0x242836ff),
+    secondary_fill: ds::rgba_const(0x1c1f26ff),
+    secondary_hover: ds::rgba_const(0x252831ff),
     secondary_border: ds::rgba_const(0xffffff14),
     secondary_bevel: ds::rgba_const(0xffffff00),
     secondary_text: ds::rgba_const(0xd4d4d8ff),
@@ -57,23 +57,23 @@ const P: Palette = Palette {
 
 /// Fond principal façon Linear : encre presque noire, surfaces un cran au-dessus, filets à 8 %.
 fn c_window() -> Rgba {
-    rgb(0x0d0e12)
+    rgb(0x0b0c0e)
 }
 fn c_sidebar() -> Rgba {
-    alpha(rgb(0xffffff), 0.025)
+    rgb(0x111216)
 }
 fn c_card() -> Rgba {
-    rgb(0x15171e)
+    rgb(0x16181e)
 }
 fn c_sep() -> Rgba {
     rgba(0xffffff14)
 }
 /// Groupe encadré façon Linear : surface un cran au-dessus du fond, bord à 6 %, filets internes à 4 %.
 fn c_group() -> Rgba {
-    rgb(0x13151c)
+    rgb(0x16181e)
 }
 fn c_group_border() -> Rgba {
-    rgba(0xffffff0f)
+    rgba(0xffffff14)
 }
 fn c_inner_sep() -> Rgba {
     rgba(0xffffff0a)
@@ -296,6 +296,8 @@ impl Page {
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
 /// Choix d'un menu déroulant.
 type Pick = Rc<dyn Fn(&mut SettingsWindow, String)>;
+/// « + Connecter » d'une carte du catalogue.
+type Connect = Box<dyn Fn(&mut SettingsWindow, &mut Context<SettingsWindow>)>;
 
 mod account;
 mod admin;
@@ -311,6 +313,9 @@ mod profile;
 mod reminders;
 mod voice;
 mod widgets;
+mod inspector;
+
+use inspector::{DRAWER_W, GoogleView, NARROW_W, app_logo};
 
 use widgets::*;
 
@@ -423,6 +428,10 @@ pub struct SettingsWindow {
     sso_cfg: Option<akastan_link::proto::SsoConfigInfo>,
     /// Saisies de la page Administration (identifiants OAuth, invitation), envoyées par leur bouton.
     admin_draft: HashMap<String, String>,
+    /// Comptes et services, Outils MCP : portée « Serveur Akastan » (administrateur), onglet, inspecteur Google.
+    scope_server: bool,
+    svc_tab: u8,
+    google_view: Option<GoogleView>,
     /// Modèles annoncés par chaque fournisseur (lus chez lui à la demande), et ceux en cours de lecture.
     provider_models: HashMap<String, Vec<String>>,
     models_loading: std::collections::HashSet<String>,
@@ -549,6 +558,9 @@ impl SettingsWindow {
             accounts_cache: None,
             sso_cfg: None,
             admin_draft: HashMap::new(),
+            scope_server: false,
+            svc_tab: 0,
+            google_view: None,
             provider_models: HashMap::new(),
             models_loading: Default::default(),
             local,
@@ -975,7 +987,9 @@ impl SettingsWindow {
             Dialog::Service(id) => {
                 let test = SERVICES.iter().find(|x| x.0 == *id)?.6;
                 let (rows, footer) = self.service_rows(id, window, cx);
-                (rows, footer, test.map(String::from))
+                // le voyant d'état suffit pour un service : pas de bouton « Tester »
+                let _ = test;
+                (rows, footer, None)
             }
             Dialog::Provider(i) => {
                 let p = self.draft.providers.get(*i)?.clone();
@@ -1088,9 +1102,7 @@ impl SettingsWindow {
             .child(div().w(px(18.0)).flex_none().text_size(px(13.0)).text_color(if on { P.text } else { P.text_secondary }).child(sec.glyph()))
             .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(sec.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                if this.dialog.is_some() {
-                    this.close_dialog(false);
-                }
+                this.close_inspector();
                 this.open.retain(|o| !o.starts_with("menu:"));
                 this.page = first;
                 this.failed.clear();
@@ -1161,6 +1173,9 @@ impl Render for SettingsWindow {
         let pages: Vec<Page> = section.pages().iter().copied().filter(|p| p.allowed(self.admin)).collect();
         let mut groups = Vec::new();
         for p in pages {
+            if p == Page::Phone && (self.svc_tab != 0 || self.scope_server) {
+                continue;
+            }
             let part = match p {
                 Page::Home => self.home(cx),
                 Page::General => self.general(window, cx),
@@ -1219,22 +1234,43 @@ impl Render for SettingsWindow {
         let pending_text = if url_pending { "Nouvelle adresse de mise à jour : à confirmer." } else if invalid { "Réglage invalide : corrigez-le, il s'enregistrera tout seul." } else { "Clés à retirer du coffre." };
         // colonne centrée de 820 px au plus : rien ne déborde à 760 px de fenêtre, pas de vide à droite en plein écran
         let column = || div().w_full().max_w(px(820.0)).mx_auto().px(px(32.0));
+        // trois zones : barre latérale, liste, inspecteur (368 px) ; sous 860 px, l'inspecteur prend la place de la liste
+        let win_w = window.viewport_size().width / px(1.0);
+        let narrow = win_w < NARROW_W;
+        let scoped = matches!(section, Section::Services | Section::Mcp);
+        let tabs = (section == Section::Services).then(|| self.service_tabs(cx));
+        let scope = scoped.then(|| self.scope_switch(cx));
+        let drawer = self.inspector(narrow, window, cx);
+        let (drawer_full, drawer_side) = if narrow { (drawer, None) } else { (None, drawer) };
+        let list_hidden = drawer_full.is_some();
         let content = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(
-                div().h(px(76.0)).flex_none().flex().items_end().pb(px(ds::S3)).child(
-                    column()
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w_0().truncate().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(section.title()))
-                        .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
-                ),
-            )
-            .child(
+            .when_some(drawer_full, |d, dr| d.child(div().flex_1().min_h_0().pt(px(28.0)).child(dr)))
+            .when(!list_hidden, |d| {
+                d.child(
+                    div().flex_none().pt(px(36.0)).when(tabs.is_none(), |d| d.pb(px(ds::S3))).child(
+                        column()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(section.title()))
+                                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P)))
+                                    .when_some(scope, |d, s| d.child(s)),
+                            )
+                            .when_some(tabs, |d, t| d.child(div().border_b(px(1.0)).border_color(c_sep()).child(t))),
+                    ),
+                )
+            })
+            .when(!list_hidden, |d| d.child(
                 div()
                     // une zone de défilement par section : chaque section s'ouvre en haut
                     .id(SharedString::from(format!("content-{}", section.title())))
@@ -1242,7 +1278,7 @@ impl Render for SettingsWindow {
                     .min_w_0()
                     .overflow_y_scroll()
                     .child(column().flex().flex_col().gap(px(ds::S6)).pt(px(ds::S4)).pb(px(90.0)).children(groups)),
-            )
+            ))
             .when_some(toast, |d, (msg, err)| {
                 d.child(
                     div()
@@ -1315,6 +1351,7 @@ impl Render for SettingsWindow {
             }))
             .child(sidebar)
             .child(content)
+            .when_some(drawer_side, |d, dr| d.child(div().w(px(DRAWER_W)).flex_none().h_full().pt(px(28.0)).bg(c_sidebar()).border_l(px(1.0)).border_color(c_sep()).child(dr)))
     }
 }
 

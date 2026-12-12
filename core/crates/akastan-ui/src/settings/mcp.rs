@@ -3,49 +3,56 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn mcp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
         let servers = self.draft.mcp.clone();
         // un membre ne voit et n'ajoute que ses services personnels (« moi-… », HTTPS public)
         let admin = self.admin;
+        // portée : « Mon espace » (outils personnels « moi-… ») ou « Serveur Akastan » (tous les comptes)
+        let server = self.scope_server && admin;
         let mut rows: Vec<AnyElement> = Vec::new();
         for (i, m) in servers.iter().enumerate() {
+            let personal = akastan_core::settings::is_personal_mcp(&m.name);
+            if personal == server {
+                continue;
+            }
             let target = match &m.transport {
                 McpTransport::Http { url, .. } => url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string(),
                 McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
             };
-            let personal = akastan_core::settings::is_personal_mcp(&m.name);
-            let st = if m.enabled { self.service_state(&format!("MCP {}", m.name), true) } else { ("Désactivé", rgb(0x8e8e93), String::new()) };
+            let (label, color) = self.mcp_light(m);
             let (on, name) = (m.enabled, m.name.clone());
             let right = div()
                 .flex()
                 .items_center()
                 .gap(px(12.0))
-                .child(div().px(px(7.0)).py(px(1.0)).rounded(px(5.0)).border(px(ds::HAIRLINE)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child(if personal { "Personnel" } else { "Serveur" }))
-                .when(on, |d| d.child(status_text(st.0, st.1)))
+                .child(inspector::light(&label, if on { color } else { c_faint() }))
+                .child(inspector::scope_badge(personal))
                 .child(toggle(SharedString::from(format!("mcp-on-{i}")), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
                     let n = name.clone();
                     this.save_part(move |s| if let Some(x) = s.mcp.iter_mut().find(|x| x.name == n) { x.enabled = !on }, &[], &[]);
                     if let Some(x) = this.draft.mcp.get_mut(i) {
                         x.enabled = !on;
                     }
                     cx.notify();
-                })))
-                .child(small_button(SharedString::from(format!("mcp-edit-{i}")), if self.dialog == Some(Dialog::Mcp(i)) { "Replier" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if this.dialog == Some(Dialog::Mcp(i)) {
-                        this.close_dialog(false);
-                    } else {
-                        if this.dialog.is_some() {
-                            this.close_dialog(false);
-                        }
-                        this.open_dialog(Dialog::Mcp(i));
-                    }
-                    cx.notify();
                 })));
-            let panel = self.inline_panel(Dialog::Mcp(i), window, cx);
-            rows.push(div().flex().flex_col().child(line("⌘", &m.name, &target, right)).when_some(panel, |d, p| d.child(p)).into_any_element());
+            let selected = self.dialog == Some(Dialog::Mcp(i));
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("mcp-row-{i}")))
+                    .relative()
+                    .cursor_pointer()
+                    .when(selected, |d| d.child(div().absolute().left(px(-16.0)).top_0().bottom_0().w(px(2.0)).bg(c_accent())))
+                    .child(line(app_logo("⌘", false), &m.name, &target, right))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.inspect(Dialog::Mcp(i));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
         }
         if rows.is_empty() {
             rows.push(line("", "Aucun outil", "De nouvelles capacités : Notion, Linear, domotique…", div()).into_any_element());
@@ -53,7 +60,7 @@ impl SettingsWindow {
         // (personnel, distant)
         let add = |personal: bool, http: bool| {
             move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.open.remove("mcp-scope");
+                this.open.remove("mcp-kind");
                 if this.dialog.is_some() {
                     this.close_dialog(false);
                 }
@@ -71,25 +78,24 @@ impl SettingsWindow {
                 cx.notify();
             }
         };
-        // un seul bouton ; l'administrateur dit pour qui est l'outil
-        let choosing = admin && self.open.contains("mcp-scope");
-        let add_button = small_button("add-mcp", "+ Ajouter", false);
-        let add_button = if admin {
+        // la portée dit pour qui est l'outil ; sur le serveur, l'administrateur choisit distant ou programme local
+        let choosing = server && self.open.contains("mcp-kind");
+        let add_button = small_button("add-mcp", "+ Ajouter un MCP", true);
+        let add_button = if server {
             add_button.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                if !this.open.remove("mcp-scope") {
-                    this.open.insert("mcp-scope".into());
+                if !this.open.remove("mcp-kind") {
+                    this.open.insert("mcp-kind".into());
                 }
                 cx.notify();
             }))
         } else {
             add_button.on_click(cx.listener(add(true, true)))
         };
-        let mut out = vec![group_action("Installés", add_button, rows, None)];
+        let mut out = vec![group_action(if server { "Outils du serveur" } else { "Mes outils" }, add_button, rows, None)];
         if choosing {
-            out.push(group(Some("Pour qui est cet outil ?"), vec![
-                row("Personnel", "Pour vous seul, clé dans votre coffre. HTTPS.", chip("mcp-p", "Choisir", false).on_click(cx.listener(add(true, true)))),
-                row("Serveur, distant", "Pour tous les comptes. HTTPS.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
-                row("Serveur, programme local", "Pour tous les comptes. Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
+            out.push(group(Some("Nouvel outil du serveur"), vec![
+                row("Distant", "Pour tous les comptes. HTTPS.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(false, true)))),
+                row("Programme local", "Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, false)))),
             ], None));
         }
         out
@@ -196,7 +202,8 @@ impl SettingsWindow {
         ));
         let adv = self.advanced(&format!("mcp-{i}"), adv, cx);
         let tools = self.mcp_tool_rows(m, cx);
-        let g = div().flex().flex_col().gap(px(6.0)).child(group(None, rows, None)).when_some(tools, |d, t| d.child(t)).child(adv).into_any_element();
+        let catalog = self.mcp_catalog(m, cx);
+        let g = div().flex().flex_col().gap(px(6.0)).child(group(None, rows, None)).child(catalog).when_some(tools, |d, t| d.child(t)).child(adv).into_any_element();
         if self.focus == m.name {
             div().rounded(px(12.0)).border(px(2.0)).border_color(c_accent()).child(g).into_any_element()
         } else {
@@ -270,6 +277,36 @@ impl SettingsWindow {
         });
         self.mcp_busy.insert(name.clone());
         self.send(Request::McpOauthStart { name, url, port });
+    }
+
+    /// Catalogue d'outils exposés par le serveur, en pastilles ; « Redécouvrir » le redemande au serveur.
+    fn mcp_catalog(&mut self, m: &McpServer, cx: &mut Context<Self>) -> AnyElement {
+        let saved = self.settings.mcp.iter().any(|x| x.name == m.name);
+        let busy = self.mcp_busy.contains(&format!("tools:{}", m.name));
+        let tools = self.mcp_tools.get(&m.name).cloned();
+        let name = m.name.clone();
+        let again = small_button(SharedString::from(format!("rediscover-{name}")), if busy { "Découverte…" } else { "Redécouvrir" }, false);
+        let again = if saved && m.enabled && !busy {
+            again.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.mcp_tools.remove(&name);
+                this.mcp_busy.insert(format!("tools:{name}"));
+                this.mcp_tools_asked.insert(name.clone());
+                this.send(Request::McpTools { name: name.clone() });
+                cx.notify();
+            }))
+        } else {
+            again.opacity(0.4).cursor_default()
+        };
+        let caption = match &tools {
+            Some(t) => format!("{} outil{} exposé{}", t.len(), if t.len() > 1 { "s" } else { "" }, if t.len() > 1 { "s" } else { "" }),
+            None if !saved => "Enregistrez l'outil pour lire son catalogue.".into(),
+            None => "Pas encore lu.".into(),
+        };
+        let pills = tools.unwrap_or_default().into_iter().map(|t| inspector::tag(&t.name));
+        group(Some("Catalogue d'outils"), vec![
+            row("Outils exposés", &caption, again),
+            div().pb(px(12.0)).flex().flex_wrap().gap(px(4.0)).children(pills).into_any_element(),
+        ], None)
     }
 
     /// Outils d'un serveur : un interrupteur « sans validation » chacun (enregistré aussitôt).
@@ -365,29 +402,43 @@ impl SettingsWindow {
                     cx.notify();
                 }))).into_any_element()
             }
-            McpAuth::Key { .. } if !self.secrets.contains(&format!("mcp:{name}:__key")) => {
+            McpAuth::Key { .. } if !self.secrets.contains(&format!("mcp:{name}:__key")) || self.open.contains(&format!("renew:{name}")) => {
                 // réglée sur une clé, mais aucune clé dans le coffre (serveur renommé, clé effacée) : la redemander
                 let n = name.clone();
                 let commit: Commit = Rc::new(move |this, v| {
                     this.mcp_keys.insert(n.clone(), v.trim().to_string());
                     Ok(())
                 });
-                let input = self.input(&format!("mcpkey:{name}"), "", "Clé manquante : la coller ici", true, commit, window, cx);
+                let renewing = self.secrets.contains(&format!("mcp:{name}:__key"));
+                let input = self.input(&format!("mcpkey:{name}"), "", if renewing { "Nouvelle clé ou jeton" } else { "Clé manquante : la coller ici" }, true, commit, window, cx);
                 let (n, u) = (name.clone(), url.to_string());
                 div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(small_button(b("mcp-key"), "Enregistrer", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(k) = this.mcp_keys.get(&n).cloned().filter(|k| !k.is_empty()) {
                         this.mcp_busy.insert(n.clone());
                         this.send(Request::McpSetKey { name: n.clone(), url: u.clone(), key: k });
+                        this.open.remove(&format!("renew:{n}"));
+                        this.fields.remove(&format!("mcpkey:{n}"));
                     }
                     cx.notify();
                 }))).into_any_element()
             }
             McpAuth::Key { .. } => {
-                let n = name.clone();
-                div().flex().items_center().gap(px(8.0)).child(pill("✓ Clé enregistrée", c_success())).child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    signout(this, &n);
-                    cx.notify();
-                }))).into_any_element()
+                // clé du coffre du noyau, jamais affichée : seulement sa présence, et la remplacer
+                let (n, r) = (name.clone(), name.clone());
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("•••••••• enregistrée"))
+                    .child(small_button(b("mcp-renew"), "Renouveler", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        this.open.insert(format!("renew:{r}"));
+                        cx.notify();
+                    })))
+                    .child(small_button(b("mcp-out"), "Retirer", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        signout(this, &n);
+                        cx.notify();
+                    })))
+                    .into_any_element()
             }
             McpAuth::None => pill("Aucune nécessaire", c_success()),
             McpAuth::Auto if busy => pill("Vérification…", rgb(0x8e8e93)),
