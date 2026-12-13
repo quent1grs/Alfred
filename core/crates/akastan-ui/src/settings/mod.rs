@@ -316,7 +316,7 @@ mod widgets;
 mod inspector;
 mod rest;
 
-use inspector::{DRAWER_W, GoogleView, NARROW_OPEN_W, NARROW_W, app_logo};
+use inspector::{GoogleView, NARROW_W, app_logo};
 
 use widgets::*;
 
@@ -1243,24 +1243,33 @@ impl Render for SettingsWindow {
         let dirty = self.dialog.is_none() && (url_pending || invalid || !self.pending_deletes.is_empty());
         let needs_restart = self.needs_restart;
         let pending_text = if url_pending { "Nouvelle adresse de mise à jour : à confirmer." } else if invalid { "Réglage invalide : corrigez-le, il s'enregistrera tout seul." } else { "Clés à retirer du coffre." };
-        // colonne centrée de 820 px au plus : rien ne déborde à 760 px de fenêtre, pas de vide à droite en plein écran
-        let column = || div().w_full().max_w(px(820.0)).mx_auto().px(px(32.0));
-        // trois zones : barre latérale, liste, inspecteur (368 px) ; sous 860 px, l'inspecteur prend la place de la liste
+        // colonne centrée de 880 px au plus : rien ne déborde à 760 px de fenêtre, pas de vide à droite en plein écran
+        let column = || div().w_full().max_w(px(880.0)).mx_auto().px(px(28.0));
+        // deux zones : barre latérale et contenu ; le détail d'un service ou d'un MCP remplace la liste
         let win_w = window.viewport_size().width / px(1.0);
-        let narrow = win_w < if self.inspector_open() { NARROW_OPEN_W } else { NARROW_W };
+        let narrow = win_w < NARROW_W;
         let scoped = matches!(section, Section::Services | Section::Mcp);
         let tabs = (section == Section::Services).then(|| self.service_tabs(cx));
         let scope = scoped.then(|| self.scope_switch(cx));
-        let drawer = self.inspector(narrow, window, cx);
-        let (drawer_full, drawer_side) = if narrow { (drawer, None) } else { (None, drawer) };
-        let list_hidden = drawer_full.is_some();
+        let detail = self.inspector(narrow, window, cx);
+        let list_hidden = detail.is_some();
         let content = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .when_some(drawer_full, |d, dr| d.child(div().flex_1().min_h_0().pt(px(28.0)).child(dr)))
+            .when_some(detail, |d, dr| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("detail-{}", section.title())))
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .child(column().pt(px(28.0)).pb(px(90.0)).child(dr)),
+                )
+            })
             .when(!list_hidden, |d| {
                 d.child(
                     div().flex_none().pt(px(36.0)).when(tabs.is_none(), |d| d.pb(px(ds::S3))).child(
@@ -1362,7 +1371,6 @@ impl Render for SettingsWindow {
             }))
             .child(sidebar)
             .child(content)
-            .when_some(drawer_side, |d, dr| d.child(div().w(px(DRAWER_W)).flex_none().h_full().pt(px(28.0)).bg(c_sidebar()).border_l(px(1.0)).border_color(c_sep()).child(dr)))
     }
 }
 

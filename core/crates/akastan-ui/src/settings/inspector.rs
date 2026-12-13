@@ -1,15 +1,11 @@
-//! Comptes et services, Outils MCP : portée (Mon espace / Serveur Akastan), onglets, lignes de service et tiroir
-//! inspecteur à droite (368 px), qui remplace les fenêtres et les accordéons.
+//! Comptes et services, Outils MCP : portée (Mon espace / Serveur Akastan), onglets, lignes de service et
+//! sous-page de détail en pleine largeur (« ← Retour » et fil d'Ariane), qui remplace la liste.
 
 use super::*;
 use crate::design::icons::{Brand, brand_icon};
 
-/// Largeur du tiroir inspecteur.
-pub(super) const DRAWER_W: f32 = 368.0;
-/// Sous cette largeur de fenêtre, l'inspecteur prend toute la place (avec « ← Retour »).
+/// Sous cette largeur de fenêtre, les champs du détail passent titre au-dessus, champ en pleine largeur.
 pub(super) const NARROW_W: f32 = 860.0;
-/// Seuil quand l'inspecteur est ouvert : 220 + 368 px de colonnes laissent trop peu à la liste en dessous.
-pub(super) const NARROW_OPEN_W: f32 = 1080.0;
 
 /// Ce que montre l'inspecteur hors des réglages enregistrés à part : les comptes Google.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,13 +256,15 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// Tiroir inspecteur : en-tête (logo, nom, portée, voyant) et contenu du service ou du MCP choisi.
+    /// Sous-page de détail, en pleine largeur à la place de la liste : barre « ← Retour » et fil d'Ariane,
+    /// en-tête (logo, nom, portée, voyant), puis le contenu du service ou du MCP choisi.
     pub(super) fn inspector(&mut self, narrow: bool, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.inspector_open() {
             return None;
         }
-        // champs empilés (titre au-dessus, champ en pleine largeur) dans les 368 px du tiroir
-        let _stack = StackGuard::new();
+        // fenêtre étroite : champs empilés (titre au-dessus, champ en pleine largeur)
+        let _stack = narrow.then(StackGuard::new);
+        let section = self.page.section().title();
         let (logo, name, personal, state, body): (AnyElement, String, bool, Option<(String, Rgba)>, Vec<AnyElement>) = if let Some(v) = self.google_view {
             let body = self.google_inspector(v, cx);
             let (n, st) = match v {
@@ -295,11 +293,13 @@ impl SettingsWindow {
                 Dialog::Provider(_) => return None,
             }
         };
-        let close = div()
+        let crumb = format!("{section} / {name}");
+        let back = div()
             .id("insp-close")
             .flex_none()
             .h(px(28.0))
             .px(px(8.0))
+            .ml(px(-8.0))
             .flex()
             .items_center()
             .rounded(px(6.0))
@@ -307,48 +307,44 @@ impl SettingsWindow {
             .text_color(c_muted())
             .hover(|s| s.bg(rgb(0x1c1f26)).text_color(c_text()))
             .cursor_pointer()
-            .child(if narrow { "← Retour" } else { "✕" })
+            .whitespace_nowrap()
+            .child(format!("← {section}"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.close_inspector();
                 cx.notify();
             }));
-        let (close, close_x) = if narrow { (Some(close), None) } else { (None, Some(close)) };
-        let head = div()
-            .flex_none()
-            .px(px(20.0))
-            .pt(px(if narrow { 12.0 } else { 20.0 }))
-            .pb(px(16.0))
+        let bar = div()
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(12.0))
+            .child(back)
+            .child(div().flex_1().min_w_0().flex().justify_end().child(div().min_w_0().truncate().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(crumb)));
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .pb(px(16.0))
             .border_b(px(1.0))
             .border_color(c_sep())
-            .when_some(close, |d, c| d.child(div().flex().child(c)))
+            .child(logo)
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .gap(px(12.0))
-                    .child(logo)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(div().text_size(px(15.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name))
-                            .child(div().flex().items_center().gap(px(8.0)).child(scope_badge(personal)).when_some(state, |d, (t, c)| d.child(light(&t, c)))),
-                    )
-                    .when_some(close_x, |d, c| d.child(c)),
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).truncate().child(name))
+                    .child(div().flex().flex_wrap().items_center().gap(px(8.0)).child(scope_badge(personal)).when_some(state, |d, (t, c)| d.child(light(&t, c)))),
             );
         Some(
             div()
-                .size_full()
                 .flex()
                 .flex_col()
+                .gap(px(16.0))
+                .child(bar)
                 .child(head)
-                .child(div().id("insp-body").flex_1().min_h_0().overflow_y_scroll().child(div().p(px(16.0)).flex().flex_col().gap(px(16.0)).children(body)))
+                .children(body)
                 .into_any_element(),
         )
     }

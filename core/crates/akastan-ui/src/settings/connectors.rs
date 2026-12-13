@@ -104,7 +104,7 @@ impl SettingsWindow {
         if self.svc_tab == 1 {
             // grille de 2 colonnes, 1 sous 640 px de liste
             let win_w = window.viewport_size().width / px(1.0);
-            let list_w = (win_w - 220.0 - if self.inspector_open() && win_w >= NARROW_W { DRAWER_W } else { 0.0 } - 64.0).min(820.0 - 64.0);
+            let list_w = (win_w - 220.0 - 56.0).min(880.0 - 56.0);
             let cols = if list_w < 640.0 { 1 } else { 2 };
             return vec![div().grid().grid_cols(cols).gap(px(12.0)).children(catalog).into_any_element()];
         }
