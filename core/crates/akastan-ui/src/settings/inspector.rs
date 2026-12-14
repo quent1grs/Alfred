@@ -34,8 +34,11 @@ pub(super) fn app_logo(glyph: &str, google: bool) -> AnyElement {
 
 /// Pastille neutre (adresse liée, « Principale », « IMAP manuel »).
 pub(super) fn tag(text: &str) -> AnyElement {
+    // jamais plus large que sa carte : coupée proprement (…) plutôt que de déborder
     div()
         .flex_none()
+        .min_w_0()
+        .max_w_full()
         .px(px(7.0))
         .h(px(20.0))
         .flex()
@@ -44,8 +47,7 @@ pub(super) fn tag(text: &str) -> AnyElement {
         .bg(rgba(0xffffff0d))
         .text_size(px(11.0))
         .text_color(c_muted())
-        .whitespace_nowrap()
-        .child(text.to_string())
+        .child(div().min_w_0().truncate().child(text.to_string()))
         .into_any_element()
 }
 
@@ -186,33 +188,33 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// Ligne de service : logo, nom et pastilles ; voyant et ajout rapide à droite. Un clic l'ouvre dans
-    /// l'inspecteur ; la ligne choisie porte un filet indigo à gauche.
+    /// Carte de service (onglet Actifs) : logo, nom, voyant, ajout rapide et chevron en haut ; pastilles des
+    /// comptes dessous, qui passent à la ligne sans jamais toucher le voyant. Un clic ouvre son détail.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn svc_line(&self, id: &str, logo: AnyElement, name: &str, tags: Vec<String>, state: Option<(String, Rgba)>, quick: Option<AnyElement>, selected: bool, open: impl Fn(&mut Self) + 'static, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn svc_line(&self, id: &str, logo: AnyElement, name: &str, tags: Vec<String>, state: Option<(String, Rgba)>, quick: Option<AnyElement>, _selected: bool, open: impl Fn(&mut Self) + 'static, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id(SharedString::from(format!("svc-{id}")))
-            .relative()
-            .w_full()
-            .min_h(px(56.0))
+            .min_w_0()
             .flex()
-            .items_center()
-            .gap(px(12.0))
-            .py(px(10.0))
+            .flex_col()
+            .gap(px(10.0))
+            .p(px(14.0))
+            .rounded(px(10.0))
+            .bg(c_group())
+            .border(px(1.0))
+            .border_color(c_group_border())
+            .hover(|s| s.bg(rgb(0x1c1f26)))
             .cursor_pointer()
-            .when(selected, |d| d.child(div().absolute().left(px(-16.0)).top_0().bottom_0().w(px(2.0)).bg(c_accent())))
-            .child(logo)
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
-                    .when(!tags.is_empty(), |d| d.child(div().flex().gap(px(4.0)).overflow_hidden().children(tags.iter().map(|t| tag(t))))),
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(logo)
+                    .child(div().flex_1().min_w_0().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).truncate().child(name.to_string()))
+                    .child(div().flex_none().flex().items_center().gap(px(10.0)).when_some(state, |d, (t, c)| d.child(light(&t, c))).when_some(quick, |d, q| d.child(q)).child(div().text_size(px(13.0)).text_color(c_faint()).child("›"))),
             )
-            .child(div().flex_none().flex().items_center().gap(px(12.0)).when_some(state, |d, (t, c)| d.child(light(&t, c))).when_some(quick, |d, q| d.child(q)).child(div().text_size(px(12.0)).text_color(c_faint()).child("›")))
+            .when(!tags.is_empty(), |d| d.child(div().flex().flex_wrap().gap(px(6.0)).children(tags.iter().map(|t| tag(t)))))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 open(this);
                 cx.notify();

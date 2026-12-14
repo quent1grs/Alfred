@@ -99,22 +99,25 @@ impl SettingsWindow {
                 catalog.push(self.catalog_card("imessage", app_logo("✉", false), "iMessage", "Alfred vous répond dans Messages.", go, cx));
             }
         }
-        catalog.push(self.catalog_card("mcp", app_logo("⌘", false), "MCP ou API REST", "Serveur MCP, ou API décrite par OpenAPI.", Some(Box::new(|this: &mut Self, _: &mut Context<Self>| this.page = Page::Mcp)), cx));
-
+        // Actifs et Catalogue : même grille de cartes, 2 colonnes, 1 sous 640 px de liste
+        let win_w = window.viewport_size().width / px(1.0);
+        let list_w = (win_w - 220.0 - 56.0).min(880.0 - 56.0);
+        let cols = if list_w < 640.0 { 1 } else { 2 };
         if self.svc_tab == 1 {
-            // grille de 2 colonnes, 1 sous 640 px de liste
-            let win_w = window.viewport_size().width / px(1.0);
-            let list_w = (win_w - 220.0 - 56.0).min(880.0 - 56.0);
-            let cols = if list_w < 640.0 { 1 } else { 2 };
             return vec![div().grid().grid_cols(cols).gap(px(12.0)).children(catalog).into_any_element()];
         }
         if active.is_empty() {
-            active.push(line("", "Aucun service connecté", "Voir le catalogue disponible.", small_button("to-cat", "Catalogue", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.svc_tab = 1;
-                cx.notify();
-            }))).into_any_element());
+            return vec![group(
+                None,
+                vec![line("", "Aucun service connecté", "Voir le catalogue disponible.", small_button("to-cat", "Catalogue", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.svc_tab = 1;
+                    cx.notify();
+                })))
+                .into_any_element()],
+                None,
+            )];
         }
-        vec![group(None, active, None)]
+        vec![div().grid().grid_cols(cols).gap(px(12.0)).children(active).into_any_element()]
     }
 
     /// Relie un compte Google : la fenêtre de Google s'ouvre dans le navigateur ; au retour, le noyau reconstruit
