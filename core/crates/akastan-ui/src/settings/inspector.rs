@@ -224,6 +224,12 @@ impl SettingsWindow {
 
     /// Carte du catalogue : logo, nom, une ligne de description, « + Connecter ».
     pub(super) fn catalog_card(&self, id: &str, logo: AnyElement, name: &str, desc: &str, connect: Option<Connect>, cx: &mut Context<Self>) -> AnyElement {
+        self.catalog_card_with(id, logo, name, desc, "+ Connecter", connect, cx)
+    }
+
+    /// Carte du catalogue avec un autre libellé de bouton (« + Choisir »).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn catalog_card_with(&self, id: &str, logo: AnyElement, name: &str, desc: &str, label: &str, connect: Option<Connect>, cx: &mut Context<Self>) -> AnyElement {
         div()
             .min_w_0()
             .flex()
@@ -246,7 +252,7 @@ impl SettingsWindow {
                     .child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).truncate().child(desc.to_string())),
             )
             .child(match connect {
-                Some(connect) => small_button(SharedString::from(format!("cat-{id}")), "+ Connecter", false)
+                Some(connect) => small_button(SharedString::from(format!("cat-{id}")), label, false)
                     .flex_none()
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         connect(this, cx);

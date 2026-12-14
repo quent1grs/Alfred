@@ -3,7 +3,7 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn mcp(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn mcp(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
@@ -18,20 +18,29 @@ impl SettingsWindow {
             if personal == server {
                 continue;
             }
-            let target = match &m.transport {
-                McpTransport::Http { url, .. } => url.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string(),
-                McpTransport::Stdio { command, args, .. } => std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" "),
-                McpTransport::Rest { spec, .. } => format!("API REST · {}", url::Url::parse(spec).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default()),
+            // pastilles : portée, genre, adresse (coupée par « … »), nombre d'outils une fois lus
+            let host = |u: &str| url::Url::parse(u).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_else(|| u.trim_start_matches("https://").trim_start_matches("http://").trim_end_matches('/').to_string());
+            let (kind, target) = match &m.transport {
+                McpTransport::Http { url, .. } => ("MCP", host(url)),
+                McpTransport::Stdio { command, args, .. } => ("Programme local", std::iter::once(command.clone()).chain(args.iter().cloned()).collect::<Vec<_>>().join(" ")),
+                McpTransport::Rest { spec, base_url, .. } => ("API REST", host(if base_url.is_empty() { spec } else { base_url })),
             };
+            let mut tags = vec![if personal { "Personnel".to_string() } else { "Serveur".to_string() }, kind.to_string()];
+            if !target.is_empty() {
+                tags.push(target);
+            }
+            if let Some(t) = self.mcp_tools.get(&m.name) {
+                tags.push(format!("{} outil{}", t.len(), if t.len() > 1 { "s" } else { "" }));
+            }
             let logo = if m.transport.is_rest() { "{ }" } else { "⌘" };
             let (label, color) = self.mcp_light(m);
             let (on, name) = (m.enabled, m.name.clone());
             let right = div()
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .child(inspector::light(&label, if on { color } else { c_faint() }))
-                .child(inspector::scope_badge(personal))
                 .child(toggle(SharedString::from(format!("mcp-on-{i}")), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     let n = name.clone();
@@ -40,15 +49,32 @@ impl SettingsWindow {
                         x.enabled = !on;
                     }
                     cx.notify();
-                })));
-            let selected = self.dialog == Some(Dialog::Mcp(i));
+                })))
+                .child(div().text_size(px(13.0)).text_color(c_faint()).child("›"));
             rows.push(
                 div()
                     .id(SharedString::from(format!("mcp-row-{i}")))
-                    .relative()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(c_group())
+                    .border(px(1.0))
+                    .border_color(c_group_border())
+                    .hover(|s| s.bg(rgb(0x1c1f26)))
                     .cursor_pointer()
-                    .when(selected, |d| d.child(div().absolute().left(px(-16.0)).top_0().bottom_0().w(px(2.0)).bg(c_accent())))
-                    .child(line(app_logo(logo, false), &m.name, &target, right))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(app_logo(logo, false))
+                            .child(div().flex_1().min_w_0().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).truncate().child(m.name.clone()))
+                            .child(right),
+                    )
+                    .child(div().flex().flex_wrap().gap(px(6.0)).children(tags.iter().map(|t| inspector::tag(t))))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.inspect(Dialog::Mcp(i));
                         cx.notify();
@@ -56,12 +82,12 @@ impl SettingsWindow {
                     .into_any_element(),
             );
         }
-        if rows.is_empty() {
-            rows.push(line("", "Aucun outil", "Serveurs MCP ou API REST (OpenAPI) : Notion, Linear, domotique…", div()).into_any_element());
-        }
+        // même grille que Comptes et services : 2 colonnes, 1 sous 640 px de liste
+        let win_w = window.viewport_size().width / px(1.0);
+        let cols = if (win_w - 220.0 - 56.0).min(880.0 - 56.0) < 640.0 { 1 } else { 2 };
         // (personnel, genre : 0 MCP distant, 1 programme local, 2 API REST)
         let add = |personal: bool, kind: u8| {
-            move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            move |this: &mut Self, cx: &mut Context<Self>| {
                 this.open.remove("mcp-kind");
                 if this.dialog.is_some() {
                     this.close_dialog(false);
@@ -93,17 +119,30 @@ impl SettingsWindow {
             }
             cx.notify();
         }));
-        let mut out = vec![group_action(if server { "Outils du serveur" } else { "Mes outils" }, add_button, rows, None)];
+        let head = div()
+            .flex()
+            .items_center()
+            .child(div().flex_1().text_size(px(ds::BODY.size)).font_weight(FontWeight::SEMIBOLD).child(if server { "Outils du serveur" } else { "Mes outils" }))
+            .child(add_button)
+            .into_any_element();
+        let mut out = vec![head];
         if choosing {
             let personal = !server;
-            let mut kinds = vec![
-                row("Serveur MCP distant", "Adresse HTTPS d'un serveur MCP.", chip("mcp-sh", "Choisir", false).on_click(cx.listener(add(personal, 0)))),
-                row("API REST", "Fichier OpenAPI : chaque opération devient un outil.", chip("mcp-sr", "Choisir", false).on_click(cx.listener(add(personal, 2)))),
+            let mut kinds: Vec<(&str, &str, &str, &str, Connect)> = vec![
+                ("mcp-sh", "⌘", "Serveur MCP distant", "Adresse HTTPS d'un serveur MCP.", Box::new(add(personal, 0))),
+                ("mcp-sr", "{ }", "API REST", "Fichier OpenAPI : chaque opération devient un outil.", Box::new(add(personal, 2))),
             ];
             if server {
-                kinds.push(row("Programme local", "Lancé sur le noyau (npx, uvx…).", chip("mcp-ss", "Choisir", false).on_click(cx.listener(add(false, 1)))));
+                kinds.push(("mcp-ss", "▸", "Programme local", "Lancé sur le noyau (npx, uvx…).", Box::new(add(false, 1))));
             }
-            out.push(group(Some(if server { "Nouvel outil du serveur" } else { "Nouvel outil" }), kinds, None));
+            // le choix ouvre le formulaire en pleine largeur (« ← MCP & API REST »)
+            let cards: Vec<AnyElement> = kinds.into_iter().map(|(id, glyph, title, desc, go)| self.catalog_card_with(id, app_logo(glyph, false), title, desc, "+ Choisir", Some(go), cx)).collect();
+            out.push(div().grid().grid_cols(cols).gap(px(12.0)).children(cards).into_any_element());
+        }
+        if rows.is_empty() {
+            out.push(group(None, vec![line("", "Aucun outil", "Serveurs MCP ou API REST (OpenAPI) : Notion, Linear, domotique…", div()).into_any_element()], None));
+        } else {
+            out.push(div().grid().grid_cols(cols).gap(px(12.0)).children(rows).into_any_element());
         }
         out
     }
