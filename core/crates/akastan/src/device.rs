@@ -410,6 +410,12 @@ impl Device {
                     // empreinte de la voix : relue à la connexion, aux réglages et après chaque enregistrement
                     if let Ok(Response::VoiceId { id }) = &result {
                         let parsed = id.as_deref().and_then(|j| serde_json::from_str::<akastan_voice::speaker::VoiceId>(j).ok());
+                        // empreinte d'un ancien modèle (autre taille) : inutilisable, à refaire dans Réglages → Voix
+                        let stale = parsed.as_ref().is_some_and(|v| !v.compatible());
+                        if stale {
+                            tracing::warn!("empreinte de la voix d'un ancien modèle : à refaire (Réglages → Voix)");
+                        }
+                        let parsed = parsed.filter(|v| v.compatible());
                         tracing::info!(enregistree = parsed.is_some(), "empreinte de la voix");
                         *self.voice_id.write().unwrap() = parsed;
                     }
@@ -495,29 +501,55 @@ impl Device {
         let t0 = Instant::now();
         // option Scribe : pas de grand modèle sur l'appareil (le petit modèle d'« Alfred » sert de secours)
         let scribe = choice == "scribe";
-        let model = if scribe { akastan_voice::models::WAKE } else { akastan_voice::models::device_stt(&choice) };
+        // moteur du quotidien : Parakeet (« auto » ou « parakeet »), sinon Whisper ; Whisper en repli s'il manque
+        let parakeet = !scribe && matches!(choice.as_str(), "auto" | "parakeet");
+        let model = if scribe { akastan_voice::models::WAKE } else { akastan_voice::models::device_stt(if parakeet { "auto" } else { &choice }) };
         let loaded = async {
             let vad = akastan_voice::models::ensure(akastan_voice::models::VAD).await?;
             let wake = akastan_voice::models::ensure(akastan_voice::models::WAKE).await?;
-            let stt_path = akastan_voice::models::ensure(model).await?;
             let wp = wake.clone();
             let w = tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&wp)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared();
-            let s = if scribe {
+            let whisper_path = if scribe { wake.clone() } else { akastan_voice::models::ensure(model).await? };
+            let whisper_loader: akastan_voice::home::EngineLoader = {
+                let p = whisper_path.clone();
+                Arc::new(move || Ok(Arc::new(akastan_voice::stt::Whisper::load(&p)?) as akastan_voice::asr::Engine))
+            };
+            let loader: akastan_voice::home::EngineLoader = if parakeet {
+                match akastan_voice::models::ensure_parakeet().await {
+                    Ok(dir) => {
+                        let fallback = whisper_loader.clone();
+                        Arc::new(move || match akastan_voice::asr::Parakeet::load(&dir) {
+                            Ok(p) => Ok(Arc::new(p) as akastan_voice::asr::Engine),
+                            Err(e) => {
+                                tracing::warn!(erreur = %e, "Parakeet indisponible : Whisper");
+                                fallback()
+                            }
+                        })
+                    }
+                    Err(e) => {
+                        tracing::warn!(erreur = %e, "Parakeet non téléchargé : Whisper");
+                        whisper_loader
+                    }
+                }
+            } else {
+                whisper_loader
+            };
+            let s: akastan_voice::asr::Engine = if scribe {
                 w.clone()
             } else {
-                let p = stt_path.clone();
-                tokio::task::spawn_blocking(move || akastan_voice::stt::Whisper::load(&p)).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??.shared()
+                let l = loader.clone();
+                tokio::task::spawn_blocking(move || l()).await.map_err(|e| akastan_voice::Error::Model(e.to_string()))??
             };
-            Ok::<_, akastan_voice::Error>((vad, w, stt_path, s))
+            Ok::<_, akastan_voice::Error>((vad, w, loader, s))
         };
-        let (vad, wake, stt_path, stt) = match loaded.await {
+        let (vad, wake, stt_load, stt) = match loaded.await {
             Ok(x) => x,
             Err(e) => {
                 local_check(&self.local, "Modèles vocaux", Health::Down, None, e.to_string());
                 return;
             }
         };
-        local_check(&self.local, "Modèles vocaux", Health::Ok, Some(t0.elapsed().as_millis() as u32), if scribe { "transcription : ElevenLabs Scribe (via le noyau)".to_string() } else { format!("transcription : {}", model.file) });
+        local_check(&self.local, "Modèles vocaux", Health::Ok, Some(t0.elapsed().as_millis() as u32), if scribe { "transcription : ElevenLabs Scribe (via le noyau)".to_string() } else { format!("transcription : {}", stt.name()) });
         let smart = akastan_voice::models::turn().await.is_some();
         local_check(&self.local, "Fin de parole (Smart Turn)", if smart { Health::Ok } else { Health::Warn }, None, if smart { "local" } else { "indisponible : au silence" });
         let (tx, mut rx) = mpsc::unbounded_channel::<Heard>();
@@ -545,11 +577,30 @@ impl Device {
             }
         });
         let kws = akastan_voice::models::kws().await;
+        let stats = Arc::new(akastan_voice::stats::VoiceStats::default());
+        *stats.engine.lock().unwrap() = stt.name();
+        // Alfred Medic : des chiffres seulement (moteur, extraction de voix, empreinte), jamais ce qui a été dit
+        {
+            let (stats, local) = (stats.clone(), self.local.clone());
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(30));
+                loop {
+                    tick.tick().await;
+                    let tse = *stats.tse.lock().unwrap();
+                    let tse = if tse.is_empty() { "extraction de voix coupée (open space éteint)".to_string() } else { format!("extraction {tse} : {:.0} % d'un cœur", stats.tse_load() * 100.0) };
+                    let (checked, rejected) = (stats.checked.load(Ordering::Relaxed), stats.rejected.load(Ordering::Relaxed));
+                    let (ok, ko) = stats.means();
+                    let fmt = |m: Option<f32>| m.map_or("—".to_string(), |v| format!("{v:.2}"));
+                    let detail = format!("{} · {tse} · empreinte : {checked} phrases, {rejected} d'autres voix ignorées (score moyen {} / refusé {})", *stats.engine.lock().unwrap(), fmt(ok), fmt(ko));
+                    local_check(&local, "Écoute", Health::Ok, None, detail);
+                }
+            });
+        }
         let ears = Ears {
             vad,
             wake,
             kws: kws.clone(),
-            stt_path,
+            stt_load,
             stt: std::sync::Mutex::new(Some(stt)),
             unload_idle: self.unload_idle.clone(),
             smart_turn: self.smart_turn.clone(),
@@ -559,6 +610,7 @@ impl Device {
             wake_word: self.wake_word.clone(),
             voice_id: self.voice_id.clone(),
             open_space: self.open_space.clone(),
+            stats: stats.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
         local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });

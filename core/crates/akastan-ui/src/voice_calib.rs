@@ -1,4 +1,4 @@
-//! Calibrage de la voix : trois phrases lues à voix haute, en gros caractères. L'onde d'Alfred suit le vrai niveau
+//! Calibrage de la voix : quatre phrases lues à voix haute, en gros caractères. L'onde d'Alfred suit le vrai niveau
 //! du micro ; un anneau se remplit pendant la lecture puis devient ✓. Trop de bruit : « on recommence cette phrase ? ».
 //!
 //! Le son ne quitte jamais ce Mac : le micro est ouvert seulement pendant le calibrage ; chaque phrase est passée à
@@ -357,7 +357,7 @@ impl Render for VoiceCalibration {
                 .flex()
                 .flex_col()
                 .gap(px(S4))
-                .child(caption(format!("Phrase {} sur {N} · lisez-la à voix haute", self.index + 1), &p))
+                .child(caption(format!("Phrase {} sur {N} · lisez-la naturellement, à votre place habituelle (50 à 70 cm du Mac)", self.index + 1), &p))
                 .child(
                     div()
                         .flex()

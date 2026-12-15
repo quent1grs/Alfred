@@ -53,7 +53,7 @@ impl SettingsWindow {
         }
         nodes.push(("Vigile".into(), s.brain.vigile_model.clone(), false, Page::Brain));
         nodes.push(("Voix".into(), "ElevenLabs".into(), true, Page::Voice));
-        nodes.push(("Écoute".into(), format!("Whisper {} · {}", s.voice.stt_device, if s.voice.endpoint == "smart_turn" { "Smart Turn" } else { "silence" }), false, Page::Models));
+        nodes.push(("Écoute".into(), format!("{} · {}", match s.voice.stt_device.as_str() { "auto" | "parakeet" => "Parakeet", "turbo" => "Whisper turbo", "small" => "Whisper petit", _ => "Scribe" }, if s.voice.endpoint == "smart_turn" { "Smart Turn" } else { "silence" }), false, Page::Models));
         if !s.mail.gmail_address.is_empty() {
             nodes.push(("Gmail".into(), s.mail.gmail_address.clone(), true, Page::Connectors));
         }
