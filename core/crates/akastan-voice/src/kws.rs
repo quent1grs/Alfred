@@ -29,8 +29,14 @@ type Plan = Arc<TypedRunnableModel>;
 
 pub struct Features {
     mel: Plan,
+    /// Spectre mel en flux : 80 ms de son neuf et 30 ms de contexte à la fois.
+    mel_hop: Plan,
     emb: Plan,
 }
+
+/// Son neuf par pas d'écoute en flux (80 ms) et contexte gardé du pas précédent (comme openWakeWord).
+const HOP_SAMPLES: usize = STEP * HOP;
+const HOP_CONTEXT: usize = 3 * HOP;
 
 fn load(path: &Path, fact: InferenceFact) -> Result<Plan> {
     let err = |e: TractError| Error::Model(format!("détecteur « Alfred » : {e}"));
@@ -49,7 +55,11 @@ fn load(path: &Path, fact: InferenceFact) -> Result<Plan> {
 
 impl Features {
     pub fn load(mel: &Path, emb: &Path) -> Result<Self> {
-        Ok(Self { mel: load(mel, f32::fact([1, MEL_CHUNK]).into())?, emb: load(emb, f32::fact([1, WINDOW, MELS, 1]).into())? })
+        Ok(Self {
+            mel: load(mel, f32::fact([1, MEL_CHUNK]).into())?,
+            mel_hop: load(mel, f32::fact([1, HOP_SAMPLES + HOP_CONTEXT]).into())?,
+            emb: load(emb, f32::fact([1, WINDOW, MELS, 1]).into())?,
+        })
     }
 
     /// Spectre mel du son (16 kHz, de -1 à 1) : `[trame][32]`, à l'échelle d'openWakeWord.
@@ -103,8 +113,36 @@ impl Features {
         self.embeddings_padded(&pcm[a.saturating_sub(800)..(b + 800).min(pcm.len())], 0)
     }
 
-    fn embeddings_padded(&self, pcm: &[f32], tail: usize) -> Result<Vec<[f32; DIM]>> {
+    /// Les `STEP` dernières trames mel d'un pas en flux (`HOP_CONTEXT` + `HOP_SAMPLES` échantillons).
+    fn mel_step(&self, pcm: &[f32]) -> Result<Vec<[f32; MELS]>> {
         let err = |e: TractError| Error::Model(format!("détecteur « Alfred » : {e}"));
+        let buf: Vec<f32> = pcm.iter().map(|s| s * 32767.0).collect();
+        let input = tract_ndarray::Array2::from_shape_vec((1, buf.len()), buf).map_err(|e| Error::Model(e.to_string()))?;
+        let res = self.mel_hop.run(tvec!(Tensor::from(input).into())).map_err(err)?;
+        let flat: Vec<f32> = res[0].to_plain_array_view::<f32>().map_err(err)?.iter().copied().collect();
+        let frames = flat.len() / MELS;
+        Ok((frames.saturating_sub(STEP)..frames)
+            .map(|f| {
+                let mut row = [0f32; MELS];
+                row.iter_mut().enumerate().for_each(|(m, v)| *v = flat[f * MELS + m] / 10.0 + 2.0);
+                row
+            })
+            .collect())
+    }
+
+    /// Empreinte de `WINDOW` trames mel.
+    fn embed(&self, mel: &[[f32; MELS]]) -> Result<[f32; DIM]> {
+        let err = |e: TractError| Error::Model(format!("détecteur « Alfred » : {e}"));
+        let buf: Vec<f32> = mel.iter().flatten().copied().collect();
+        let input = tract_ndarray::Array4::from_shape_vec((1, WINDOW, MELS, 1), buf).map_err(|e| Error::Model(e.to_string()))?;
+        let res = self.emb.run(tvec!(Tensor::from(input).into())).map_err(err)?;
+        let v: Vec<f32> = res[0].to_plain_array_view::<f32>().map_err(err)?.iter().copied().collect();
+        let mut e = [0f32; DIM];
+        e.copy_from_slice(&v[..DIM]);
+        Ok(normalize(e))
+    }
+
+    fn embeddings_padded(&self, pcm: &[f32], tail: usize) -> Result<Vec<[f32; DIM]>> {
         // un peu de silence avant : le début du mot tombe dans une fenêtre complète
         let mut padded = vec![0f32; 4000];
         padded.extend_from_slice(pcm);
@@ -113,16 +151,7 @@ impl Features {
         let mut out = Vec::new();
         let mut f = WINDOW;
         while f <= mel.len() {
-            let mut buf = Vec::with_capacity(WINDOW * MELS);
-            for row in &mel[f - WINDOW..f] {
-                buf.extend_from_slice(row);
-            }
-            let input = tract_ndarray::Array4::from_shape_vec((1, WINDOW, MELS, 1), buf).map_err(|e| Error::Model(e.to_string()))?;
-            let res = self.emb.run(tvec!(Tensor::from(input).into())).map_err(err)?;
-            let v: Vec<f32> = res[0].to_plain_array_view::<f32>().map_err(err)?.iter().copied().collect();
-            let mut e = [0f32; DIM];
-            e.copy_from_slice(&v[..DIM]);
-            out.push(normalize(e));
+            out.push(self.embed(&mel[f - WINDOW..f])?);
             f += STEP;
         }
         Ok(out)
@@ -272,6 +301,100 @@ impl Detector {
     pub fn heard(&self, pcm: &[f32]) -> bool {
         self.score(pcm) <= self.voice.threshold
     }
+
+    /// Seuil du moment : celui de Monsieur, assoupli (jusqu'à [`RELAXED_CEILING`]) quand du son du Mac reste sous
+    /// l'annulation d'écho. L'empreinte vocale et la confirmation par transcription gardent la porte.
+    pub fn threshold(&self, residual_noise: bool) -> f32 {
+        relaxed(self.voice.threshold, residual_noise)
+    }
+}
+
+/// Plafond du seuil assoupli.
+pub const RELAXED_CEILING: f32 = 0.18;
+
+fn relaxed(base: f32, residual_noise: bool) -> f32 {
+    if residual_noise { (base * 1.25).min(RELAXED_CEILING).max(base) } else { base }
+}
+
+/// Fenêtre glissante d'écoute en flux : 1,6 s d'empreintes.
+const SPOT_WINDOW: usize = 20;
+pub const SPOT_SECONDS: f32 = (SPOT_WINDOW * STEP * HOP) as f32 / 16_000.0;
+/// Niveau sous lequel un pas compte comme silence (≈ -48 dBFS) : pas d'empreinte, la fenêtre se vide.
+const SPOT_SILENCE: f32 = 0.004;
+/// Après un « Alfred » entendu, pas de nouvelle alerte pendant 1,6 s (le même mot glisse dans la fenêtre).
+const SPOT_COOLDOWN: usize = SPOT_WINDOW;
+
+/// Le mot « Alfred » cherché en continu, sans attendre la fin d'une phrase : toutes les 80 ms, le spectre du pas
+/// neuf (≈ 1 ms), une empreinte (≈ 1 ms) et l'alignement sur les 1,6 dernières secondes.
+pub struct Spotter {
+    det: Arc<Detector>,
+    pending: Vec<f32>,
+    context: Vec<f32>,
+    mel: std::collections::VecDeque<[f32; MELS]>,
+    window: std::collections::VecDeque<[f32; DIM]>,
+    cooldown: usize,
+}
+
+impl Spotter {
+    pub fn new(det: Arc<Detector>) -> Self {
+        Self { det, pending: Vec::new(), context: vec![0.0; HOP_CONTEXT], mel: std::collections::VecDeque::new(), window: std::collections::VecDeque::new(), cooldown: 0 }
+    }
+
+    /// Repart de zéro (micro rouvert, conversation commencée).
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.context = vec![0.0; HOP_CONTEXT];
+        self.mel.clear();
+        self.window.clear();
+        self.cooldown = 0;
+    }
+
+    /// Un bloc de son (16 kHz). Renvoie la meilleure distance si un « Alfred » passe le seuil du moment.
+    pub fn feed(&mut self, block: &[f32], residual_noise: bool) -> Option<f32> {
+        self.pending.extend_from_slice(block);
+        let mut hit = None;
+        while self.pending.len() >= HOP_SAMPLES {
+            let hop: Vec<f32> = self.pending.drain(..HOP_SAMPLES).collect();
+            let mut input = std::mem::take(&mut self.context);
+            input.extend_from_slice(&hop);
+            self.context = input[input.len() - HOP_CONTEXT..].to_vec();
+            match self.det.features.mel_step(&input) {
+                Ok(rows) => self.mel.extend(rows),
+                Err(e) => {
+                    tracing::warn!(erreur = %e, "détecteur « Alfred » en flux");
+                    return None;
+                }
+            }
+            while self.mel.len() > WINDOW {
+                self.mel.pop_front();
+            }
+            self.cooldown = self.cooldown.saturating_sub(1);
+            let loud = (hop.iter().map(|x| x * x).sum::<f32>() / hop.len() as f32).sqrt() > SPOT_SILENCE;
+            if !loud {
+                self.window.clear();
+                continue;
+            }
+            if self.mel.len() < WINDOW {
+                continue;
+            }
+            let mel: Vec<[f32; MELS]> = self.mel.iter().copied().collect();
+            let Ok(e) = self.det.features.embed(&mel) else { continue };
+            self.window.push_back(e);
+            while self.window.len() > SPOT_WINDOW {
+                self.window.pop_front();
+            }
+            if self.cooldown > 0 {
+                continue;
+            }
+            let seq: Vec<[f32; DIM]> = self.window.iter().copied().collect();
+            let score = best(&self.det.templates, &seq);
+            if score <= self.det.threshold(residual_noise) {
+                self.cooldown = SPOT_COOLDOWN;
+                hit = Some(score);
+            }
+        }
+        hit
+    }
 }
 
 #[cfg(test)]
@@ -283,6 +406,15 @@ mod tests {
         a[0] = x.cos();
         a[1] = x.sin();
         a
+    }
+
+    #[test]
+    fn relaxed_threshold_is_capped() {
+        assert_eq!(relaxed(0.12, false), 0.12);
+        assert!((relaxed(0.12, true) - 0.15).abs() < 1e-6);
+        assert_eq!(relaxed(0.15, true), RELAXED_CEILING);
+        // un seuil déjà au-dessus du plafond n'est jamais durci
+        assert_eq!(relaxed(0.2, true), 0.2);
     }
 
     #[test]
@@ -306,6 +438,54 @@ mod tests {
     /// Essai sur de vraies voix (synthèse macOS) : `KWS_DIR` = dossier des deux modèles et des `wav/`.
     /// Pour chaque voix : apprentissage sur 4 « Alfred » à des débits différents, puis le mot seul, le mot en début
     /// de phrase, et des mots proches qui ne doivent pas déclencher.
+    /// « Alfred » trouvé en flux au milieu d'une phrase, sur de la « musique » (bruit) ; « Albert » jamais.
+    /// Voix de synthèse du Mac (`say`), modèles d'openWakeWord dans `KWS_MODELS` (dossier des modèles d'Alfred).
+    #[test]
+    #[ignore]
+    fn spotter_hears_alfred_in_a_stream() {
+        let Ok(dir) = std::env::var("KWS_MODELS") else { return };
+        let dir = std::path::PathBuf::from(dir);
+        let tmp = std::env::temp_dir().join(format!("alfred-kws-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let say = |text: &str, rate: u32| {
+            let out = tmp.join(format!("{}-{rate}.wav", text.len()));
+            let ok = std::process::Command::new("say").args(["-v", "Thomas", "-r", &rate.to_string(), "--data-format=LEF32@16000", "-o"]).arg(&out).arg(text).status().unwrap();
+            assert!(ok.success());
+            read_wav(&out)
+        };
+        let f = Features::load(&dir.join("oww-melspectrogram-0.5.1.onnx"), &dir.join("oww-embedding-0.5.1.onnx")).unwrap();
+        let samples = [150, 175, 200, 225].iter().map(|r| f.word(&say("Alfred", *r)).unwrap()).collect();
+        let det = Arc::new(Detector::new(f, Voiceprint::learn(samples).unwrap()));
+        let noise = |n: usize| -> Vec<f32> { (0..n).map(|i| ((i as f32 * 0.37).sin() * (i as f32 * 0.011).cos()) * 0.01).collect() };
+        let stream = |speech: &[Vec<f32>]| {
+            let mut s = noise(16_000);
+            for p in speech {
+                s.extend_from_slice(p);
+                s.extend(noise(8_000));
+            }
+            s
+        };
+        let run = |pcm: &[f32]| {
+            let mut sp = Spotter::new(det.clone());
+            let t = std::time::Instant::now();
+            let mut hits = Vec::new();
+            for (k, b) in pcm.chunks(512).enumerate() {
+                if let Some(score) = sp.feed(b, false) {
+                    hits.push(((k * 512) as f32 / 16_000.0, score));
+                }
+            }
+            eprintln!("{:.1} s de son en {:?} ; « Alfred » à {hits:?}", pcm.len() as f32 / 16_000.0, t.elapsed());
+            hits
+        };
+        let (hello, ask) = (say("Bonjour à tous, on commence la réunion.", 190), say("Alfred, quelle heure est-il ?", 190));
+        let at = (16_000 + hello.len() + 8_000) as f32 / 16_000.0;
+        let hits = run(&stream(&[hello.clone(), ask]));
+        assert_eq!(hits.len(), 1, "un seul « Alfred »");
+        assert!(hits[0].0 >= at && hits[0].0 <= at + 1.5, "entendu pendant le mot, sans attendre la fin de la phrase");
+        assert!(run(&stream(&[hello, say("Albert, quelle heure est-il ?", 190)])).is_empty(), "« Albert » n'est pas « Alfred »");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     #[ignore]
     fn real_voices() {

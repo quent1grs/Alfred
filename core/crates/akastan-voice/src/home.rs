@@ -311,6 +311,13 @@ impl Segmenter {
         &self.raw
     }
 
+    /// Oublie le début de la phrase en cours (`n` échantillons) : elle commence alors au mot « Alfred » entendu en
+    /// flux, même si un son continu (vidéo mal annulée) la tenait ouverte depuis longtemps.
+    pub fn trim_front(&mut self, n: usize) {
+        let Some(c) = self.current.as_mut() else { return };
+        trim_phrase(c, &mut self.raw, &mut self.steps, &mut self.voice_len, n);
+    }
+
     /// Analyses du détecteur de voix sur la phrase en cours ou tout juste close (zone, probabilité).
     pub fn steps(&self) -> &[(std::ops::Range<usize>, f32)] {
         &self.steps
@@ -437,6 +444,16 @@ pub fn transcribe_bg(engine: crate::asr::Engine, audio: Vec<f32>, prompt: &'stat
 }
 
 /// Charge le moteur de transcription (appel bloquant) : au démarrage, et après une libération au repos.
+/// Retire les `n` premiers échantillons d'une phrase, de son brut, de ses analyses de voix et de sa longueur parlée.
+fn trim_phrase(current: &mut Vec<f32>, raw: &mut Vec<f32>, steps: &mut Vec<(std::ops::Range<usize>, f32)>, voice_len: &mut usize, n: usize) {
+    let n = n.min(current.len());
+    current.drain(..n);
+    raw.drain(..n.min(raw.len()));
+    *voice_len = voice_len.saturating_sub(n);
+    steps.retain(|(r, _)| r.start >= n);
+    steps.iter_mut().for_each(|(r, _)| *r = r.start - n..r.end - n);
+}
+
 /// Son pour l'empreinte du locuteur : le son brut de la phrase s'il correspond (extraction de voix active), sinon
 /// la phrase telle quelle.
 fn voice_of<'a>(seg: &'a Segmenter, rec: &'a [f32]) -> &'a [f32] {
@@ -498,6 +515,64 @@ pub struct Ears {
 
 /// Son passé à l'extracteur de voix à la fois (160 ms : ≈ 60 % d'un cœur, contre 72 % à 80 ms).
 const ISO_BLOCK: usize = 2_560;
+
+/// Capture du son du système (référence de l'annulation d'écho) : lancée en fond hors casque, arrêtée au casque ;
+/// sans autorisation, nouvel essai toutes les minutes.
+#[derive(Default)]
+struct SystemCapture {
+    reference: crate::echo::Reference,
+    #[cfg(target_os = "macos")]
+    live: Option<crate::echo::SystemAudio>,
+    #[cfg(target_os = "macos")]
+    starting: Option<tokio::task::JoinHandle<Result<crate::echo::SystemAudio>>>,
+    next_try: Option<std::time::Instant>,
+}
+
+impl SystemCapture {
+    /// La capture voulue (`want`) : lancée ou arrêtée.
+    fn update(&mut self, want: bool) {
+        #[cfg(target_os = "macos")]
+        {
+            if !want {
+                if self.live.take().is_some() {
+                    tracing::info!("son du système : capture arrêtée (casque)");
+                }
+                return;
+            }
+            if self.live.is_some() {
+                return;
+            }
+            if let Some(h) = self.starting.take_if(|h| h.is_finished()) {
+                match futures_util::FutureExt::now_or_never(h) {
+                    Some(Ok(Ok(a))) => {
+                        tracing::info!("son du système : annulation d'écho du Mac au repos");
+                        self.live = Some(a);
+                    }
+                    Some(Ok(Err(e))) => {
+                        tracing::warn!(erreur = %e, "son du système indisponible : pas d'annulation d'écho au repos");
+                        self.next_try = Some(std::time::Instant::now() + Duration::from_secs(60));
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            if self.starting.is_none() && self.next_try.is_none_or(|t| std::time::Instant::now() >= t) {
+                let reference = self.reference.clone();
+                reference.lock().unwrap().clear();
+                self.starting = Some(tokio::task::spawn_blocking(move || crate::echo::SystemAudio::start(reference)));
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (want, self.next_try);
+    }
+
+    fn live(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.live.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+}
 
 /// Extracteur de voix de l'écoute : créé quand l'open space s'allume (VoxLock avec l'échantillon de Monsieur,
 /// sinon GTCRN), libéré quand il s'éteint.
@@ -682,6 +757,12 @@ impl Ears {
         let mut hold = crate::ptt::Hold::default();
         let mut ambient = crate::ambient::Ambient::default();
         let mut isolation = Isolation::default();
+        // son du Mac retiré du micro au repos (référence : son du système), puis « Alfred » cherché en continu
+        let mut system = SystemCapture::default();
+        let mut echo = crate::echo::SystemEcho::new(system.reference.clone());
+        let mut spotter = self.kws.clone().map(crate::kws::Spotter::new);
+        // dernier « Alfred » entendu en flux : instant et distance
+        let mut alfred: Option<(std::time::Instant, f32)> = None;
         crate::headset::start();
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
@@ -732,6 +813,24 @@ impl Ears {
             let talking = self.speaker.pending_secs() > 0.05;
             let active = *conversation.borrow();
             crate::audio::echo_processing(talking || active);
+            let headset = crate::headset::on();
+            // avant tout le reste : le son du Mac (vidéo, musique) retiré du micro, sauf au casque ou quand macOS
+            // traite déjà la voix (conversation, Alfred qui parle)
+            system.update(!headset);
+            let bypass = if headset {
+                Some(crate::echo::State::Headset)
+            } else if talking || active {
+                Some(crate::echo::State::Voice)
+            } else if !system.live() {
+                Some(crate::echo::State::Unavailable)
+            } else {
+                None
+            };
+            let block = echo.process(block, bypass);
+            self.stats.echo(echo.state, echo.erle());
+            if block.is_empty() {
+                continue;
+            }
             // bruit ambiant : seulement au repos (traitement de la voix coupé, Alfred muet)
             if talking || active {
                 ambient.pause();
@@ -740,7 +839,6 @@ impl Ears {
                 tracing::info!(dba = format!("{dba:.0}"), "bruit ambiant continu depuis 5 min");
                 let _ = out.send(Heard::Noisy { dba });
             }
-            let headset = crate::headset::on();
             // open space sans empreinte : un collègue pourrait couper Alfred ; interruption au casque seulement
             let locked = self.open_space.load(std::sync::atomic::Ordering::Relaxed) && self.voice_id.read().unwrap().is_none() && !headset;
             let barge_in = !locked && (self.barge_in.load(std::sync::atomic::Ordering::Relaxed) || crate::audio::echo_cancelled() || headset);
@@ -762,6 +860,23 @@ impl Ears {
             }
             seg.push_raw(&raw);
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
+            // « Alfred » cherché en continu (toutes les 80 ms), sans attendre que la détection de voix close la phrase
+            match spotter.as_mut() {
+                Some(sp) if !active && !talking && self.wake_word.load(std::sync::atomic::Ordering::Relaxed) => {
+                    if let Some(score) = sp.feed(&block, echo.playing()) {
+                        tracing::info!(score = format!("{score:.3}"), "mot « Alfred » entendu en flux");
+                        alfred = Some((std::time::Instant::now(), score));
+                        // phrase tenue ouverte par un son continu : elle repart juste avant le mot
+                        let keep = (crate::kws::SPOT_SECONDS + PRE_ROLL) * RATE as f32;
+                        let len = seg.current().len() + block.len();
+                        if len as f32 > keep + RATE as f32 * 2.0 {
+                            seg.trim_front(len - keep as usize);
+                        }
+                    }
+                }
+                Some(sp) => sp.reset(),
+                None => {}
+            }
             let pushed = seg.push(&block);
             gate.feed(&block, !seg.current().is_empty());
             match pushed {
@@ -775,10 +890,11 @@ impl Ears {
                     let open = active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed);
                     // une seule à la fois ; hors conversation, seulement si le détecteur dédié entend « Alfred »
                     // (quelques ms) : la télé ne réveille pas le grand modèle
+                    let heard = alfred.is_some_and(|(t, _)| t.elapsed().as_secs_f32() < so_far.len() as f32 / RATE as f32 + 0.5);
                     let wanted = free
-                        && (open || match self.kws.clone() {
+                        && (open || heard || match self.kws.clone() {
                             Some(det) if so_far.len() as f32 / RATE as f32 <= MAX_SEGMENT => {
-                                let (pcm, threshold) = (so_far.clone(), det.voice.threshold);
+                                let (pcm, threshold) = (so_far.clone(), det.threshold(echo.playing()));
                                 tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY) <= threshold
                             }
                             _ => false,
@@ -835,9 +951,15 @@ impl Ears {
                         if rec.len() as f32 / RATE as f32 > MAX_SEGMENT {
                             continue;
                         }
-                        let pcm = rec.clone();
-                        let threshold = det.voice.threshold;
-                        let score = tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY);
+                        let threshold = det.threshold(echo.playing());
+                        // déjà entendu en flux pendant cette phrase : pas de second calcul
+                        let score = match alfred.take() {
+                            Some((t, score)) if t.elapsed().as_secs_f32() < rec.len() as f32 / RATE as f32 + 1.0 => score,
+                            _ => {
+                                let pcm = rec.clone();
+                                tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY)
+                            }
+                        };
                         // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
                         tracing::info!(score = format!("{score:.3}"), seuil = format!("{threshold:.3}"), "mot « Alfred »");
                         if score > threshold || !self.is_monsieur(voice_of(&seg, &rec), seg.steps(), "mot", false).await {
@@ -937,6 +1059,21 @@ mod barge_tests {
             assert!(!g.feed(&block(0.02), true));
         }
         assert!(!g.loud());
+    }
+
+    #[test]
+    fn trim_front_restarts_the_phrase_at_the_wake_word() {
+        let mut current: Vec<f32> = (0..10_000).map(|i| i as f32).collect();
+        let mut raw = current.clone();
+        let mut steps = vec![(0..4_096, 0.9), (4_096..8_192, 0.8)];
+        let mut voice_len = 9_000;
+        trim_phrase(&mut current, &mut raw, &mut steps, &mut voice_len, 4_096);
+        assert_eq!((current.len(), current[0], raw.len()), (5_904, 4_096.0, 5_904));
+        assert_eq!(steps, vec![(0..4_096, 0.8)]);
+        assert_eq!(voice_len, 4_904);
+        // plus que la phrase : tout part, rien ne déborde
+        trim_phrase(&mut current, &mut raw, &mut steps, &mut voice_len, 99_999);
+        assert!(current.is_empty() && raw.is_empty() && steps.is_empty() && voice_len == 0);
     }
 
     #[test]

@@ -24,6 +24,7 @@ pub mod stt;
 pub mod asr;
 pub mod tse;
 pub mod stats;
+pub mod echo;
 pub mod tts;
 pub mod turn;
 pub mod kws;

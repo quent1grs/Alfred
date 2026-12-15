@@ -591,7 +591,12 @@ impl Device {
                     let (checked, rejected) = (stats.checked.load(Ordering::Relaxed), stats.rejected.load(Ordering::Relaxed));
                     let (ok, ko) = stats.means();
                     let fmt = |m: Option<f32>| m.map_or("—".to_string(), |v| format!("{v:.2}"));
-                    let detail = format!("{} · {tse} · empreinte : {checked} phrases, {rejected} d'autres voix ignorées (score moyen {} / refusé {})", *stats.engine.lock().unwrap(), fmt(ok), fmt(ko));
+                    let aec = *stats.aec.lock().unwrap();
+                    let aec = match stats.erle() {
+                        Some(db) => format!("écho du Mac : {aec}, {db:.0} dB retirés"),
+                        None => format!("écho du Mac : {aec}"),
+                    };
+                    let detail = format!("{} · {aec} · {tse} · empreinte : {checked} phrases, {rejected} d'autres voix ignorées (score moyen {} / refusé {})", *stats.engine.lock().unwrap(), fmt(ok), fmt(ko));
                     local_check(&local, "Écoute", Health::Ok, None, detail);
                 }
             });

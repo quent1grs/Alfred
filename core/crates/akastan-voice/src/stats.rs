@@ -18,6 +18,9 @@ pub struct VoiceStats {
     rejected_sum: AtomicU64,
     /// Moteur de transcription actif.
     pub engine: Mutex<&'static str>,
+    /// Annulation de l'écho du Mac au repos : état et atténuation mesurée (dixièmes de dB).
+    pub aec: Mutex<&'static str>,
+    erle: AtomicU32,
 }
 
 impl VoiceStats {
@@ -27,6 +30,20 @@ impl VoiceStats {
         // moyenne glissante
         let old = self.tse_load.load(Ordering::Relaxed);
         self.tse_load.store(if old == 0 { load } else { (old * 9 + load) / 10 }, Ordering::Relaxed);
+    }
+
+    /// État de l'annulation d'écho du Mac, et son atténuation si elle est connue.
+    pub fn echo(&self, state: crate::echo::State, erle: Option<f32>) {
+        *self.aec.lock().unwrap() = state.label();
+        if let Some(db) = erle {
+            self.erle.store((db.max(0.0) * 10.0) as u32, Ordering::Relaxed);
+        }
+    }
+
+    /// Atténuation de l'écho du Mac (dB), une fois mesurée.
+    pub fn erle(&self) -> Option<f32> {
+        let v = self.erle.load(Ordering::Relaxed);
+        (v > 0).then_some(v as f32 / 10.0)
     }
 
     /// Part d'un cœur prise par l'extracteur (0 à 1).
