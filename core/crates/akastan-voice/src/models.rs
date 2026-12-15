@@ -20,8 +20,9 @@ pub struct Model {
     pub sha256: Option<&'static str>,
 }
 
-/// Détecteur de voix Silero v5 (≈ 0,9 Mo).
-pub const VAD: Model = Model { file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", min_bytes: 500_000, sha256: Some("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf") };
+/// Détecteur de voix Silero v6.2 (≈ 0,9 Mo, licence MIT). Mesuré le 15/12 sur des voix réelles : même tenue que la
+/// v5.1.2 sur la parole (72 % contre 74 % des fenêtres), un peu moins déclenché par une voix lointaine.
+pub const VAD: Model = Model { file: "ggml-silero-v6.2.0.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin", min_bytes: 500_000, sha256: Some("2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987") };
 /// Petit modèle pour le mot « Alfred » (≈ 60 Mo), réveillé seulement quand quelqu'un parle.
 pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin", min_bytes: 40_000_000, sha256: Some("422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898") };
 /// Reconnaissance des demandes et de la phrase secrète (≈ 550 Mo, quantifié : ~4× moins de mémoire que large-v3).

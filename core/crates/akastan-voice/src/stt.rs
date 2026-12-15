@@ -235,6 +235,58 @@ impl Vad {
 }
 
 #[cfg(test)]
+mod vad_compare {
+    use super::*;
+
+    fn read_wav(path: &std::path::Path) -> Vec<f32> {
+        let b = std::fs::read(path).unwrap();
+        let at = b.windows(4).position(|w| w == b"data").unwrap() + 8;
+        b[at..].as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    }
+
+    /// Part des fenêtres de 32 ms jugées « parole » (> 0,6) : `VAD_MODELS` (chemins séparés par `:`), `VAD_WAVS`
+    /// (dossier de WAV 16 kHz flottants). Parole seule, bruit blanc, et parole mêlée à une autre voix à -12 dB.
+    #[test]
+    #[ignore]
+    fn compare() {
+        let (Ok(models), Ok(dir)) = (std::env::var("VAD_MODELS"), std::env::var("VAD_WAVS")) else { return };
+        let mut wavs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        wavs.sort();
+        let speech: Vec<f32> = wavs.iter().step_by(23).take(8).flat_map(|p| read_wav(p)).collect();
+        let other: Vec<f32> = wavs.iter().skip(11).step_by(23).take(8).flat_map(|p| read_wav(p)).collect();
+        let mut seed = 1u32;
+        let noise: Vec<f32> = (0..speech.len())
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed as f32 / u32::MAX as f32 - 0.5) * 0.05
+            })
+            .collect();
+        let babble_only: Vec<f32> = other.iter().map(|x| x * 0.25).collect();
+        for m in models.split(':') {
+            let mut v = Vad::load(std::path::Path::new(m)).unwrap();
+            let mut share = |a: &[f32]| {
+                let mut n = 0;
+                let mut yes = 0;
+                for chunk in a.chunks(VAD_FRAME * 16) {
+                    if chunk.len() < VAD_FRAME * 16 {
+                        break;
+                    }
+                    v.speech_prob(chunk, 1);
+                    let p = v.ctx.probabilities().to_vec();
+                    n += p.len();
+                    yes += p.iter().filter(|x| **x > 0.6).count();
+                }
+                100.0 * yes as f32 / n.max(1) as f32
+            };
+            let t = std::time::Instant::now();
+            let s = share(&speech);
+            let dt = t.elapsed();
+            eprintln!("{m}\n  parole {s:.1} % ({dt:?}), bruit blanc {:.1} %, voix lointaine seule (-12 dB) {:.1} %", share(&noise), share(&babble_only));
+        }
+    }
+}
+
+#[cfg(test)]
 mod hallucination_tests {
     use super::{clean_hallucinations, trim_repeats};
 
