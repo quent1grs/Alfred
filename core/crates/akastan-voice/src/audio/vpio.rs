@@ -3,6 +3,12 @@
 //! Monsieur peut lui couper la parole sans casque. Bibliothèque du système, aucun code ajouté au projet.
 //!
 //! Le haut-parleur ouvre l'unité ; le micro ([`super::Mic::open`]) s'y branche ensuite s'il la trouve active.
+//!
+//! Cycle de vie : au repos (écoute du mot « Alfred »), aucune unité de traitement de la voix n'existe ; le micro
+//! ordinaire (AUHAL en entrée seule, par cpal) écoute sans toucher au son du Mac. L'unité est créée au début d'une
+//! conversation et détruite 3 s après sa fin (`Drop` : arrêt, désinitialisation, libération). Avec un casque, il n'y
+//! a pas d'écho à retirer : la voix d'Alfred passe par une simple sortie par défaut, sans baisse du son des autres
+//! apps et sans ouvrir le micro du casque (un casque Bluetooth resterait sinon en profil d'appel).
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,6 +73,41 @@ fn mono_f32(rate: u32) -> StreamFormat {
     StreamFormat { sample_rate: rate as f64, sample_format: SampleFormat::F32, flags: LinearPcmFlags::IS_FLOAT | LinearPcmFlags::IS_PACKED | LinearPcmFlags::IS_NON_INTERLEAVED, channels: 1 }
 }
 
+/// Recopie le tampon de la voix d'Alfred vers la sortie (fil temps réel : jamais d'attente sur un verrou).
+fn set_render(unit: &mut AudioUnit, buf: Buffer) -> std::result::Result<(), coreaudio::Error> {
+    type Args = render_callback::Args<data::NonInterleaved<f32>>;
+    unit.set_render_callback(move |args: Args| {
+        let mut data = args.data;
+        let Ok(mut q) = buf.samples.try_lock() else {
+            for ch in data.channels_mut() {
+                ch.fill(0.0);
+            }
+            return Ok(());
+        };
+        let mut peak = 0.0f32;
+        for ch in data.channels_mut() {
+            for s in ch.iter_mut() {
+                let v = q.pop_front().unwrap_or(0.0);
+                peak = peak.max(v.abs());
+                *s = v;
+            }
+        }
+        buf.level.store((peak * 1000.0) as u32, Ordering::Relaxed);
+        Ok(())
+    })
+}
+
+/// Sortie simple (sortie par défaut du Mac, qu'elle suit quand elle change), sans micro ni traitement : avec un
+/// casque, ou quand l'unité de traitement de la voix manque.
+fn build_plain(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
+    let mut unit = AudioUnit::new_uninitialized(IOType::DefaultOutput)?;
+    unit.set_stream_format(mono_f32(UNIT_RATE), Scope::Input, Element::Output)?;
+    unit.initialize()?;
+    set_render(&mut unit, buf)?;
+    unit.start()?;
+    Ok(unit)
+}
+
 fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
     let mut unit = AudioUnit::new_uninitialized(IOType::VoiceProcessingIO)?;
     let on: u32 = 1;
@@ -89,25 +130,7 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
         }
         Ok(())
     })?;
-    unit.set_render_callback(move |args: Args| {
-        let mut data = args.data;
-        let Ok(mut q) = buf.samples.try_lock() else {
-            for ch in data.channels_mut() {
-                ch.fill(0.0);
-            }
-            return Ok(());
-        };
-        let mut peak = 0.0f32;
-        for ch in data.channels_mut() {
-            for s in ch.iter_mut() {
-                let v = q.pop_front().unwrap_or(0.0);
-                peak = peak.max(v.abs());
-                *s = v;
-            }
-        }
-        buf.level.store((peak * 1000.0) as u32, Ordering::Relaxed);
-        Ok(())
-    })?;
+    set_render(&mut unit, buf)?;
     // démarrée par l'appelant, seulement quand Alfred parle ou qu'une conversation est ouverte
     Ok(unit)
 }
@@ -118,44 +141,68 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
 /// premier échange, jamais au lancement, et détruite peu après. Si elle ne peut pas l'être, l'annulation d'écho est
 /// abandonnée (le micro ordinaire suffit, avec un casque pour couper la parole à Alfred).
 pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandle<()>, u32)> {
+    // casque branché ou non : décide entre traitement de la voix et sortie simple
+    crate::headset::start();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
     let thread = std::thread::Builder::new()
         .name("akastan-echo".into())
         .spawn(move || {
             ACTIVE.store(true, Ordering::Relaxed);
             let _ = ready_tx.send(Ok(()));
-            let mut unit: Option<AudioUnit> = None;
+            // `Some((unité, traitement de la voix ?))`
+            let mut unit: Option<(AudioUnit, bool)> = None;
             let mut last_need = std::time::Instant::now() - HOLD;
+            // unité de traitement de la voix absente de ce Mac : sortie simple pour de bon
+            let mut voice_ok = true;
+            let mut retry_at = std::time::Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if WANT.load(Ordering::Relaxed) {
                     last_need = std::time::Instant::now();
                 }
                 let run = last_need.elapsed() < HOLD;
-                if run && unit.is_none() {
-                    match build(buf.clone()).and_then(|mut u| {
-                        let bypass: u32 = 0;
-                        let _ = u.set_property(kAUVoiceIOProperty_BypassVoiceProcessing, Scope::Global, Element::Output, Some(&bypass));
-                        u.start().map(|_| u)
-                    }) {
-                        Ok(u) => {
-                            unit = Some(u);
-                            RUNNING.store(true, Ordering::Relaxed);
-                            SINCE.store(now_ms(), Ordering::Relaxed);
-                            tracing::debug!("traitement de la voix : en service");
-                        }
-                        Err(e) => {
-                            // l'unité n'existe pas sur ce Mac : on s'en passe pour de bon
-                            tracing::warn!(erreur = %e, "annulation d'écho indisponible");
-                            ACTIVE.store(false, Ordering::Relaxed);
-                            break;
-                        }
+                // casque : pas d'écho à retirer
+                let voice = voice_ok && !crate::headset::on();
+                let wanted = run.then_some(voice);
+                if unit.as_ref().map(|(_, v)| *v) != wanted {
+                    if let Some((u, v)) = unit.take() {
+                        RUNNING.store(false, Ordering::Relaxed);
+                        SINCE.store(0, Ordering::Relaxed);
+                        // `Drop` : AudioOutputUnitStop, AudioUnitUninitialize, AudioComponentInstanceDispose ; le son
+                        // des autres apps revient
+                        drop(u);
+                        tracing::debug!(traitement = v, "sortie de la voix : arrêtée");
                     }
-                } else if !run && unit.is_some() {
-                    RUNNING.store(false, Ordering::Relaxed);
-                    SINCE.store(0, Ordering::Relaxed);
-                    // la destruction arrête l'unité et rend le son des autres apps
-                    unit = None;
-                    tracing::debug!("traitement de la voix : arrêté");
+                    match wanted {
+                        Some(true) => match build(buf.clone()).and_then(|mut u| {
+                            let bypass: u32 = 0;
+                            let _ = u.set_property(kAUVoiceIOProperty_BypassVoiceProcessing, Scope::Global, Element::Output, Some(&bypass));
+                            u.start().map(|_| u)
+                        }) {
+                            Ok(u) => {
+                                unit = Some((u, true));
+                                RUNNING.store(true, Ordering::Relaxed);
+                                SINCE.store(now_ms(), Ordering::Relaxed);
+                                tracing::debug!("traitement de la voix : en service");
+                            }
+                            Err(e) => {
+                                // l'unité n'existe pas sur ce Mac : sortie simple désormais
+                                tracing::warn!(erreur = %e, "annulation d'écho indisponible");
+                                ACTIVE.store(false, Ordering::Relaxed);
+                                voice_ok = false;
+                            }
+                        },
+                        Some(false) if retry_at <= std::time::Instant::now() => match build_plain(buf.clone()) {
+                            Ok(u) => {
+                                unit = Some((u, false));
+                                tracing::debug!("sortie simple de la voix (casque)");
+                            }
+                            Err(e) => {
+                                tracing::warn!(erreur = %e, "sortie audio");
+                                retry_at = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                            }
+                        },
+                        _ => {}
+                    }
                 }
                 std::thread::park_timeout(std::time::Duration::from_millis(50));
             }

@@ -157,14 +157,16 @@ impl Mic {
             #[cfg(not(target_os = "macos"))]
             false
         };
+        crate::headset::start();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
         let s = stop.clone();
         let thread = std::thread::Builder::new()
             .name("akastan-micro".into())
             .spawn(move || {
                 let run = || -> Result<cpal::Stream> {
+                    let tx = tx.clone();
                     let host = cpal::default_host();
-                    let dev = host.default_input_device().ok_or_else(|| Error::Audio("aucun micro".into()))?;
+                    let dev = input_device(&host)?;
                     let cfg = dev.default_input_config().map_err(|e| Error::Audio(e.to_string()))?;
                     let format = cfg.sample_format();
                     let config: StreamConfig = cfg.into();
@@ -179,24 +181,51 @@ impl Mic {
                     stream.play().map_err(|e| Error::Audio(e.to_string()))?;
                     Ok(stream)
                 };
-                match run() {
+                let mut route = crate::headset::route_generation();
+                let mut stream = match run() {
                     Ok(stream) => {
                         let _ = ready_tx.send(Ok(()));
-                        while !s.load(Ordering::Relaxed) {
-                            std::thread::park_timeout(std::time::Duration::from_millis(200));
-                        }
-                        drop(stream);
+                        Some(stream)
                     }
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                while !s.load(Ordering::Relaxed) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(200));
+                    // sortie, entrée ou capot changés (casque Bluetooth branché…) : le micro est choisi de nouveau
+                    let now = crate::headset::route_generation();
+                    if now != route || stream.is_none() {
+                        route = now;
+                        drop(stream.take());
+                        match run() {
+                            Ok(st) => stream = Some(st),
+                            Err(e) => tracing::warn!(erreur = %e, "micro : réouverture"),
+                        }
                     }
                 }
+                drop(stream);
             })
             .map_err(|e| Error::Audio(e.to_string()))?;
         ready_rx.recv().map_err(|_| Error::Audio("micro".into()))??;
         Ok((Self { stop, thread: Some(thread), echo }, rx))
         }
     }
+}
+
+/// Micro à ouvrir : celui du Mac quand la sortie est un casque Bluetooth (ouvrir le micro du casque le ferait passer
+/// en profil d'appel, son des vidéos et de la musique baissé et abîmé), sinon le micro par défaut.
+#[cfg(feature = "device-audio")]
+fn input_device(host: &cpal::Host) -> Result<cpal::Device> {
+    if crate::headset::bluetooth_output()
+        && let Some(uid) = crate::headset::builtin_mic_uid()
+        && let Some(dev) = host.input_devices().ok().and_then(|mut it| it.find(|d| d.id().is_ok_and(|id| id.id() == uid)))
+    {
+        tracing::info!("micro du Mac : le casque Bluetooth garde son profil musique");
+        return Ok(dev);
+    }
+    host.default_input_device().ok_or_else(|| Error::Audio("aucun micro".into()))
 }
 
 /// Tampon de lecture partagé avec le fil audio.
