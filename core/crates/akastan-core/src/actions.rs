@@ -266,6 +266,8 @@ pub trait Judge: Send + Sync {
 
 /// Paroles récentes de Monsieur prises en compte par le juge.
 const HEARD_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Jours de conservation d'une action décidée ou terminée (bilan de fiabilité de la semaine).
+pub const KEEP_DAYS: i64 = 7;
 
 #[derive(Clone)]
 pub struct ActionService {
@@ -335,6 +337,10 @@ impl ActionService {
             }
         }
         let id = new_id();
+        // lecture sans accord : rien d'enregistré (paramètres et résultat ne restent pas dans la base)
+        if policy == Policy::Autonomous && spec.read_only {
+            return self.run(&id, false, name, params, summary).await;
+        }
         let (status, expires) = match policy {
             Policy::Autonomous => ("auto", None),
             Policy::Approval => ("pending", Some(now_ms() + self.ttl.num_milliseconds())),
@@ -561,6 +567,24 @@ impl ActionService {
         Ok(ids.len())
     }
 
+    /// Purge (chaque nuit, et à chaque passage de la boucle de nuit) : les actions décidées ou terminées de plus de
+    /// [`KEEP_DAYS`] jours disparaissent avec leurs retouches ; au-delà de 24 h, leur résultat détaillé (contenu de
+    /// mails, d'agenda…) est effacé, seuls nom, paramètres et issue restent pour le bilan de la semaine. Rend
+    /// (lignes effacées, résultats effacés).
+    pub async fn purge(&self) -> Result<(usize, usize)> {
+        let now = now_ms();
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let gone = tx.execute("DELETE FROM pending_actions WHERE status <> 'pending' AND created_at < ?1", params![now - KEEP_DAYS * 86_400_000])?;
+                tx.execute("DELETE FROM action_edits WHERE id NOT IN (SELECT id FROM pending_actions)", [])?;
+                let results = tx.execute("UPDATE pending_actions SET result = NULL WHERE result IS NOT NULL AND status <> 'pending' AND created_at < ?1", params![now - 86_400_000])?;
+                tx.commit()?;
+                Ok((gone, results))
+            })
+            .await
+    }
+
     /// Actions en attente (id, résumé), les plus récentes d'abord.
     /// Une action attend-elle l'accord de Monsieur depuis moins de `max_age_ms` ?
     pub async fn pending_recent(&self, max_age_ms: i64) -> Result<bool> {
@@ -587,8 +611,13 @@ impl ActionService {
             .call(move |c| Ok(c.query_row("SELECT name, params, summary FROM pending_actions WHERE id=?1", params![i], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?))
             .await?;
         let Some((name, p, summary)) = row else { return Err(Error::Other("action introuvable".into())) };
-        let spec = self.registry.get(&name)?.clone();
         let params: Value = serde_json::from_str(&p)?;
+        self.run(id, true, &name, params, summary).await
+    }
+
+    /// Exécute ; l'issue est enregistrée sur la ligne `id` de `pending_actions` si `recorded`.
+    async fn run(&self, id: &str, recorded: bool, name: &str, params: Value, summary: String) -> Result<Outcome> {
+        let spec = self.registry.get(name)?.clone();
         let (status, data, error) = match (spec.handler)(params).await {
             Ok(v) => (Status::Executed, Some(v), None),
             Err(e) => {
@@ -599,6 +628,9 @@ impl ActionService {
         // l'issue dans le journal (nom de l'action seulement, jamais son contenu)
         if status == Status::Executed {
             tracing::info!(action = %name, id = %id, "action exécutée");
+        }
+        if !recorded {
+            return Ok(Outcome { status, id: id.into(), summary, data, error });
         }
         let result = json!({"ok": status == Status::Executed, "data": data, "error": error}).to_string();
         let (i, st) = (id.to_string(), if status == Status::Executed { "executed" } else { "failed" });
@@ -614,6 +646,49 @@ impl ActionService {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Lecture sans accord : ni paramètres ni résultat en base ; une écriture reste notée.
+    #[tokio::test]
+    async fn reads_leave_no_row() {
+        let s = service(Arc::new(AtomicUsize::new(0)));
+        let count = |s: &ActionService| {
+            let db = s.db.clone();
+            async move { db.call(|c| Ok(c.query_row("SELECT COUNT(*) FROM pending_actions", [], |r| r.get::<_, i64>(0))?)).await.unwrap() }
+        };
+        for _ in 0..5 {
+            assert_eq!(s.request("mail.search", json!({"q": "Claire"}), "alfred", false).await.unwrap().status, Status::Executed);
+        }
+        assert_eq!(count(&s).await, 0);
+        // contenu externe : une lecture reste une lecture
+        assert_eq!(s.request("mail.search", json!({}), "alfred", true).await.unwrap().status, Status::Executed);
+        assert_eq!(count(&s).await, 0);
+        s.request("tasks.add", json!({"titre": "pain"}), "alfred", false).await.unwrap();
+        assert_eq!(count(&s).await, 1);
+    }
+
+    /// Purge : actions terminées de plus de 7 jours effacées (retouches comprises), résultats de plus de 24 h vidés,
+    /// actions en attente et récentes intactes.
+    #[tokio::test]
+    async fn purge_forgets_old_actions() {
+        let s = service(Arc::new(AtomicUsize::new(0)));
+        let day = 86_400_000i64;
+        let now = now_ms();
+        s.db.call(move |c| {
+            for (id, status, age, result) in [("vieille", "executed", 8 * day, Some("{\"data\":\"mail de Claire\"}")), ("hier", "executed", 2 * day, Some("{\"data\":\"agenda\"}")), ("fraiche", "executed", 3_600_000, Some("{}")), ("attend", "pending", 9 * day, None)] {
+                c.execute("INSERT INTO pending_actions (id, name, params, status, origin, created_at, result) VALUES (?1, 'tasks.add', '{}', ?2, 'alfred', ?3, ?4)", params![id, status, now - age, result])?;
+            }
+            c.execute("INSERT INTO action_edits (id, before, created_at) VALUES ('vieille', '{}', 0), ('attend', '{}', 0)", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(s.purge().await.unwrap(), (1, 1));
+        let rows: Vec<(String, Option<String>)> = s.db.call(|c| { let mut st = c.prepare("SELECT id, result FROM pending_actions ORDER BY id")?; let r = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<Vec<_>, _>>()?; Ok(r) }).await.unwrap();
+        assert_eq!(rows, vec![("attend".into(), None), ("fraiche".into(), Some("{}".into())), ("hier".into(), None)]);
+        let edits: Vec<String> = s.db.call(|c| { let mut st = c.prepare("SELECT id FROM action_edits")?; let r = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<_>, _>>()?; Ok(r) }).await.unwrap();
+        assert_eq!(edits, vec!["attend".to_string()]);
+        assert_eq!(s.purge().await.unwrap(), (0, 0));
+    }
 
     fn service(counter: Arc<AtomicUsize>) -> ActionService {
         let mut r = Registry::default();

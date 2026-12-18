@@ -612,6 +612,12 @@ impl Engine {
             }
             // 24 h au plus, que la consolidation ait pu se faire ou non
             let _ = self.journal.purge().await;
+            // actions : 7 jours au plus, résultats détaillés 24 h
+            match self.actions.purge().await {
+                Ok((0, 0)) => {}
+                Ok((lignes, resultats)) => tracing::info!(lignes, resultats, "actions anciennes purgées"),
+                Err(e) => tracing::warn!(erreur = %e, "purge des actions"),
+            }
         }
     }
 
@@ -622,8 +628,9 @@ impl Engine {
         let mut seen: std::collections::HashMap<String, Observed> = Default::default();
         let me = self.settings.read().await.mail.primary_address().to_lowercase();
         if let Some(g) = &self.gmail {
-            let received = g.search("newer_than:30d -in:sent", 300).await.unwrap_or_default();
-            let sent = g.search("in:sent newer_than:30d", 200).await.unwrap_or_default();
+            // en-têtes seuls (expéditeur, destinataires, date) : jamais l'objet ni le texte des mails
+            let received = g.headers("newer_than:30d -in:sent", 300).await.unwrap_or_default();
+            let sent = g.headers("in:sent newer_than:30d", 200).await.unwrap_or_default();
             // dernier mail reçu de chaque personne dans chaque fil, pour mesurer la vitesse de réponse
             let mut last_in: std::collections::HashMap<(String, String), i64> = Default::default();
             for m in received.iter().filter(|m| !m.bulk) {

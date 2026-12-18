@@ -20,9 +20,10 @@ fn taints(action: &str) -> bool {
     action.starts_with("gmail.search") || action.starts_with("github.") || action.starts_with("calendar.") || action.starts_with("web.") || action.starts_with("navigateur.") || action == "mac.lire" || action.starts_with("trajet.") || action.starts_with("lieu.") || action.starts_with("lieux.") || action == "mcp.call"
 }
 
-/// Les actions dont le résultat est personnel (mails, banque, agenda, messages) : pseudonymisé avant un cerveau cloud.
+/// Les actions dont le résultat est personnel (mails, banque, agenda, messages, écran du Mac, pages du navigateur
+/// d'Alfred) : pseudonymisé avant un cerveau cloud.
 fn sensitive(action: &str) -> bool {
-    ["gmail.", "mail.", "bank.", "calendar.", "message."].iter().any(|p| action.starts_with(p))
+    action == "mac.lire" || ["gmail.", "mail.", "bank.", "calendar.", "message.", "navigateur."].iter().any(|p| action.starts_with(p))
 }
 
 fn card_from(v: &Value) -> Card {
@@ -270,6 +271,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 }
             },
         )
+        .sensitive()
         .tainting(),
     );
     let h = hud.clone();
@@ -581,6 +583,21 @@ fn note_missing(mut list: Vec<Value>, what: &str, now: i64) -> Vec<Value> {
     let extra = list.len().saturating_sub(40);
     list.drain(..extra);
     list
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    /// Écran du Mac et navigateur d'Alfred : contenu externe (marque) et personnel (pseudonymisé avant le cloud).
+    #[test]
+    fn screen_and_browser_reads_are_sensitive_and_taint() {
+        for a in ["mac.lire", "navigateur.lire", "navigateur.ouvrir", "gmail.search", "calendar.list"] {
+            assert!(super::sensitive(a), "{a}");
+        }
+        for a in ["mac.lire", "navigateur.lire", "navigateur.ouvrir"] {
+            assert!(super::taints(a), "{a}");
+        }
+        assert!(!super::sensitive("meteo.prevoir") && !super::sensitive("mac.agir"));
+    }
 }
 
 #[cfg(test)]

@@ -14,6 +14,8 @@ pub(super) struct Warm {
 /// la nuit). Les consignes internes d'Akastan et les notes du moteur n'y sont pas copiées.
 struct Journaled {
     inner: Box<dyn akastan_brain::Session>,
+    /// Outils de la conversation : pseudonymisation et marque « contenu externe » du coup d'œil écran.
+    tools: akastan_brain::tools::ToolBox,
     journal: Journal,
     conv: String,
     channel: &'static str,
@@ -59,7 +61,10 @@ impl akastan_brain::Session for Journaled {
             self.engine.actions.heard(user); // seule matière du juge « était-ce demandé ? »
         }
         // ce que Monsieur regarde (coup d'œil du client pendant la conversation), joint quand il a changé
-        let with_screen = (!user.starts_with('[')).then(crate::screen::glance_line).flatten().map(|l| format!("[Écran de Monsieur — {l}]\n{user}"));
+        let with_screen = match (!user.starts_with('[')).then(crate::screen::glance_line).flatten() {
+            Some(g) => Some(format!("[Écran de Monsieur — {}]\n{user}", crate::screen::guard_glance(g, &self.tools).await)),
+            None => None,
+        };
         let r = self.inner.say(with_screen.as_deref().unwrap_or(user), tx, cancel).await;
         let u = self.inner.take_usage();
         let tz = self.engine.settings.read().await.tz();
@@ -221,7 +226,7 @@ impl Engine {
         let t0 = std::time::Instant::now();
         let inner = akastan_brain::open(&provider, &self.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
         self.latency.lock().await.insert("brain_open", t0.elapsed().as_millis() as u32);
-        Ok((Box::new(Journaled { inner, journal: self.journal.clone(), conv: new_id(), channel: "maison", engine: self.clone() }), tools))
+        Ok((Box::new(Journaled { inner, tools: tools.clone(), journal: self.journal.clone(), conv: new_id(), channel: "maison", engine: self.clone() }), tools))
     }
 
     /// Outil `cerveau_fort` : la conversation (cerveau vif, sans réflexion) confie une tâche de réflexion au cerveau
@@ -400,7 +405,7 @@ impl Engine {
                 let t0 = std::time::Instant::now();
                 let inner = akastan_brain::open(&provider, &me.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
                 me.latency.lock().await.insert("brain_open", t0.elapsed().as_millis() as u32);
-                let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" }, engine: me.clone() });
+                let session: Box<dyn akastan_brain::Session> = Box::new(Journaled { inner, tools: tools.clone(), journal: me.journal.clone(), conv: new_id(), channel: if phone { "téléphone" } else { "maison" }, engine: me.clone() });
                 Ok((session, tools))
             })
         })
@@ -420,7 +425,7 @@ impl Engine {
         }
         let system = persona::text(channel, Utc::now(), s.tz()) + known.as_str();
         let inner = akastan_brain::open(&provider, &self.vault, system, tools.clone()).await.map_err(|e| e.to_string())?;
-        Ok((Box::new(Journaled { inner, journal: self.journal.clone(), conv: new_id(), channel, engine: self.clone() }), tools))
+        Ok((Box::new(Journaled { inner, tools: tools.clone(), journal: self.journal.clone(), conv: new_id(), channel, engine: self.clone() }), tools))
     }
 
     /// Action dont la carte de confirmation est à l'écran depuis au moins 0,9 s : seule cible possible d'un « oui »,

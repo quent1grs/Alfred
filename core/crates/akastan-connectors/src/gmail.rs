@@ -22,6 +22,8 @@ use crate::{Connector, Error, Result};
 const HOST: &str = "imap.gmail.com";
 const QUERY: &str = "in:inbox is:unread newer_than:2d -category:promotions -category:social";
 const PEEK: usize = 65536;
+/// En-têtes du relevé des personnes ; `LIST-ID` et `LIST-UNSUBSCRIBE` signalent un envoi de masse.
+const PEOPLE_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO DATE LIST-ID LIST-UNSUBSCRIBE)]";
 
 static META: LazyLock<[Regex; 4]> = LazyLock::new(|| {
     [r"UID (\d+)", r"X-GM-MSGID (\d+)", r"X-GM-THRID (\d+)", r"X-GM-LABELS \(([^)]*)\)"].map(|p| Regex::new(p).unwrap())
@@ -177,12 +179,17 @@ impl Gmail {
     }
 
     async fn search_in(c: &mut Imap, query: &str, limit: usize) -> Result<Vec<Mail>> {
+        Self::fetch_matching(c, query, limit, &format!("BODY.PEEK[]<0.{PEEK}>")).await
+    }
+
+    /// Mails de la recherche Gmail `query` (les `limit` plus récents), avec la partie `body` (`BODY.PEEK[…]`).
+    async fn fetch_matching(c: &mut Imap, query: &str, limit: usize, body: &str) -> Result<Vec<Mail>> {
         let uids = c.uid_search(&format!("X-GM-RAW {}", quote(query)?)).await?;
         let uids: Vec<String> = uids.iter().rev().take(limit).map(u32::to_string).collect();
         if uids.is_empty() {
             return Ok(vec![]);
         }
-        let resp = c.command(&format!("UID FETCH {} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[]<0.{PEEK}>)", uids.join(","))).await?;
+        let resp = c.command(&format!("UID FETCH {} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS {body})", uids.join(","))).await?;
         let mut out: Vec<Mail> = resp.iter().filter(|u| u.line.contains("FETCH")).filter_map(|u| parse_fetch(&u.line, u.literals.first()?)).collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.uid.parse::<u64>().unwrap_or(0)));
         Ok(out)
@@ -191,6 +198,18 @@ impl Gmail {
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Mail>> {
         let q = query.to_string();
         self.with(true, move |c| Box::pin(async move { Self::search_in(c, &q, limit).await })).await
+    }
+
+    /// Comme [`Gmail::search`], mais seulement les en-têtes nécessaires au relevé des personnes : expéditeur,
+    /// destinataires, date, et marques d'envoi de masse. Jamais l'objet ni le texte des mails ; `snippet`,
+    /// `subject` et `attachments` restent vides.
+    pub async fn headers(&self, query: &str, limit: usize) -> Result<Vec<Mail>> {
+        let q = query.to_string();
+        let mut out = self.with(true, move |c| Box::pin(async move { Self::fetch_matching(c, &q, limit, PEOPLE_HEADERS).await })).await?;
+        for m in &mut out {
+            m.subject.clear(); // non demandé au serveur : pas de « (sans objet) » trompeur
+        }
+        Ok(out)
     }
 
     /// Boucles ouvertes : mails envoyés il y a 3 à 21 jours dont le fil n'a rien reçu depuis (le dernier message
@@ -509,6 +528,23 @@ mod tests {
         let m2 = parse_fetch(line, raw2).unwrap();
         assert!(m2.invoice);
         assert_eq!(m2.to, vec!["moi@example.com".to_string()]);
+    }
+
+    /// Relevé des personnes : la commande ne demande que les en-têtes utiles (jamais le corps ni l'objet), et la
+    /// réponse suffit à `refresh_people` (expéditeur, destinataires, date, fil, envoi de masse).
+    #[test]
+    fn people_survey_fetches_headers_only() {
+        assert!(PEOPLE_HEADERS.starts_with("BODY.PEEK[HEADER.FIELDS (") && !PEOPLE_HEADERS.contains("BODY.PEEK[]") && !PEOPLE_HEADERS.contains("SUBJECT"));
+        let line = "* 7 FETCH (UID 901 X-GM-MSGID 5551 X-GM-THRID 5550 X-GM-LABELS (\\Inbox) BODY[HEADER.FIELDS (FROM TO DATE LIST-ID LIST-UNSUBSCRIBE)] {160})";
+        let raw = b"From: =?UTF-8?Q?L=C3=A9a?= <lea@example.com>\r\nTo: Moi <moi@example.com>, b@example.com\r\nDate: Tue, 15 Dec 2026 09:30:00 +0100\r\nList-Id: <news.example.com>\r\n\r\n";
+        let m = parse_fetch(line, raw).unwrap();
+        assert_eq!((m.uid.as_str(), m.thread_id.as_str()), ("901", "5550"));
+        assert_eq!(m.from_address, "lea@example.com");
+        assert_eq!(m.from, "Léa <lea@example.com>");
+        assert_eq!(m.to, vec!["moi@example.com".to_string(), "b@example.com".to_string()]);
+        assert_eq!(m.date.map(|d| d.to_rfc3339()), Some("2026-12-15T08:30:00+00:00".into()));
+        assert!(m.bulk);
+        assert!(m.snippet.is_empty() && m.attachments.is_empty());
     }
 
     #[test]

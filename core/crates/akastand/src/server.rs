@@ -1154,6 +1154,36 @@ pub(crate) fn copy_server(layout: &Layout, from: &str, to: &str) -> Result<bool,
 mod tests {
     use akastan_core::hud::HudEvent;
 
+    /// Un membre ne peut ni inviter ni retirer une invitation (refusé avant toute écriture) ; un administrateur, si.
+    #[tokio::test]
+    async fn only_admins_manage_invitations() {
+        use crate::accounts::{Identity, Outcome};
+        use akastan_link::proto::Request;
+        let dir = std::env::temp_dir().join(format!("akastan-invite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let core = super::Core::new(akastan_core::profiles::Layout::at(&dir)).unwrap();
+        let who = |sub: &str, mail: &str| Identity { provider: "google".into(), subject: sub.into(), email: mail.into(), email_verified: true, name: sub.into() };
+        let Outcome::Active(admin) = core.accounts.sign_in(&who("ana", "ana@boite.fr"), |_| Ok("p".into())).unwrap() else { panic!() };
+        core.accounts.invite("leo@boite.fr").unwrap();
+        let Outcome::Active(member) = core.accounts.sign_in(&who("leo", "leo@boite.fr"), |_| Ok("p2".into())).unwrap() else { panic!() };
+        assert!(admin.is_admin() && !member.is_admin());
+        let device = |account: &str| crate::devices::Device { id: format!("d-{account}"), name: "Mac".into(), platform: "macos".into(), fingerprint: String::new(), profile: "p".into(), paired_at: 0, last_seen: 0, account: account.into() };
+        let ask = |d: crate::devices::Device, req: Request| {
+            let core = core.clone();
+            async move { core.account_request(&d, req).await.ok().unwrap().0 }
+        };
+        core.accounts.invite("zoe@boite.fr").unwrap();
+        // membre : refusé, rien d'écrit
+        assert!(ask(device(&member.id), Request::Invite { email: "intrus@x.fr".into() }).await.is_err());
+        assert!(ask(device(&member.id), Request::Uninvite { email: "zoe@boite.fr".into() }).await.is_err());
+        assert_eq!(core.accounts.invited(), vec!["zoe@boite.fr".to_string()]);
+        // administrateur : accepté
+        assert!(ask(device(&admin.id), Request::Invite { email: "max@boite.fr".into() }).await.is_ok());
+        assert!(ask(device(&admin.id), Request::Uninvite { email: "zoe@boite.fr".into() }).await.is_ok());
+        assert_eq!(core.accounts.invited(), vec!["max@boite.fr".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn device_bound_events_never_block_the_link() {
         // validation (`mac.agir` attend `ToCore::Acted`) et gestes : hors de la boucle

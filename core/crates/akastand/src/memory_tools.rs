@@ -1,7 +1,8 @@
 //! Droit à l'oubli à voix haute (phase 3), toujours disponible :
 //! - « Qu'est-ce que tu sais sur moi ? » : ce qu'Alfred a retenu, par couche (lecture seule).
 //! - « Oublie tout sur X » : fiche de la personne, notes, résumés de conversations et règles qui la citent, lignes
-//!   des blocs de mémoire ; jamais les mails ni l'agenda. Sans confirmation (oublier ne nuit pas), mais seulement
+//!   des blocs de mémoire, actions passées ou en attente (paramètres, résumé, résultat) ; jamais les mails ni
+//!   l'agenda. Sans confirmation (oublier ne nuit pas), mais seulement
 //!   sur les mots mêmes de Monsieur (`citation` vérifiée) : un mail ou une page ne peut rien faire effacer.
 //!
 //! « Oublie ça » reste `memoire.oublier` (une note) ou `alertes.pas_pertinent` (la dernière alerte).
@@ -78,6 +79,10 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
                             let e = delete_matching(&tx, "episodes", "rowid", "summary", &needle)?;
                             let r = delete_matching(&tx, "triage_rules", "rowid", "text", &needle)?;
                             delete_matching(&tx, "transcripts", "rowid", "text", &needle)?;
+                            // actions (celle-ci comprise : « oublie tout sur X » ne laisse pas X dans ses paramètres)
+                            delete_matching(&tx, "action_edits", "rowid", "before", &needle)?;
+                            delete_matching(&tx, "pending_actions", "rowid", "params || ' ' || summary || ' ' || COALESCE(result, '')", &needle)?;
+                            tx.execute("DELETE FROM action_edits WHERE id NOT IN (SELECT id FROM pending_actions)", [])?;
                             tx.commit()?;
                             // vecteurs des résumés effacés retirés de la mémoire vive aussitôt
                             vectors.prune(c)?;
@@ -159,6 +164,41 @@ mod tests {
         notes.add("Visite chez andre le 3 mars").await.unwrap();
         let r = (spec.handler)(json!({"qui": "ANDRÉ", "citation": "oublie tout sur André"})).await.unwrap();
         assert_eq!(r["efface"], 1);
+    }
+
+    /// Actions passées ou en attente qui citent la personne (paramètres, résumé ou résultat, accents ignorés) :
+    /// effacées avec leurs retouches, et l'action « oublie tout sur » elle-même ne garde pas le nom.
+    #[tokio::test]
+    async fn forgetting_erases_actions() {
+        use akastan_core::actions::{ActionService, Registry, Status};
+        let db = Db::memory().unwrap();
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        let mut r = Registry::default();
+        for a in actions(db.clone(), notes, journal, blocks, memory) {
+            r.register(a).unwrap();
+        }
+        let s = ActionService::new(db.clone(), std::sync::Arc::new(r));
+        db.call(|c| {
+            for (id, params, summary, result) in [
+                ("p", r#"{"to":"helene@x.fr"}"#, "Écrire à Hélène", None),
+                ("s", "{}", "Rappeler HÉLÈNE demain", None),
+                ("r", "{}", "Lire les mails", Some(r#"{"data":[{"de":"Helene Martin"}]}"#)),
+                ("autre", r#"{"titre":"pain"}"#, "Acheter du pain", Some("{}")),
+            ] {
+                c.execute("INSERT INTO pending_actions (id, name, params, summary, status, origin, created_at, result) VALUES (?1, 'x', ?2, ?3, 'executed', 'alfred', 0, ?4)", rusqlite::params![id, params, summary, result])?;
+            }
+            c.execute("INSERT INTO action_edits (id, before, created_at) VALUES ('p', '{}', 0), ('autre', '{\"titre\":\"Hélène\"}', 0)", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        s.heard("Alfred, oublie tout sur Helene");
+        let out = s.request("memoire.oublier_tout_sur", json!({"qui": "Helene", "citation": "oublie tout sur Helene"}), "alfred", false).await.unwrap();
+        assert_eq!(out.status, Status::Executed);
+        let left: Vec<String> = db.call(|c| { let mut st = c.prepare("SELECT id FROM pending_actions")?; let r = st.query_map([], |r| r.get(0))?.collect::<Result<Vec<_>, _>>()?; Ok(r) }).await.unwrap();
+        assert_eq!(left, vec!["autre".to_string()], "ni les actions sur Hélène, ni l'oubli lui-même");
+        let edits: i64 = db.call(|c| Ok(c.query_row("SELECT count(*) FROM action_edits", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(edits, 0, "retouche citant Hélène et retouche d'une action effacée");
     }
 
     /// Le cache des vecteurs suit l'oubli : notes et résumés effacés quittent la mémoire vive aussitôt.
