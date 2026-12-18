@@ -106,7 +106,7 @@ impl Journal {
         self.db
             .call(move |c| {
                 let tx = c.transaction()?;
-                tx.execute("INSERT OR REPLACE INTO episodes (id, channel, started_at, summary) VALUES (?1,?2,?3,?4)", params![new_id(), channel, started_at, summary])?;
+                tx.execute("INSERT OR REPLACE INTO episodes (id, channel, started_at, summary, search_text) VALUES (?1,?2,?3,?4,?5)", params![new_id(), channel, started_at, summary, crate::fold::search_terms(&summary)])?;
                 tx.execute("DELETE FROM transcripts WHERE conv = ?1", [&conv])?;
                 tx.commit()?;
                 Ok(())

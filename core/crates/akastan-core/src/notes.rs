@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::actions::ActionSpec;
 use crate::error::{Error, Result};
+use crate::fold::search_terms;
 use crate::store::{Db, now_ms};
 
 /// Longueur maximale d'une note.
@@ -63,7 +64,8 @@ fn day(ms: i64) -> String {
 impl Note {
     /// Ligne pour le cerveau : identifiant, texte, date de la note, validité.
     pub fn line(&self) -> String {
-        let since = if self.valid_from != 0 && day(self.valid_from) != day(self.created_at) { format!(", vrai depuis le {}", day(self.valid_from)) } else { String::new() };
+        // début de validité un autre jour que celui où Alfred l'a appris (fait plus ancien, fusion, « depuis »)
+        let since = if day(self.valid_from) != day(self.created_at) { format!(", vrai depuis le {}", day(self.valid_from)) } else { String::new() };
         let until = self.valid_until.map(|u| format!(", vrai jusqu'au {}", day(u))).unwrap_or_default();
         format!("- [{}] {} (noté le {}{since}{until})", self.id, self.text, day(self.created_at))
     }
@@ -150,8 +152,8 @@ fn add_sync(c: &mut rusqlite::Connection, n: NewNote) -> Result<(String, bool)> 
             }
             let id = short_id();
             tx.execute(
-                "INSERT INTO notes (id, text, created_at, valid_until, valid_from, source, quote) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![id, t, now, n.valid_until, n.valid_from.unwrap_or(now), n.source, n.quote],
+                "INSERT INTO notes (id, text, created_at, valid_until, valid_from, source, quote, search_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![id, t, now, n.valid_until, n.valid_from.unwrap_or(now), n.source, n.quote, search_terms(&t)],
             )?;
             (id, true)
         }
@@ -217,27 +219,25 @@ impl Notes {
         self.db.call(move |c| add_sync(c, n)).await
     }
 
-    /// Remplace plusieurs notes actives par une seule (consolidation) : la nouvelle garde la date et le début de
-    /// validité les plus anciens ; les anciennes sont closes (`superseded_by`), jamais effacées.
+    /// Remplace plusieurs notes actives par une seule (consolidation) : la nouvelle est datée d'aujourd'hui
+    /// (`created_at`, elle reste parmi les notes récentes données au cerveau) et garde le début de validité le
+    /// plus ancien (`valid_from`) ; les anciennes sont closes (`superseded_by`), jamais effacées.
     pub async fn merge(&self, ids: Vec<String>, text: &str) -> Result<bool> {
         let t = clean(text)?;
         self.db
             .call(move |c| {
                 let tx = c.transaction()?;
-                let mut oldest: Option<(i64, i64)> = None;
+                let mut oldest: Option<i64> = None;
                 for id in &ids {
-                    let at: Option<(i64, i64)> = tx
-                        .query_row("SELECT created_at, coalesce(valid_from, created_at) FROM notes WHERE id = ?1 AND invalidated_at IS NULL", [id], |r| Ok((r.get(0)?, r.get(1)?)))
-                        .optional()?;
-                    let Some((at, from)) = at else { return Ok(false) }; // identifiant inconnu ou clos : rien n'est touché
-                    oldest = Some(oldest.map_or((at, from), |(a, f)| (a.min(at), f.min(from))));
+                    let from: Option<i64> = tx.query_row("SELECT coalesce(valid_from, created_at) FROM notes WHERE id = ?1 AND invalidated_at IS NULL", [id], |r| r.get(0)).optional()?;
+                    let Some(from) = from else { return Ok(false) }; // identifiant inconnu ou clos : rien n'est touché
+                    oldest = Some(oldest.map_or(from, |f: i64| f.min(from)));
                 }
                 let now = now_ms();
-                let (at, from) = oldest.unwrap_or((now, now));
                 let id = short_id();
                 tx.execute(
-                    "INSERT INTO notes (id, text, created_at, valid_from, source) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![id, t, at, from, SOURCE_CONSOLIDATION],
+                    "INSERT INTO notes (id, text, created_at, valid_from, source, search_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, t, now, oldest.unwrap_or(now), SOURCE_CONSOLIDATION, search_terms(&t)],
                 )?;
                 for old in &ids {
                     tx.execute("UPDATE notes SET invalidated_at = ?1, superseded_by = ?2 WHERE id = ?3", params![now, id, old])?;
@@ -284,14 +284,14 @@ impl Notes {
     }
 
     /// « Oublie tout sur X » : efface définitivement toute note (active ou close) dont le texte ou la citation
-    /// mentionne `needle` (en minuscules), avec ses versions remplacées. Rend le nombre de notes effacées.
+    /// mentionne `needle` (sans tenir compte de la casse ni des accents), avec ses versions remplacées. Rend le nombre de notes effacées.
     pub async fn forget_about(&self, needle: &str) -> Result<usize> {
-        let w = needle.to_lowercase();
+        let w = crate::fold::fold(needle);
         self.db
             .call(move |c| {
                 let ids: Vec<String> = history_sync(c)?
                     .into_iter()
-                    .filter(|n| n.text.to_lowercase().contains(&w) || n.quote.as_deref().is_some_and(|q| q.to_lowercase().contains(&w)))
+                    .filter(|n| crate::fold::fold(&n.text).contains(&w) || n.quote.as_deref().is_some_and(|q| crate::fold::fold(q).contains(&w)))
                     .map(|n| n.id)
                     .collect();
                 delete_lineage(c, &ids, true)
@@ -469,6 +469,40 @@ mod tests {
         let expired = all.iter().find(|x| x.id == gone).unwrap();
         assert!(expired.invalidated_at.is_some() && expired.superseded_by.is_none());
         assert_eq!(n.drop_expired().await.unwrap(), 0, "déjà close");
+    }
+
+    /// Une note fusionnée est datée du jour (elle reste parmi les 80 récentes données au cerveau) et garde le
+    /// début de validité le plus ancien, affiché « vrai depuis ».
+    #[tokio::test]
+    async fn merged_note_stays_among_recent_ones() {
+        let db = Db::memory().unwrap();
+        let n = Notes::new(db.clone());
+        let day_ms = 86_400_000;
+        db.call(move |c| {
+            for i in 0..100i64 {
+                let at = now_ms() - (200 - i) * day_ms;
+                c.execute("INSERT INTO notes (id, text, created_at, valid_from, search_text) VALUES (?1, ?2, ?3, ?3, ?2)", params![format!("n{i}"), format!("fait numéro {i}"), at])?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(!n.prompt().await.contains("fait numéro 0 "));
+        assert!(n.merge(vec!["n0".into(), "n1".into()], "Fusion des deux plus anciens faits").await.unwrap());
+        let m = n.list().await.unwrap().into_iter().find(|x| x.source == SOURCE_CONSOLIDATION).unwrap();
+        assert!(now_ms() - m.created_at < 60_000, "datée du jour d'ingestion");
+        let oldest: i64 = db.call(|c| Ok(c.query_row("SELECT valid_from FROM notes WHERE id = 'n0'", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(m.valid_from, oldest);
+        assert!(m.line().contains(&format!("vrai depuis le {}", day(oldest))));
+        let p = n.prompt().await;
+        assert!(p.contains("Fusion des deux plus anciens faits") && p.contains("vrai depuis le"));
+        // un fait appris et valable le même jour : pas de « depuis »
+        let (id, _) = n.add("Monsieur aime le thé").await.unwrap();
+        assert!(!n.list().await.unwrap().iter().find(|x| x.id == id).unwrap().line().contains("depuis"));
+        // la nuit compare le début de validité : la note fusionnée (fait ancien) ne remplace pas un fait plus récent
+        let (recent, _) = n.add_note(NewNote { valid_from: Some(now_ms() - day_ms), ..NewNote::new("Monsieur vit à Paris") }).await.unwrap();
+        assert!(!n.supersede(&recent, &m.id).await.unwrap());
+        assert!(n.supersede(&m.id, &recent).await.unwrap());
     }
 
     /// Remplacement relevé la nuit : seulement au profit d'une note plus récente.

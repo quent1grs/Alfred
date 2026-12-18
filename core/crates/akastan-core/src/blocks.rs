@@ -145,16 +145,26 @@ impl Blocks {
     }
 }
 
-/// Requête FTS5 sûre tirée des mots de Monsieur : seuls les mots (lettres et chiffres, 3 caractères au moins)
-/// sont gardés, chacun entre guillemets et cherché en préfixe (`"mot"*`), reliés par OR. La ponctuation (`C++`,
-/// guillemets, apostrophes) ne peut donc jamais former une syntaxe FTS5 invalide. `None` : aucun mot utilisable.
+/// Mots vides du français, ignorés dans une requête (les sigles de deux lettres, eux, comptent : IA, M5, RH).
+const STOPWORDS: [&str; 27] = ["le", "la", "de", "du", "un", "en", "et", "ou", "au", "je", "tu", "il", "on", "ne", "ni", "si", "se", "me", "te", "ce", "ma", "ta", "sa", "es", "as", "ai", "va"];
+
+/// Requête FTS5 sûre tirée des mots de Monsieur, pliés comme l'index ([`crate::fold::search_terms`] : `C++` →
+/// `cpp`) : seuls les mots (lettres et chiffres, 2 caractères au moins, hors mots vides) sont gardés, chacun entre
+/// guillemets, cherché en préfixe à partir de 3 caractères (`"mot"*`), tel quel en dessous (`IA` ne ramène pas
+/// « iambe »), reliés par OR. La ponctuation (guillemets, apostrophes, opérateurs) ne peut donc jamais former une
+/// syntaxe FTS5 invalide. `None` : aucun mot utilisable.
 fn fts_query(query: &str) -> Option<String> {
-    let words: Vec<String> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= 3)
-        .map(|w| format!("\"{}\"*", w.to_lowercase().replace('"', "\"\"")))
-        .take(8)
-        .collect();
+    let folded = crate::fold::search_terms(query);
+    let mut words: Vec<String> = Vec::new();
+    for w in folded.split(|c: char| !c.is_alphanumeric()).filter(|w| w.chars().count() >= 2 && !STOPWORDS.contains(w)) {
+        let term = if w.chars().count() >= 3 { format!("\"{}\"*", w.replace('"', "\"\"")) } else { format!("\"{}\"", w.replace('"', "\"\"")) };
+        if !words.contains(&term) {
+            words.push(term);
+        }
+        if words.len() == 8 {
+            break;
+        }
+    }
     (!words.is_empty()).then(|| words.join(" OR "))
 }
 
@@ -324,7 +334,8 @@ mod tests {
         notes.add("Monsieur apprend le C++ avec M. O'Connor").await.unwrap();
         notes.add("Réunion « budget » : élection du trésorier, puis budget du trésorier").await.unwrap();
         notes.add("Le trésorier signe le budget").await.unwrap();
-        db.call(|c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary) VALUES ('e1', 'maison', ?1, 'Monsieur a parlé de l''ÉLECTION à la mairie')", [now_ms()])?)).await.unwrap();
+        let summary = "Monsieur a parlé de l'ÉLECTION à la mairie";
+        db.call(move |c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary, search_text) VALUES ('e1', 'maison', ?1, ?2, ?3)", params![now_ms(), summary, crate::fold::search_terms(summary)])?)).await.unwrap();
         // accents et casse
         let r = search(&db, "ELECTION").await.unwrap();
         assert_eq!(r.as_array().unwrap().len(), 2);
@@ -338,7 +349,7 @@ mod tests {
             assert!(search(&db, q).await.is_ok(), "{q}");
         }
         assert!(search(&db, "O'Connor").await.unwrap()[0]["texte"].as_str().unwrap().contains("C++"));
-        assert!(search(&db, "C++").await.is_err(), "aucun mot utilisable : demande de précision, pas d'erreur de syntaxe");
+        assert!(search(&db, "+ ; « » le la").await.is_err(), "aucun mot utilisable : demande de précision, pas d'erreur de syntaxe");
         // BM25 : le budget répété et le trésorier cités deux fois passent devant
         let r = search(&db, "budget trésorier").await.unwrap();
         assert!(r[0]["texte"].as_str().unwrap().starts_with("Réunion"), "{r}");
@@ -353,6 +364,34 @@ mod tests {
         let act = search_action(db.clone());
         assert_eq!((act.handler)(json!({"requete": "Croix-Rousse"})).await.unwrap().as_array().unwrap().len(), 0);
         assert_eq!((act.handler)(json!({"requete": "Croix-Rousse", "inclure_historique": true})).await.unwrap().as_array().unwrap().len(), 1);
+    }
+
+    /// Sigles de deux lettres et termes techniques : `IA`, `M5`, `C++`, `C#`, `.NET` se retrouvent ; un sigle court
+    /// n'est pas cherché en préfixe ; les mots vides ne ramènent rien ; chaque note porte son identifiant.
+    #[tokio::test]
+    async fn short_acronyms_and_technical_terms() {
+        let db = Db::memory().unwrap();
+        let notes = crate::notes::Notes::new(db.clone());
+        let (ia, _) = notes.add("Monsieur suit une formation en IA générative").await.unwrap();
+        notes.add("Monsieur a commandé un MacBook Pro M5").await.unwrap();
+        notes.add("Monsieur code en C++ le week-end").await.unwrap();
+        notes.add("Le service RH utilise C# et .NET").await.unwrap();
+        notes.add("Monsieur lit un poème en iambes").await.unwrap();
+        notes.add("Le standard est au +33 4 78 00 00 00 (exemple.net)").await.unwrap();
+        let first = |r: Value| r[0]["texte"].as_str().unwrap_or_default().to_string();
+        let r = search(&db, "IA").await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 1, "« IA » ne ramène pas « iambes » : {r}");
+        assert_eq!(r[0]["id"].as_str(), Some(ia.as_str()), "identifiant pour memoire.oublier ou remplace");
+        assert!(first(search(&db, "m5").await.unwrap()).contains("MacBook"));
+        assert!(first(search(&db, "c++").await.unwrap()).contains("week-end"));
+        assert!(first(search(&db, "C#").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, ".net").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, "rh").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, "exemple.net").await.unwrap()).contains("+33"), "un domaine reste un domaine");
+        assert!(first(search(&db, "+33").await.unwrap()).contains("+33"));
+        assert!(search(&db, "le la de").await.is_err(), "mots vides seulement");
+        // le C++ ne se confond pas avec un simple « c »
+        assert_eq!(search(&db, "C++").await.unwrap().as_array().unwrap().len(), 1);
     }
 
     /// Rangement réel avec le modèle local (Ollama, qwen3:8b). `cargo test -- --ignored`.

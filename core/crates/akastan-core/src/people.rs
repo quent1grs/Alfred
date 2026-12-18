@@ -64,7 +64,7 @@ pub async fn rebuild(db: &Db, observed: HashMap<String, Observed>, me: &str) -> 
     let forgotten = forgotten(db).await?;
     let mut people: Vec<(String, Observed, f64)> = observed
         .into_iter()
-        .filter(|(a, _)| a.contains('@') && *a != me && !automated(a) && !forgotten.iter().any(|f| a.contains(f.as_str())))
+        .filter(|(a, _)| a.contains('@') && *a != me && !automated(a) && !forgotten.iter().any(|f| crate::fold::contains(a, f)))
         .map(|(a, o)| {
             let s = score(&o);
             (a, o, s)
@@ -105,17 +105,26 @@ pub async fn keys(db: &Db) -> Result<HashSet<String>> {
     Ok(list(db, KEY_COUNT).await?.into_iter().filter(|p| p.key).map(|p| p.address).collect())
 }
 
-/// « Oublie tout sur X » : efface les fiches qui correspondent (nom ou adresse) et retient de ne plus les recréer.
+/// « Oublie tout sur X » : efface les fiches qui correspondent (nom ou adresse, sans tenir compte de la casse ni
+/// des accents) et retient de ne plus les recréer.
 pub async fn forget(db: &Db, who: &str) -> Result<usize> {
-    let w = who.trim().to_lowercase();
+    let w = crate::fold::fold(who.trim());
     if w.chars().count() < 2 {
         return Ok(0);
     }
     db.call(move |c| {
-        let like = format!("%{w}%");
-        let n = c.execute("DELETE FROM people WHERE lower(address) LIKE ?1 OR lower(name) LIKE ?1", params![like])?;
-        c.execute("INSERT OR IGNORE INTO forgotten (needle, created_at) VALUES (?1, ?2)", params![w, now_ms()])?;
-        Ok(n)
+        let tx = c.transaction()?;
+        let hits: Vec<String> = {
+            let mut st = tx.prepare("SELECT address, name FROM people")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.filter_map(std::result::Result::ok).filter(|(a, n)| crate::fold::fold(a).contains(&w) || crate::fold::fold(n).contains(&w)).map(|(a, _)| a).collect()
+        };
+        for a in &hits {
+            tx.execute("DELETE FROM people WHERE address = ?1", [a])?;
+        }
+        tx.execute("INSERT OR IGNORE INTO forgotten (needle, created_at) VALUES (?1, ?2)", params![w, now_ms()])?;
+        tx.commit()?;
+        Ok(hits.len())
     })
     .await
 }
