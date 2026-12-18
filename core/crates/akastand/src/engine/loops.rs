@@ -83,6 +83,17 @@ impl Engine {
                 tokio::time::sleep(Duration::from_secs(600)).await;
             }
         });
+        // événements que le Vigile n'a pas pu juger (modèle local absent) : nouvel essai toutes les 5 min ; rien
+        // n'est réveillé tant que la file est vide
+        let me = self.clone();
+        self.tasks.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                if let Err(e) = me.pipeline.retry_unjudged().await {
+                    tracing::warn!(erreur = %e, "Vigile : nouvel essai");
+                }
+            }
+        });
         // rappels (en base : survivent à un redémarrage)
         let me = self.clone();
         self.tasks.spawn(async move { me.reminder_loop().await });
@@ -317,7 +328,7 @@ impl Engine {
 
     /// Un passage de veille : un tour du cerveau en tâche de fond, outils en lecture seule ; compte rendu seulement
     /// si c'est nouveau.
-    async fn run_watch(self: Arc<Self>, w: crate::watches::Watch) {
+    pub(super) async fn run_watch(self: Arc<Self>, w: crate::watches::Watch) {
         let s = self.settings.read().await.clone();
         let tz = s.tz();
         if s.brain.monthly_budget_usd > 0.0 {
@@ -333,12 +344,18 @@ impl Engine {
             let _ = self.watches.done(&w, None, tz).await;
             return;
         }
+        // aucun cerveau choisi : passage sauté (enregistré), sans entamer les passages du jour ; sans cela, la
+        // veille restait échue et la boucle la relançait aussitôt
+        let Some(provider) = s.provider(&s.brain.voice_provider).cloned() else {
+            tracing::warn!(veille = %&w.id[..8], "veille : aucun fournisseur de conversation choisi, passage sauté");
+            let _ = self.watches.done(&w, None, tz).await;
+            return;
+        };
         if !self.watches.take_run(tz).await.unwrap_or(false) {
             tracing::warn!("veilles : {} passages aujourd'hui, les suivants attendent demain", crate::watches::MAX_RUNS_PER_DAY);
             let _ = self.watches.done(&w, None, tz).await;
             return;
         }
-        let Some(provider) = s.provider(&s.brain.voice_provider).cloned() else { return };
         let tools = alfred::background_toolbox(self.actions.clone(), self.weather.clone());
         tools.set_ner(self.ner.clone());
         let system = persona::watcher(Utc::now(), tz);

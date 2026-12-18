@@ -46,6 +46,23 @@ impl Memory {
     }
 
     /// Renvoie uniquement les événements jamais vus, et les marque comme vus (atomiquement).
+    /// Oublie que ces événements ont été vus (non jugés par le Vigile) : le prochain relevé les reprend.
+    pub async fn unsee(&self, fingerprints: Vec<String>) -> Result<()> {
+        if fingerprints.is_empty() {
+            return Ok(());
+        }
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                for fp in &fingerprints {
+                    tx.execute("DELETE FROM seen_events WHERE fingerprint = ?1", params![fp])?;
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await
+    }
+
     pub async fn filter_new(&self, events: Vec<Event>) -> Result<Vec<Event>> {
         if events.is_empty() {
             return Ok(events);

@@ -18,7 +18,6 @@ use tokio_util::sync::CancellationToken;
 use crate::tools::ToolBox;
 use crate::{Error, Result, Session};
 
-const MAX_TOOL_ROUNDS: usize = 6;
 
 pub struct OpenAiSession {
     http: reqwest::Client,
@@ -172,25 +171,22 @@ impl OpenAiSession {
 }
 
 #[async_trait]
+impl crate::turns::Rounds for OpenAiSession {
+    async fn round(&self, out: &UnboundedSender<String>, cancel: &CancellationToken) -> Result<(String, Vec<ToolCall>)> {
+        OpenAiSession::round(self, out, cancel).await
+    }
+    fn history(&mut self) -> &mut Vec<Message> {
+        &mut self.history
+    }
+    fn tools(&self) -> &ToolBox {
+        &self.tools
+    }
+}
+
+#[async_trait]
 impl Session for OpenAiSession {
     async fn say(&mut self, user: &str, out: UnboundedSender<String>, cancel: CancellationToken) -> Result<()> {
-        self.history.push(Message::user(user));
-        for _ in 0..MAX_TOOL_ROUNDS {
-            let (text, calls) = self.round(&out, &cancel).await?;
-            self.history.push(Message { tool_calls: calls.clone(), ..Message::new("assistant", text) });
-            if calls.is_empty() || cancel.is_cancelled() {
-                return Ok(());
-            }
-            for c in calls {
-                let args = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
-                let result = self.tools.call(&c.name, args).await;
-                self.history.push(Message::tool(&c.id, result.to_string()));
-            }
-            if self.tools.ended() {
-                return Ok(());
-            }
-        }
-        Ok(())
+        crate::turns::say(self, user, &out, &cancel).await
     }
 
     async fn note(&mut self, text: &str) {

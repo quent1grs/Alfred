@@ -18,11 +18,19 @@ use crate::bridge::{BridgeServer, TOKEN_ENV, current_exe};
 use crate::tools::ToolBox;
 use crate::{Error, Result, Session};
 
+/// Durée la plus longue d'un tour (outils compris) : au-delà, `claude` est arrêté et l'erreur remonte, au lieu
+/// de geler la conversation.
+const TURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(180);
+/// Après un « Stop », délai laissé à `claude` pour clore son tour avant d'être arrêté.
+const STOP_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
 pub struct ClaudeSession {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
-    _bridge: BridgeServer,
+    _bridge: Option<BridgeServer>,
+    /// Délais du tour ([`TURN_LIMIT`], [`STOP_GRACE`]) ; plus courts dans les tests.
+    limits: (std::time::Duration, std::time::Duration),
     _dir: tempfile::TempDir,
     next_request: u64,
     notes: Vec<String>,
@@ -93,7 +101,7 @@ impl ClaudeSession {
         if let Some(t) = &token {
             cmd.env("CLAUDE_CODE_OAUTH_TOKEN", t.expose());
         }
-        let mut child = cmd
+        let child = cmd
             .args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"])
             .args(["--model", model])
             .arg("--system-prompt-file")
@@ -110,9 +118,21 @@ impl ClaudeSession {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| Error::Provider(format!("lancement de claude : {e}")))?;
+        Self::with_child(child, Some(bridge), dir, tools)
+    }
+
+    fn with_child(mut child: Child, bridge: Option<BridgeServer>, dir: tempfile::TempDir, tools: ToolBox) -> Result<Self> {
         let stdin = child.stdin.take().ok_or_else(|| Error::Provider("stdin".into()))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| Error::Provider("stdout".into()))?).lines();
-        Ok(Self { child, stdin, stdout, _bridge: bridge, _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
+        Ok(Self { child, stdin, stdout, _bridge: bridge, limits: (TURN_LIMIT, STOP_GRACE), _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
+    }
+
+    /// `claude` ne répond plus : arrêté (la session est perdue, la suivante en rouvre une).
+    async fn give_up(&mut self, why: String) -> Error {
+        tracing::warn!(raison = %why, "claude arrêté");
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        Error::Provider(why)
     }
 
     async fn send(&mut self, v: Value) -> Result<()> {
@@ -140,12 +160,20 @@ impl Session for ClaudeSession {
         };
         self.send(json!({"type": "user", "message": {"role": "user", "content": content}})).await?;
         let mut interrupted = false;
+        let (limit, grace) = self.limits;
+        // délai global du tour, raccourci à quelques secondes après un « Stop »
+        let mut deadline = tokio::time::Instant::now() + limit;
         loop {
             let line = tokio::select! {
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
                     self.interrupt().await;
+                    deadline = deadline.min(tokio::time::Instant::now() + grace);
                     continue;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let why = if interrupted { "claude n'a pas clos son tour après l'interruption".to_string() } else { format!("claude sans réponse depuis {} s", limit.as_secs()) };
+                    return Err(self.give_up(why).await);
                 }
                 l = self.stdout.next_line() => l.map_err(|e| Error::Provider(e.to_string()))?,
             };
@@ -156,6 +184,7 @@ impl Session for ClaudeSession {
             if self.tools.ended() && !interrupted {
                 interrupted = true;
                 self.interrupt().await;
+                deadline = deadline.min(tokio::time::Instant::now() + grace);
             }
             match v["type"].as_str() {
                 Some("stream_event") => {
@@ -199,6 +228,49 @@ impl Session for ClaudeSession {
     async fn close(&mut self) {
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod limits {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::Session;
+
+    /// Faux `claude` qui lit tout et ne répond jamais.
+    fn mute(limit: Duration, grace: Duration) -> ClaudeSession {
+        let child = Command::new("/bin/sh").args(["-c", "cat > /dev/null"]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true).spawn().unwrap();
+        let mut s = ClaudeSession::with_child(child, None, tempfile::tempdir().unwrap(), ToolBox::new(vec![])).unwrap();
+        s.limits = (limit, grace);
+        s
+    }
+
+    /// `claude` bloqué : le tour échoue au délai global, le programme est arrêté.
+    #[tokio::test]
+    async fn stuck_claude_times_out() {
+        let mut s = mute(Duration::from_millis(300), Duration::from_secs(5));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let t = std::time::Instant::now();
+        let r = s.say("bonjour", tx, CancellationToken::new()).await;
+        assert!(r.is_err() && t.elapsed() < Duration::from_secs(2), "{r:?} en {:?}", t.elapsed());
+        assert!(s.child.try_wait().unwrap().is_some(), "programme arrêté");
+    }
+
+    /// « Stop » sans fin de tour de `claude` : rendu après le court délai de grâce, pas après le délai global.
+    #[tokio::test]
+    async fn stop_is_bounded() {
+        let mut s = mute(Duration::from_secs(60), Duration::from_millis(200));
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            c.cancel();
+        });
+        let t = std::time::Instant::now();
+        assert!(s.say("cherche", tx, cancel).await.is_err());
+        assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     }
 }
 

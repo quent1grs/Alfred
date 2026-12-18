@@ -751,17 +751,40 @@ mod lifecycle_tests {
 
     /// Après l'arrêt, toutes les boucles de fond du moteur sont terminées et plus rien ne le retient : le moteur
     /// suivant (rechargement d'un compte Google) ne partage rien avec lui.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn shutdown_ends_every_loop_and_frees_the_engine() {
-        let dir = std::env::temp_dir().join(format!("akastan-engine-{}", std::process::id()));
+    /// Moteur de test dans un dossier temporaire (coffre en mémoire), réglages ajustés par `f`.
+    pub(super) async fn test_engine(name: &str, f: impl FnOnce(&mut Settings)) -> (Arc<Engine>, std::path::PathBuf, mpsc::UnboundedReceiver<HudCommand>) {
+        let dir = std::env::temp_dir().join(format!("akastan-engine-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let layout = Layout::at(&dir);
         let mut s = Settings::default();
         s.general.keep_awake_on_ac = false;
+        f(&mut s);
         std::fs::create_dir_all(layout.profile_dir(akastan_core::profiles::MAIN)).unwrap();
         s.save(&layout.settings_path(akastan_core::profiles::MAIN)).unwrap();
-        let (hud, _rx) = mpsc::unbounded_channel();
+        let (hud, rx) = mpsc::unbounded_channel();
         let engine = Engine::start(&layout, akastan_core::profiles::MAIN, Vault::in_memory(), hud, false).await.unwrap();
+        (engine, dir, rx)
+    }
+
+    /// Veille sans fournisseur de conversation : le passage est enregistré (prochaine échéance dans le futur) et
+    /// n'entame pas les 48 passages du jour ; avant, elle restait échue et brûlait le quota en boucle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_without_provider_is_skipped_once() {
+        let (engine, dir, _rx) = test_engine("veille", |s| s.brain.voice_provider = String::new()).await;
+        let tz = engine.settings.read().await.tz();
+        let w = engine.watches.add("surveille le prix du train", crate::watches::Schedule::Every { minutes: 30 }, false, tz).await.unwrap();
+        let due = engine.watches.list().await.unwrap()[0].next_at;
+        engine.clone().run_watch(w).await;
+        let after = engine.watches.list().await.unwrap()[0].next_at;
+        assert!(after > Utc::now() + chrono::Duration::minutes(25) && after > due, "prochain passage dans 30 min");
+        assert!(engine.db.kv_get("veilles_jour").await.unwrap().is_none(), "aucun passage du jour consommé");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ends_every_loop_and_frees_the_engine() {
+        let (engine, dir, _rx) = test_engine("arret", |_| {}).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(engine.tasks.len() >= 10, "boucles de fond lancées : {}", engine.tasks.len());
         let weak = Arc::downgrade(&engine);

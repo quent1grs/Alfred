@@ -63,6 +63,10 @@ struct Live {
     handler: tokio::task::JoinHandle<()>,
     /// Garde du réseau local : chaque requête de la page passe par elle.
     guard: tokio::task::JoinHandle<()>,
+    /// Ferme tout onglet ou fenêtre qu'un site ouvrirait (la garde n'est posée que sur l'onglet d'Alfred).
+    popups: tokio::task::JoinHandle<()>,
+    /// Relais de sortie : tout le trafic du navigateur, tous onglets confondus ([`egress_relay`]).
+    relay: tokio::task::JoinHandle<()>,
     nodes: HashMap<u32, BackendNodeId>,
 }
 
@@ -93,6 +97,152 @@ async fn public_url(url: &str, seen: &tokio::sync::Mutex<HashMap<String, bool>>)
     seen.lock().await.insert(host, ok);
     ok
 }
+
+/// Dans chaque page : `window.open` et les liens ou formulaires « nouvel onglet » restent dans l'onglet d'Alfred,
+/// le seul que la garde du réseau surveille.
+const SAME_TAB: &str = r#"(() => {
+  const self_ = (el) => { if (el && el.target && el.target !== "_self") el.target = "_self"; };
+  window.open = function (u) { if (u) { location.href = new URL(String(u), location.href).href; } return null; };
+  document.addEventListener("click", (e) => self_(e.target && e.target.closest && e.target.closest("a[target], area[target]")), true);
+  document.addEventListener("submit", (e) => self_(e.target), true);
+})();"#;
+
+/// Un onglet qui vient d'apparaître doit-il être fermé (toute page autre que celle d'Alfred) ?
+fn stray(info: &chromiumoxide::cdp::browser_protocol::target::TargetInfo, ours: &chromiumoxide::cdp::browser_protocol::target::TargetId) -> bool {
+    &info.target_id != ours && matches!(info.r#type.as_str(), "page" | "tab" | "other" | "webview" | "background_page")
+}
+
+/// Ferme aussitôt tout onglet ou fenêtre ouvert par un site : sans la garde du réseau, il pourrait joindre le
+/// réseau local. (`--block-new-web-contents` les refuse déjà ; ceci en est le filet.)
+async fn close_popups(browser: &Browser, page: Page) -> Result<tokio::task::JoinHandle<()>, String> {
+    use chromiumoxide::cdp::browser_protocol::target::{CloseTargetParams, EventTargetCreated};
+    let mut events = browser.event_listener::<EventTargetCreated>().await.map_err(|e| e.to_string())?;
+    let ours = page.target_id().clone();
+    Ok(tokio::spawn(async move {
+        while let Some(ev) = events.next().await {
+            if stray(&ev.target_info, &ours) {
+                tracing::warn!("navigateur du noyau : onglet ouvert par un site, fermé");
+                let _ = page.execute(CloseTargetParams::new(ev.target_info.target_id.clone())).await;
+            }
+        }
+    }))
+}
+
+/// Relais de sortie du navigateur : tout son trafic (onglets, popups, liens « nouvel onglet », préconnexions,
+/// WebSocket) passe par ici, sur le Mac même. Une adresse n'est jointe que si **toutes** ses adresses IP sont
+/// publiques, et la connexion part vers l'IP vérifiée (pas de seconde résolution DNS à détourner). Le réseau local
+/// et le Mac lui-même sont refusés.
+async fn egress_relay() -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.map_err(|e| format!("relais du navigateur : {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    Ok((
+        port,
+        tokio::spawn(async move {
+            while let Ok((sock, peer)) = listener.accept().await {
+                // seul le navigateur, sur ce Mac, s'en sert
+                if !peer.ip().is_loopback() {
+                    continue;
+                }
+                tokio::spawn(async move {
+                    if let Err(e) = relay(sock).await {
+                        tracing::debug!(erreur = %e, "relais du navigateur");
+                    }
+                });
+            }
+        }),
+    ))
+}
+
+/// Adresse publique à joindre pour `host:port`, ou refus (réseau local, Mac lui-même, nom inconnu).
+async fn public_addr(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![(ip, port).into()],
+        Err(_) => tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host((host, port))).await.ok()?.ok()?.collect(),
+    };
+    (!addrs.is_empty() && addrs.iter().all(|a| akastan_connectors::web::is_public(a.ip()))).then(|| addrs[0])
+}
+
+/// `hôte:port` (crochets IPv6 compris).
+fn host_port(s: &str, default: u16) -> Option<(String, u16)> {
+    let (h, p) = match s.rsplit_once(':') {
+        Some((h, _)) if !h.ends_with(']') && h.contains(':') => (s, None), // IPv6 nue
+        Some((h, p)) => (h, Some(p)),
+        None => (s, None),
+    };
+    let port = match p {
+        Some(p) => p.parse().ok()?,
+        None => default,
+    };
+    (!h.is_empty()).then(|| (h.to_string(), port))
+}
+
+/// Refus du relais (réseau local, Mac lui-même, adresse illisible).
+async fn refuse(sock: &mut tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    tracing::warn!("navigateur du noyau : connexion vers le réseau local refusée");
+    sock.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await
+}
+
+/// Une connexion du navigateur : `CONNECT hôte:port` (HTTPS, WebSocket) ou requête HTTP en clair à adresse
+/// complète.
+async fn relay(mut sock: tokio::net::TcpStream) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut head = Vec::with_capacity(1024);
+    let mut buf = [0u8; 2048];
+    let end = loop {
+        let n = sock.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        head.extend_from_slice(&buf[..n]);
+        if let Some(i) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        if head.len() > 32 * 1024 {
+            return Ok(());
+        }
+    };
+    let text = String::from_utf8_lossy(&head[..end]).to_string();
+    let mut first = text.lines().next().unwrap_or_default().split_whitespace();
+    let (method, target, version) = (first.next().unwrap_or_default(), first.next().unwrap_or_default(), first.next().unwrap_or("HTTP/1.1"));
+
+    if method.eq_ignore_ascii_case("CONNECT") {
+        let Some((host, port)) = host_port(target, 443) else { return refuse(&mut sock).await };
+        let Some(addr) = public_addr(&host, port).await else { return refuse(&mut sock).await };
+        let mut up = tokio::net::TcpStream::connect(addr).await?;
+        sock.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+        up.write_all(&head[end..]).await?;
+        tokio::io::copy_bidirectional(&mut sock, &mut up).await?;
+        return Ok(());
+    }
+    // HTTP en clair : adresse complète, réécrite en chemin seul pour le site
+    let Ok(url) = reqwest::Url::parse(target) else { return refuse(&mut sock).await };
+    if url.scheme() != "http" {
+        return refuse(&mut sock).await;
+    }
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else { return refuse(&mut sock).await };
+    let Some(addr) = public_addr(host, port).await else { return refuse(&mut sock).await };
+    let mut up = tokio::net::TcpStream::connect(addr).await?;
+    let path = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_string(),
+    };
+    let mut out = format!("{method} {path} {version}\r\n");
+    for line in text.lines().skip(1).filter(|l| !l.is_empty()) {
+        let name = line.split(':').next().unwrap_or_default().trim().to_ascii_lowercase();
+        if !matches!(name.as_str(), "proxy-connection" | "proxy-authorization" | "connection" | "keep-alive") {
+            out.push_str(line);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("Connection: close\r\n\r\n");
+    up.write_all(out.as_bytes()).await?;
+    up.write_all(&head[end..]).await?;
+    tokio::io::copy_bidirectional(&mut sock, &mut up).await?;
+    Ok(())
+}
+
 
 /// Intercepte chaque requête de la page : poursuivie si l'adresse est publique, refusée sinon.
 async fn guard_network(page: Page) -> Result<tokio::task::JoinHandle<()>, String> {
@@ -167,19 +317,48 @@ impl CoreBrowser {
         }
         if g.is_none() {
             let exe = self.executable().await?;
-            let mut cfg = BrowserConfig::builder().chrome_executable(exe).window_size(1280, 900).request_timeout(Duration::from_secs(30)).arg("--lang=fr-FR");
+            let mut cfg = BrowserConfig::builder().chrome_executable(exe).window_size(1280, 900).request_timeout(Duration::from_secs(30)).arg(("lang", "fr-FR"));
             if cfg!(target_os = "linux") {
                 // service systemd (NoNewPrivileges) : pas de bac à sable setuid de Chromium
-                cfg = cfg.no_sandbox().arg("--disable-dev-shm-usage");
+                cfg = cfg.no_sandbox().arg("disable-dev-shm-usage");
             }
             // profil gardé dans le dossier du profil (/var/lib/akastand/navigateur/profil sur un serveur) : les sessions
             // des sites tiennent après un redémarrage, et chaque membre a le sien
             cfg = cfg.user_data_dir(self.dir.join("profil"));
-            let cfg = cfg.build()?;
-            let (browser, mut handler) = Browser::launch(cfg).await.map_err(|e| format!("lancement du navigateur : {e}"))?;
+            // tout le trafic passe par le relais de sortie, le Mac lui-même compris (`<-loopback>` : Chromium
+            // contournerait sinon le relais pour localhost) ; un onglet ouvert par un site n'y échappe pas
+            let (relay_port, relay) = egress_relay().await?;
+            // (chromiumoxide ajoute lui-même les « -- » devant chaque option)
+            cfg = cfg.arg(format!("proxy-server=http://127.0.0.1:{relay_port}")).arg(("proxy-bypass-list", "<-loopback>")).arg("block-new-web-contents");
+            let cfg = match cfg.build() {
+                Ok(c) => c,
+                Err(e) => {
+                    relay.abort();
+                    return Err(e);
+                }
+            };
+            let (browser, mut handler) = match Browser::launch(cfg).await {
+                Ok(b) => b,
+                Err(e) => {
+                    relay.abort();
+                    return Err(format!("lancement du navigateur : {e}"));
+                }
+            };
             let handler = tokio::spawn(async move { while handler.next().await.is_some() {} });
             let page = browser.new_page("about:blank").await.map_err(|e| e.to_string())?;
-            let guard = match guard_network(page.clone()).await {
+            let guarded = async {
+                page.evaluate_on_new_document(SAME_TAB).await.map_err(|e| format!("garde des onglets : {e}"))?;
+                let popups = close_popups(&browser, page.clone()).await?;
+
+                match guard_network(page.clone()).await {
+                    Ok(g) => Ok((g, popups)),
+                    Err(e) => {
+                        popups.abort();
+                        Err(e)
+                    }
+                }
+            };
+            let (guard, popups) = match guarded.await {
                 Ok(g) => g,
                 Err(e) => {
                     // sans garde, pas de navigateur
@@ -190,7 +369,7 @@ impl CoreBrowser {
                 }
             };
             tracing::info!("navigateur du noyau lancé");
-            *g = Some(Live { browser, page, handler, guard, nodes: HashMap::new() });
+            *g = Some(Live { browser, page, handler, guard, popups, relay, nodes: HashMap::new() });
         }
         Ok(tokio::sync::MutexGuard::map(g, |o| o.as_mut().expect("lancé ci-dessus")))
     }
@@ -202,6 +381,8 @@ impl CoreBrowser {
         let _ = l.browser.kill().await;
         l.handler.abort();
         l.guard.abort();
+        l.popups.abort();
+        l.relay.abort();
         LABELS.lock().unwrap().clear();
         let _ = self.hud.send(HudCommand::Remove("navigateur".into()));
         tracing::info!("navigateur du noyau arrêté");
@@ -407,6 +588,113 @@ pub fn actions(b: Arc<CoreBrowser>) -> Vec<ActionSpec> {
         .autonomous()
         .taint_safe(),
     ]
+}
+
+#[cfg(test)]
+mod popup_tests {
+    use chromiumoxide::cdp::browser_protocol::target::{TargetId, TargetInfo};
+
+    fn info(id: &str, kind: &str) -> TargetInfo {
+        serde_json::from_value(serde_json::json!({"targetId": id, "type": kind, "title": "", "url": "", "attached": false, "canAccessOpener": false})).unwrap()
+    }
+
+    /// Tout onglet ou fenêtre autre que celui d'Alfred est fermé ; les services internes restent.
+    #[test]
+    fn only_our_tab_survives() {
+        let ours = TargetId::from("A".to_string());
+        assert!(!super::stray(&info("A", "page"), &ours));
+        assert!(super::stray(&info("B", "page"), &ours));
+        assert!(super::stray(&info("C", "tab"), &ours));
+        assert!(!super::stray(&info("D", "service_worker"), &ours));
+        assert!(!super::stray(&info("E", "browser"), &ours));
+    }
+
+    /// Vrai Chromium et Internet : une page publique s'ouvre toujours à travers le relais (HTTPS et HTTP).
+    /// `cargo test -p akastand -- --ignored public_pages_still_open`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn public_pages_still_open() {
+        let dir = std::env::temp_dir().join(format!("akastan-nav-pub-{}", std::process::id()));
+        let (hud, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let b = super::CoreBrowser::new(dir.clone(), akastan_core::secrets::Vault::in_memory(), hud);
+        let https = b.open("https://example.com/").await;
+        let http = b.open("http://example.com/").await;
+        b.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+        for r in [https, http] {
+            let v = r.unwrap();
+            assert!(v["site"] == "example.com" && v["page"].as_str().is_some_and(|p| p.len() > 100), "{v}");
+        }
+    }
+
+    /// Relais de sortie : le réseau local et le Mac lui-même sont refusés, en HTTPS (CONNECT) comme en clair,
+    /// adresses IP ou noms.
+    #[tokio::test]
+    async fn relay_refuses_local_destinations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (port, task) = super::egress_relay().await.unwrap();
+        for req in [
+            "CONNECT 127.0.0.1:47470 HTTP/1.1\r\nHost: 127.0.0.1:47470\r\n\r\n",
+            "CONNECT localhost:11434 HTTP/1.1\r\n\r\n",
+            "CONNECT [::1]:22 HTTP/1.1\r\n\r\n",
+            "GET http://192.168.1.1/admin HTTP/1.1\r\nHost: 192.168.1.1\r\n\r\n",
+            "GET http://10.0.0.5:8080/ HTTP/1.1\r\n\r\n",
+            "GET file:///etc/passwd HTTP/1.1\r\n\r\n",
+        ] {
+            let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).await.unwrap();
+            assert!(out.starts_with("HTTP/1.1 403"), "{req:?} → {out:?}");
+        }
+        task.abort();
+        assert_eq!(super::host_port("[::1]:22", 443), Some(("[::1]".into(), 22)));
+        assert_eq!(super::host_port("exemple.fr", 443), Some(("exemple.fr".into(), 443)));
+        assert_eq!(super::host_port("exemple.fr:8443", 443), Some(("exemple.fr".into(), 8443)));
+    }
+
+    /// Vrai Chromium : ni l'onglet d'Alfred, ni une popup, ni un lien « nouvel onglet », ni une popup ouverte
+    /// depuis une iframe vierge ne joignent le réseau local (pas même une connexion). `cargo test -p akastand -- --ignored popups_never_bypass_the_guard`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn popups_never_bypass_the_guard() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://127.0.0.1:{}/secret", listener.local_addr().unwrap().port());
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("akastan-nav-{}", std::process::id()));
+        let (hud, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let b = super::CoreBrowser::new(dir.clone(), akastan_core::secrets::Vault::in_memory(), hud);
+        {
+            let l = b.ensure().await.unwrap();
+            // l'onglet d'Alfred lui-même : refusé
+            l.page.set_content(format!(r#"<img src="{local}?img">"#)).await.unwrap();
+            // contenu posé sans navigation (le script « même onglet » ne s'y applique pas) : popup et lien natifs,
+            // plus le contournement classique par une iframe vierge ; seule la garde des onglets les arrête
+            let html = format!(
+                r#"<a id="l" href="{local}?lien" target="_blank">x</a><script>
+                window.open("{local}?popup");
+                const f = document.createElement("iframe"); document.body.appendChild(f); f.contentWindow.open("{local}?iframe");
+                setTimeout(() => document.getElementById("l").click(), 100);
+                </script>"#
+            );
+            l.page.set_content(html).await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let mut urls = Vec::new();
+        for p in b.live.lock().await.as_ref().unwrap().browser.pages().await.unwrap() {
+            urls.push(p.url().await.ok().flatten().unwrap_or_default());
+        }
+        b.close().await;
+        let _ = std::fs::remove_dir_all(dir);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "aucune requête vers le réseau local");
+        assert!(!urls.iter().any(|u| u.contains("127.0.0.1")), "aucun onglet ouvert vers le réseau local : {urls:?}");
+    }
 }
 
 #[cfg(test)]

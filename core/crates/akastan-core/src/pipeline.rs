@@ -85,18 +85,67 @@ pub struct Pipeline {
     met: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Contacts clés, déduits du comportement de Monsieur (voir [`crate::people`]).
     keys: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Événements que le Vigile n'a pas pu juger (modèle local absent) : rejugés par [`Pipeline::retry_unjudged`],
+    /// avec l'heure du premier essai. Ils restent « non vus » en base : un redémarrage les reprend au relevé.
+    unjudged: std::sync::Mutex<Vec<(Event, DateTime<Utc>)>>,
+    /// Au-delà, un événement toujours pas jugé est classé PASSIF (repli), pour ne pas attendre indéfiniment.
+    retry_for: chrono::Duration,
 }
+
+/// Durée pendant laquelle un événement non jugé attend le retour du Vigile.
+pub const RETRY_FOR_HOURS: i64 = 6;
 
 pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
     pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, settings: Arc<tokio::sync::RwLock<crate::settings::Settings>>) -> Self {
-        Self { db, memory, vigile, escalation, presence, settings, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default(), keys: Default::default() }
+        Self { db, memory, vigile, escalation, presence, settings, wake: None, unjudged: Default::default(), retry_for: chrono::Duration::hours(RETRY_FOR_HOURS), busy: Busy::default(), held: Default::default(), met: Default::default(), keys: Default::default() }
     }
 
     pub fn with_wake(mut self, wake: Wake) -> Self {
         self.wake = Some(wake);
         self
+    }
+
+    #[cfg(test)]
+    fn with_retry_for(mut self, d: chrono::Duration) -> Self {
+        self.retry_for = d;
+        self
+    }
+
+    /// Événements en attente du Vigile.
+    pub fn unjudged(&self) -> usize {
+        self.unjudged.lock().unwrap().len()
+    }
+
+    /// Rejuge les événements que le Vigile n'a pas pu juger (appelé régulièrement par le moteur ; rien à faire,
+    /// et aucun réveil du modèle, si la file est vide).
+    pub async fn retry_unjudged(&self) -> Result<Vec<Alert>> {
+        let events: Vec<Event> = self.unjudged.lock().unwrap().iter().map(|(e, _)| e.clone()).collect();
+        if events.is_empty() {
+            return Ok(vec![]);
+        }
+        tracing::info!(nombre = events.len(), "Vigile : nouvel essai des événements non jugés");
+        self.ingest(events).await
+    }
+
+    /// Sépare les événements jugés (ou en repli après `retry_for`) de ceux à remettre en attente ; rend aussi
+    /// les empreintes à « dé-voir ».
+    fn hold_unjudged(&self, judged: Vec<Event>, decisions: &std::collections::HashMap<String, crate::vigile::Decision>, now: DateTime<Utc>) -> (Vec<Event>, Vec<String>) {
+        let mut waiting = self.unjudged.lock().unwrap();
+        let (mut keep, mut again) = (Vec::new(), Vec::new());
+        for e in judged {
+            let fp = e.fingerprint();
+            let first = waiting.iter().position(|(w, _)| w.fingerprint() == fp).map(|i| waiting.remove(i).1).unwrap_or(now);
+            if decisions.get(&fp).is_none_or(|d| d.fallback) && now - first < self.retry_for {
+                again.push(fp);
+                waiting.push((e, first));
+            } else {
+                keep.push(e);
+            }
+        }
+        waiting.truncate(500);
+        (keep, again)
     }
 
     /// Traite un lot d'événements ; renvoie les alertes diffusées.
@@ -184,6 +233,13 @@ impl Pipeline {
             let rules = self.memory.rules().await.unwrap_or_default();
             self.vigile.decide(&judged, &self.memory.context(20).await?, &rules).await
         };
+        // non jugés (Vigile absent) : remis en attente au lieu d'être classés PASSIF pour toujours ; repli
+        // seulement après `retry_for`
+        let (judged, again) = self.hold_unjudged(judged, &decisions, now);
+        if !again.is_empty() {
+            tracing::info!(nombre = again.len(), "Vigile indisponible : événements remis en attente");
+            self.memory.unsee(again).await?;
+        }
         let mut out = Vec::new();
         for e in forced.iter().chain(judged.iter()) {
             let (level, reason) = match &e.forced {
@@ -456,6 +512,7 @@ mod tests {
             w.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Box::pin(async { true })
         }));
+        let p = p.with_retry_for(chrono::Duration::zero()); // Vigile hors ligne : repli tout de suite
         let ev = || Event::new("calendar", "agenda", "rdv-1", "Dentiste");
         p.ingest(vec![ev()]).await.unwrap();
         assert_eq!(woken.load(std::sync::atomic::Ordering::Relaxed), 1);
@@ -531,8 +588,28 @@ mod tests {
         assert_eq!(p.quiet_hours(Level::Urgent, noon_call).await, Level::Urgent);
         let noon = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
         assert_eq!(p.quiet_hours(Level::Briefing, noon).await, Level::Briefing);
-        // Vigile hors ligne : PASSIF, jamais de dérangement
+        // Vigile hors ligne au-delà du délai d'attente : PASSIF, jamais de dérangement
+        let p = p.with_retry_for(chrono::Duration::zero());
         let out = p.ingest(vec![Event::new("gmail", "mail", "x", "Bonjour")]).await.unwrap();
         assert_eq!(out[0].level, Level::Passive);
+    }
+
+    /// Vigile absent : le mail n'est ni classé PASSIF ni marqué vu ; il attend, et un relevé suivant le reprend.
+    #[tokio::test]
+    async fn unjudged_events_wait_for_the_vigile() {
+        let (p, _) = pipeline(true, (0, 0));
+        let mail = || Event::new("gmail", "mail", "m-1", "Urgent : signature du bail avant midi");
+        assert!(p.ingest(vec![mail()]).await.unwrap().is_empty(), "rien de diffusé tant qu'il n'est pas jugé");
+        assert_eq!(p.unjudged(), 1);
+        // pas marqué vu : le même mail revient au relevé suivant (redémarrage compris), sans doublon en attente
+        assert_eq!(p.memory.filter_new(vec![mail()]).await.unwrap().len(), 1);
+        p.memory.unsee(vec![mail().fingerprint()]).await.unwrap();
+        assert!(p.retry_unjudged().await.unwrap().is_empty());
+        assert_eq!(p.unjudged(), 1);
+        // au-delà du délai : repli PASSIF, la file se vide
+        let p = p.with_retry_for(chrono::Duration::zero());
+        let out = p.retry_unjudged().await.unwrap();
+        assert_eq!((out.len(), out[0].level, p.unjudged()), (1, Level::Passive, 0));
+        assert!(p.memory.filter_new(vec![mail()]).await.unwrap().is_empty(), "jugé (repli) : vu pour de bon");
     }
 }

@@ -53,6 +53,26 @@ fn pick<'a>(list: &[&'a str]) -> &'a str {
     list[b[0] as usize % list.len()]
 }
 
+/// Tâche arrêtée quand la garde disparaît (toute sortie de [`run`], erreurs comprises).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Alertes arrivées pendant l'appel, dites à Monsieur (déjà identifié) entre deux échanges.
+fn waiting_note(alerts: &[Alert]) -> String {
+    let list: Vec<String> = alerts.iter().map(|a| format!("« {} » ({}) : {}", a.title, a.reason, a.body.chars().take(600).collect::<String>())).collect();
+    format!("[Consigne d'Akastan] Pendant l'appel, {} nouvelle(s) alerte(s) : {}. Annonce-les brièvement à Monsieur, l'essentiel d'abord, puis demande-lui ce qu'il souhaite faire.", alerts.len(), list.join(" ; "))
+}
+
+#[cfg(test)]
+pub(crate) fn waiting_note_for_test(alerts: &[Alert]) -> String {
+    waiting_note(alerts)
+}
+
 pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Result<()> {
     let s = phone.settings().read().await.clone();
     let key = phone.vault().get(names::ELEVENLABS_API_KEY).ok_or_else(|| anyhow::anyhow!("clé ElevenLabs manquante"))?;
@@ -75,7 +95,7 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
     let engine = phone.engine().ok_or_else(|| anyhow::anyhow!("moteur indisponible"))?;
     // le cerveau s'ouvre pendant que ça sonne (claude met 1 à 5 s à démarrer)
     let opener = engine.opener(true, greeting.clone());
-    let brain = tokio::spawn(async move { opener().await });
+    let mut brain = AbortOnDrop(tokio::spawn(async move { opener().await }));
 
     let mut call = None;
     for line in &lines {
@@ -90,12 +110,13 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
         }
     }
     let Some(call) = call else {
-        brain.abort();
         return Ok(()); // personne : l'alerte reste dans le fil, rappel selon l'anti-spam
     };
     let cancel = CancellationToken::new();
+    // tâches audio de l'appel : arrêtées à toute sortie de la fonction (raccroché, erreur, phrase refusée…)
+    let _media = cancel.clone().drop_guard();
     let (out, mut audio) = media::start(&call.rtp, &call.answer, call.offer.local_key.as_ref(), s.voice.gain, cancel.clone())?;
-    let (session, tools) = match brain.await {
+    let (session, tools) = match (&mut brain.0).await {
         Ok(Ok(b)) => b,
         other => {
             // cerveau indisponible : Monsieur est prévenu quand même, sans détail
@@ -190,7 +211,8 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
     });
     turn(&tts, &out, None, true, session.as_mut(), &format!("[Consigne d'Akastan] {details}"), &mut seg, &mut audio).await;
     let _ = mem.ack(&alert.topic).await; // Monsieur est au courant : pas de relance, sauf aggravation
-    let mut scribe = scribe_open.await.ok().flatten();
+    let mut scribe_open = AbortOnDrop(scribe_open);
+    let mut scribe = (&mut scribe_open.0).await.ok().flatten();
     seg.set_patience(akastan_voice::home::PATIENCE); // Monsieur identifié : on le laisse hésiter
     let mut last_voice = Instant::now();
     loop {
@@ -203,6 +225,16 @@ pub async fn run(phone: &Phone, lines: Vec<Line>, alert: Alert) -> anyhow::Resul
             _ = tokio::time::sleep(Duration::from_millis(500)) => Some(vec![]),
         };
         let Some(block) = block else { break };
+        // alertes gardées pendant l'appel : dites tout de suite, Monsieur est déjà identifié
+        let extra = phone.take_waiting();
+        if !extra.is_empty() {
+            for a in &extra {
+                let _ = mem.ack(&a.topic).await;
+            }
+            turn(&tts, &out, None, true, session.as_mut(), &waiting_note(&extra), &mut seg, &mut audio).await;
+            last_voice = Instant::now();
+            continue;
+        }
         let state = seg.push(&block);
         // Scribe reçoit la parole au fil de l'eau (rien entre les phrases)
         if let Some(sc) = scribe.as_mut() {
@@ -274,5 +306,29 @@ async fn say(tts: &ElevenLabs, out: &dyn AudioOut, text: &str, cancel: &Cancella
     }
     while out.pending_secs() > 0.05 {
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    /// Toute sortie de `run` (retour anticipé, erreur `?`) arrête les tâches audio et le cerveau en ouverture.
+    #[tokio::test]
+    async fn early_exit_stops_audio_and_brain() {
+        let cancel = CancellationToken::new();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let brain = tokio::spawn(async move {
+            let _tx = tx; // fermé quand la tâche est arrêtée
+            std::future::pending::<()>().await
+        });
+        let early_exit = || -> anyhow::Result<()> {
+            let _media = cancel.clone().drop_guard();
+            let _brain = AbortOnDrop(brain);
+            anyhow::bail!("modèle de voix introuvable")
+        };
+        assert!(early_exit().is_err());
+        assert!(cancel.is_cancelled(), "tâches audio arrêtées");
+        assert!(rx.await.is_err(), "ouverture du cerveau arrêtée");
     }
 }

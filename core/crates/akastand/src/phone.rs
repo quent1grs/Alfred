@@ -19,14 +19,29 @@ pub struct Phone {
     vault: Vault,
     db: Db,
     busy: Mutex<()>,
+    /// Alertes arrivées pendant un appel : dites dans l'appel en cours si Monsieur est identifié, sinon
+    /// restituées par un nouvel appel (ou à la maison) quand il se termine.
+    waiting: std::sync::Mutex<Vec<Alert>>,
     engine: std::sync::OnceLock<std::sync::Weak<Engine>>,
     /// Réveille les boucles du briefing et du débrief quand une heure change.
     pub schedule_changed: tokio::sync::Notify,
 }
 
+/// Plusieurs alertes gardées : une seule, pour un seul appel (le titre public reste sans détail personnel).
+fn merge(mut alerts: Vec<Alert>) -> Alert {
+    if alerts.len() == 1 {
+        return alerts.remove(0);
+    }
+    let body = alerts.iter().map(|a| format!("{} : {}", a.title, a.body.chars().take(600).collect::<String>())).collect::<Vec<_>>().join("\n");
+    let mut m = Alert::new(format!("attente:{}", alerts[0].topic), akastan_core::domain::Level::Urgent, "attente", format!("{} alertes", alerts.len()), body);
+    m.public_title = Some(format!("{} alertes", alerts.len()));
+    m.reason = alerts.iter().map(|a| a.reason.as_str()).filter(|r| !r.is_empty()).collect::<Vec<_>>().join(" ; ");
+    m
+}
+
 impl Phone {
     pub fn new(settings: Arc<RwLock<Settings>>, vault: Vault, db: Db) -> Self {
-        Self { settings, vault, db, busy: Mutex::new(()), engine: std::sync::OnceLock::new(), schedule_changed: tokio::sync::Notify::new() }
+        Self { settings, vault, db, busy: Mutex::new(()), waiting: Default::default(), engine: std::sync::OnceLock::new(), schedule_changed: tokio::sync::Notify::new() }
     }
 
     /// Lignes configurées, dans l'ordre d'essai.
@@ -50,20 +65,59 @@ impl Phone {
     /// Comme `alert`, en limitant éventuellement à une ligne (`linphone` ou `ovh`) : appel de test.
     pub async fn alert_on(&self, alert: Alert, only: Option<&str>) {
         let Ok(_g) = self.busy.try_lock() else {
-            tracing::info!("appel déjà en cours : alerte gardée pour la suite");
+            self.hold(alert);
             return;
         };
-        let mut lines = self.lines().await;
-        if let Some(name) = only {
-            lines.retain(|l| l.name == name);
+        let mut alert = alert;
+        // un appel, puis au plus deux pour les alertes arrivées entre-temps et pas encore dites
+        for _ in 0..3 {
+            let mut lines = self.lines().await;
+            if let Some(name) = only {
+                lines.retain(|l| l.name == name);
+            }
+            if lines.is_empty() {
+                tracing::warn!("aucune ligne téléphonique configurée (Réglages > Téléphone)");
+                return;
+            }
+            if let Err(e) = crate::call::run(self, lines, alert).await {
+                tracing::warn!(erreur = %e, "appel");
+            }
+            let left = self.take_waiting();
+            if left.is_empty() {
+                return;
+            }
+            // Monsieur rentré entre-temps : les alertes repassent par le pipeline (HUD, voix à la maison)
+            if let Some(e) = self.engine().filter(|e| e.presence.is_home()) {
+                for a in left {
+                    let _ = e.pipeline.emit(a, None).await;
+                }
+                return;
+            }
+            tracing::info!(nombre = left.len(), "alertes arrivées pendant l'appel : nouvel appel");
+            alert = merge(left);
         }
-        if lines.is_empty() {
-            tracing::warn!("aucune ligne téléphonique configurée (Réglages > Téléphone)");
-            return;
+    }
+
+    /// Alerte arrivée pendant un appel : gardée (une par sujet, les dix dernières).
+    fn hold(&self, alert: Alert) {
+        let mut w = self.waiting.lock().unwrap();
+        w.retain(|a| a.topic != alert.topic);
+        w.push(alert);
+        let n = w.len();
+        if n > 10 {
+            w.drain(..n - 10);
         }
-        if let Err(e) = crate::call::run(self, lines, alert).await {
-            tracing::warn!(erreur = %e, "appel");
-        }
+        tracing::info!(attente = w.len(), "appel déjà en cours : alerte gardée pour la suite");
+    }
+
+    /// Alertes gardées pendant l'appel (la file est vidée).
+    pub fn take_waiting(&self) -> Vec<Alert> {
+        std::mem::take(&mut *self.waiting.lock().unwrap())
+    }
+
+    #[cfg(test)]
+    fn waiting_len(&self) -> usize {
+        self.waiting.lock().unwrap().len()
     }
 
     pub fn set_engine(&self, e: &Arc<Engine>) {
@@ -254,5 +308,34 @@ mod tests {
         assert_eq!(super::normalize_hhmm("7h"), "07:00");
         assert_eq!(super::normalize_hhmm("7"), "07:00");
         assert_eq!(super::normalize_hhmm(" "), "");
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use akastan_core::domain::Level;
+
+    /// Alerte arrivée pendant un appel : gardée (plus perdue), une par sujet, puis restituée en une seule.
+    #[tokio::test]
+    async fn alerts_during_a_call_are_kept_then_merged() {
+        let p = Phone::new(Arc::new(RwLock::new(Settings::default())), Vault::in_memory(), Db::memory().unwrap());
+        let _call = p.busy.lock().await; // un appel est en cours
+        p.alert_on(Alert::new("banque", Level::Urgent, "bank", "Découvert", "-120 €"), None).await;
+        p.alert_on(Alert::new("mail:1", Level::Urgent, "gmail", "Bail à signer", "avant midi"), None).await;
+        p.alert_on(Alert::new("banque", Level::Urgent, "bank", "Découvert", "-180 €"), None).await;
+        assert_eq!(p.waiting_len(), 2, "une par sujet");
+        let m = merge(p.take_waiting());
+        assert_eq!(p.waiting_len(), 0);
+        assert_eq!(m.public(), "2 alertes");
+        assert!(m.body.contains("-180 €") && m.body.contains("Bail à signer") && !m.body.contains("-120 €"), "{}", m.body);
+        let one = merge(vec![Alert::new("x", Level::Urgent, "gmail", "Seule", "")]);
+        assert_eq!(one.title, "Seule");
+    }
+
+    #[test]
+    fn waiting_alerts_are_told_in_the_call() {
+        let note = crate::call::waiting_note_for_test(&[Alert::new("m", Level::Urgent, "gmail", "Bail à signer", "avant midi")]);
+        assert!(note.contains("1 nouvelle(s) alerte(s)") && note.contains("Bail à signer"));
     }
 }

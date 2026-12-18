@@ -306,7 +306,8 @@ impl Link {
 
     async fn send(&self, text: &str) -> Result<(), String> {
         let cmd = akastan_core::system::SystemCommand::Message { to: self.who.clone(), body: format!("{MARK}{text}"), sms: self.sms };
-        tokio::task::spawn_blocking(move || akastan_core::system::execute(&cmd)).await.map_err(|e| e.to_string())?
+        // envoi mené jusqu'au bout : l'erreur réelle de Messages remonte
+        tokio::task::spawn_blocking(move || akastan_core::system::execute_checked(&cmd)).await.map_err(|e| e.to_string())?
     }
 }
 

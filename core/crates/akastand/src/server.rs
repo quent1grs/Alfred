@@ -306,7 +306,7 @@ impl Core {
                         crate::learn::received(steps.into_iter().filter(|s| !l.excluded(s["app"].as_str().unwrap_or_default())).collect());
                     });
                 }
-                ToCore::Acted { id, result } => crate::screen::screen_reply(id, result),
+                ToCore::Acted { id, result } | ToCore::SystemDone { id, result } => crate::screen::screen_reply(id, result),
                 ToCore::Request { id, req } => {
                     let (me, hub, device, tx, conn) = (self.clone(), hub.clone(), device.clone(), tx.clone(), conn.clone());
                     tokio::spawn(async move {

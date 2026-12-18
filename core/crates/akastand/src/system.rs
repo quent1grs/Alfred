@@ -52,6 +52,18 @@ async fn resolve_number(p: &Value) -> Result<Result<(String, String), Value>, Er
     }
 }
 
+/// Geste exécuté sur l'appareil où se trouve Monsieur, dont on attend le résultat réel (`secs` au plus) : Alfred
+/// ne dit jamais « envoyé » sur la foi d'un simple envoi de commande.
+async fn on_device(cmd: SystemCommand, secs: u64) -> Result<(), Error> {
+    crate::screen::ask_device(move |id| akastan_link::proto::ToClient::System { id, cmd }, secs).await.map(drop).map_err(|e| {
+        Error::Other(match e.as_str() {
+            "aucun appareil relié" => "aucun Mac relié : rien n'est parti".to_string(),
+            "l'appareil n'a pas répondu" => "le Mac n'a pas confirmé : vérifiez avant de considérer que c'est fait".to_string(),
+            _ => e,
+        })
+    })
+}
+
 /// Le contact est-il dans la liste « toujours en SMS » (nom ou numéro) ?
 async fn sms_listed(settings: &Settings, name: &str, number: &str) -> bool {
     let list = settings.read().await.messages.sms_contacts.clone();
@@ -71,7 +83,7 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
     let send = |h: &UnboundedSender<HudCommand>, c: SystemCommand| {
         let _ = h.send(HudCommand::System(c));
     };
-    let (h1, h2, h3, h4, h5, h6, h7) = (hud.clone(), hud.clone(), hud.clone(), hud.clone(), hud.clone(), hud.clone(), hud.clone());
+    let (h3, h5, h6, h7) = (hud.clone(), hud.clone(), hud.clone(), hud.clone());
     vec![
         ActionSpec::new(
             "contacts.chercher",
@@ -90,7 +102,6 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                 "facon": {"type": "string", "enum": ["telephone", "facetime_audio", "facetime_video"], "description": "telephone (défaut)"}
             }}),
             move |p: Value| {
-                let h = h1.clone();
                 async move {
                     let (number, name) = match resolve_number(&p).await? {
                         Ok(x) => x,
@@ -101,7 +112,7 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                         Some("facetime_video") => CallVia::FacetimeVideo,
                         _ => CallVia::Phone,
                     };
-                    send(&h, SystemCommand::Call { number: number.clone(), via });
+                    on_device(SystemCommand::Call { number: number.clone(), via }, 20).await?;
                     Ok(json!({"ok": true, "appel": name, "numero": number, "a_dire": "Le Mac compose : macOS peut demander à Monsieur de confirmer d'un clic. Dis-le brièvement, puis termine la conversation pour libérer le micro."}))
                 }
             },
@@ -116,7 +127,7 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                 "texte": {"type": "string", "description": "le message exact, tel que Monsieur l'a voulu"}
             }}),
             move |p: Value| {
-                let (h, st) = (h2.clone(), st_msg.clone());
+                let st = st_msg.clone();
                 async move {
                     let (to, name) = match p["numero"].as_str().filter(|n| n.contains('@')) {
                         Some(mail) => (system::recipient(mail).map_err(Error::InvalidParams)?, p["qui"].as_str().unwrap_or(mail).to_string()),
@@ -128,7 +139,7 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                     // SMS demandé, ou contact connu pour ne pas avoir d'iPhone (liste des réglages)
                     let listed = sms_listed(&st, &name, &to).await;
                     let sms = p["sms"].as_bool().unwrap_or(false) || listed;
-                    send(&h, SystemCommand::Message { to, body: p["texte"].as_str().unwrap_or_default().to_string(), sms });
+                    on_device(SystemCommand::Message { to, body: p["texte"].as_str().unwrap_or_default().to_string(), sms }, 40).await?;
                     Ok(json!({"ok": true, "envoye_a": name, "par": if sms { "SMS" } else { "iMessage" }}))
                 }
             },
@@ -194,14 +205,13 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
             "Lancer un Raccourci d'Apple de Monsieur par son nom exact (vois raccourcis__lister) : « lance mon raccourci Bonne nuit », « allume le salon » s'il existe un raccourci pour ça.",
             json!({"type": "object", "required": ["nom"], "properties": {"nom": {"type": "string"}}}),
             move |p: Value| {
-                let h = h4.clone();
                 async move {
                     let name = system::plain_name(p["nom"].as_str().unwrap_or_default()).map_err(Error::InvalidParams)?;
                     let list = tokio::task::spawn_blocking(system::shortcuts).await.map_err(|e| Error::Other(e.to_string()))?.map_err(Error::Other)?;
                     let Some(real) = list.iter().find(|s| s.eq_ignore_ascii_case(&name)).cloned() else {
                         return Err(Error::Other(format!("aucun raccourci « {name} » : vois raccourcis__lister")));
                     };
-                    send(&h, SystemCommand::Shortcut { name: real.clone() });
+                    on_device(SystemCommand::Shortcut { name: real.clone() }, 70).await?;
                     Ok(json!({"ok": true, "lance": real}))
                 }
             },
@@ -266,4 +276,43 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
         )
         .autonomous(),
     ]
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    /// Le message n'est dit « envoyé » que sur la confirmation réelle du Mac : refus de Messages et absence de Mac
+    /// remontent en erreur.
+    #[tokio::test]
+    async fn message_waits_for_the_real_outcome() {
+        let (hud, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let settings: Settings = Default::default();
+        let path = std::env::temp_dir().join(format!("akastan-sys-{}.toml", std::process::id()));
+        let send = actions(&hud, &settings, &path).into_iter().find(|a| a.name == "message.envoyer").unwrap().handler;
+        let params = json!({"numero": "06 12 34 56 78", "texte": "J'arrive dans dix minutes"});
+        // aucun Mac relié : rien n'est dit parti
+        let e = send(params.clone()).await.unwrap_err().to_string();
+        assert!(e.contains("aucun Mac relié"), "{e}");
+        // le Mac répond : erreur réelle de Messages, puis succès
+        for (reply, ok) in [(Err("Messages a refusé : compte iMessage absent".to_string()), false), (Ok(json!({"ok": true})), true)] {
+            let r = std::sync::Arc::new(std::sync::Mutex::new(Some(reply)));
+            let id = crate::screen::set_asker(
+                "test-systeme",
+                std::sync::Arc::new(move |msg| {
+                    if let akastan_link::proto::ToClient::System { id, cmd: SystemCommand::Message { body, .. } } = msg {
+                        assert_eq!(body, "J'arrive dans dix minutes");
+                        let reply = r.lock().unwrap().take().unwrap();
+                        tokio::spawn(async move { crate::screen::screen_reply(id, reply) });
+                    }
+                }),
+            );
+            let out = send(params.clone()).await;
+            crate::screen::clear_asker("test-systeme", id);
+            match ok {
+                true => assert_eq!(out.unwrap()["envoye_a"], "0612345678"),
+                false => assert!(out.unwrap_err().to_string().contains("compte iMessage absent")),
+            }
+        }
+    }
 }

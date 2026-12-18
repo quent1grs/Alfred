@@ -57,6 +57,8 @@ pub enum ToCore {
     Learned { steps: Vec<serde_json::Value> },
     /// Réponse à [`ToClient::Act`].
     Acted { id: u64, result: Result<serde_json::Value, String> },
+    /// Résultat réel d'un [`ToClient::System`] (message parti, appel lancé, Raccourci exécuté, ou l'erreur).
+    SystemDone { id: u64, result: Result<serde_json::Value, String> },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -220,6 +222,9 @@ pub enum ToClient {
     /// Geste d'Alfred dans une app du Mac (savoir-faire refait) : `geste` = « lire », « cliquer » ou « saisir »,
     /// élément visé par son nom d'accessibilité dans la fenêtre de `app` (amenée au premier plan).
     Act { id: u64, app: String, geste: String, cible: String, texte: String },
+    /// Geste du système dont le noyau attend le résultat ([`ToCore::SystemDone`] de même `id`) : message, appel,
+    /// Raccourci.
+    System { id: u64, cmd: akastan_core::system::SystemCommand },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

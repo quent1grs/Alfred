@@ -179,6 +179,93 @@ pub fn shortcuts() -> Result<Vec<String>, String> {
     Ok(String::from_utf8_lossy(&out.stdout).lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).take(300).collect())
 }
 
+/// Lance `c` et attend sa fin, `secs` au plus : erreur avec le message du programme s'il échoue. Au-delà du
+/// délai, le programme est arrêté et l'erreur le dit.
+pub fn run_checked(c: &mut std::process::Command, secs: u64) -> Result<(), String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let t0 = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            if status.success() {
+                return Ok(());
+            }
+            let mut err = String::new();
+            if let Some(mut e) = child.stderr.take() {
+                let _ = e.read_to_string(&mut err);
+            }
+            let err: String = err.trim().lines().last().unwrap_or_default().chars().take(300).collect();
+            return Err(if err.is_empty() { format!("échec ({status})") } else { err });
+        }
+        if t0.elapsed() > std::time::Duration::from_secs(secs) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("pas de résultat en {secs} s"));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Gestes dont le résultat compte (message, appel, Raccourci) : exécutés **jusqu'au bout**, l'erreur réelle
+/// remonte au noyau. Les autres partent sans attendre ([`execute`]).
+pub fn execute_checked(cmd: &SystemCommand) -> Result<(), String> {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = cmd;
+        Err("gestes du système : sur Mac seulement pour l'instant".into())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        match cmd {
+            SystemCommand::Call { number, via } => run_checked(Command::new("/usr/bin/open").arg(call_url(number, via)?), 15),
+            SystemCommand::Message { to, body, sms } => {
+                let (script, to, body) = message_script(to, body, *sms)?;
+                run_checked(Command::new("/usr/bin/osascript").arg("-e").arg(script).arg("--").arg(&to).arg(&body), 30)
+                    .map_err(|e| if *sms { format!("SMS impossible ({e}) : activez sur l'iPhone Réglages > Apps > Messages > Transfert de SMS pour ce Mac") } else { format!("Messages a refusé : {e}") })
+            }
+            SystemCommand::Shortcut { name } => {
+                let n = plain_name(name)?;
+                if !shortcuts()?.iter().any(|s| s == &n) {
+                    return Err(format!("raccourci introuvable : {n}"));
+                }
+                run_checked(Command::new("/usr/bin/shortcuts").arg("run").arg(n), 60)
+            }
+            other => execute(other),
+        }
+    }
+}
+
+/// Adresse qui compose le numéro (téléphone par l'iPhone, ou FaceTime).
+fn call_url(number: &str, via: &CallVia) -> Result<String, String> {
+    let n = phone_number(number)?;
+    Ok(match via {
+        CallVia::Phone => format!("tel:{n}"),
+        CallVia::FacetimeAudio => format!("facetime-audio:{n}"),
+        CallVia::FacetimeVideo => format!("facetime:{n}"),
+    })
+}
+
+/// Script fixe d'envoi par Messages, destinataire et texte vérifiés (passés par `argv`, jamais dans le script).
+fn message_script(to: &str, body: &str, sms: bool) -> Result<(&'static str, String, String), String> {
+    let to = recipient(to)?;
+    let body: String = body.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect();
+    if body.trim().is_empty() {
+        return Err("message vide".into());
+    }
+    if sms && to.contains('@') {
+        return Err("un SMS part vers un numéro, pas une adresse".into());
+    }
+    // SMS : exige le « Transfert de SMS » activé sur l'iPhone de Monsieur pour ce Mac
+    let script = if sms {
+        "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = SMS\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
+    } else {
+        "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = iMessage\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
+    };
+    Ok((script, to, body))
+}
+
 /// Revérifie puis exécute, sur l'appareil. Erreur lisible si refusé ou impossible.
 pub fn execute(cmd: &SystemCommand) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
@@ -193,30 +280,9 @@ pub fn execute(cmd: &SystemCommand) -> Result<(), String> {
         // AppleScript fixe ; les valeurs arrivent par `argv`, jamais dans le texte du script
         let osa = |script: &str, args: &[&str]| spawn(Command::new("/usr/bin/osascript").arg("-e").arg(script).arg("--").args(args));
         match cmd {
-            SystemCommand::Call { number, via } => {
-                let n = phone_number(number)?;
-                let url = match via {
-                    CallVia::Phone => format!("tel:{n}"),
-                    CallVia::FacetimeAudio => format!("facetime-audio:{n}"),
-                    CallVia::FacetimeVideo => format!("facetime:{n}"),
-                };
-                spawn(Command::new("/usr/bin/open").arg(url))
-            }
+            SystemCommand::Call { number, via } => spawn(Command::new("/usr/bin/open").arg(call_url(number, via)?)),
             SystemCommand::Message { to, body, sms } => {
-                let to = recipient(to)?;
-                let body: String = body.chars().filter(|c| !c.is_control() || *c == '\n').take(2000).collect();
-                if body.trim().is_empty() {
-                    return Err("message vide".into());
-                }
-                if *sms && to.contains('@') {
-                    return Err("un SMS part vers un numéro, pas une adresse".into());
-                }
-                // SMS : exige le « Transfert de SMS » activé sur l'iPhone de Monsieur pour ce Mac
-                let script = if *sms {
-                    "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = SMS\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
-                } else {
-                    "on run argv\n tell application \"Messages\"\n  set s to 1st account whose service type = iMessage\n  send (item 2 of argv) to participant (item 1 of argv) of s\n end tell\nend run"
-                };
+                let (script, to, body) = message_script(to, body, *sms)?;
                 osa(script, &[&to, &body]).map_err(|e| if *sms { format!("SMS impossible ({e}) : activez sur l'iPhone Réglages > Apps > Messages > Transfert de SMS pour ce Mac") } else { e })
             }
             SystemCommand::OpenApp { name } => {
@@ -252,6 +318,20 @@ pub fn execute(cmd: &SystemCommand) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Le résultat réel du programme remonte : succès, échec avec son message, délai dépassé.
+    #[cfg(unix)]
+    #[test]
+    fn checked_runs_report_the_real_outcome() {
+        use std::process::Command;
+        assert!(run_checked(Command::new("/bin/sh").args(["-c", "exit 0"]), 5).is_ok());
+        let e = run_checked(Command::new("/bin/sh").args(["-c", "echo 'execution error: Messages got an error: Can’t get account (-1728)' >&2; exit 1"]), 5).unwrap_err();
+        assert!(e.contains("-1728"), "{e}");
+        let t = std::time::Instant::now();
+        let e = run_checked(Command::new("/bin/sh").args(["-c", "sleep 5"]), 1).unwrap_err();
+        assert!(e.contains("pas de résultat") && t.elapsed() < std::time::Duration::from_secs(3), "{e}");
+        assert!(message_script("06 12 34 56 78", "  ", false).is_err(), "message vide refusé avant tout envoi");
+    }
 
     #[test]
     fn numbers() {

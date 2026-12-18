@@ -14,6 +14,7 @@ pub mod anthropic;
 mod openai;
 pub mod persona;
 pub mod tools;
+mod turns;
 
 use akastan_core::secrets::{Vault, provider_key};
 use akastan_core::settings::{Provider, ProviderKind};

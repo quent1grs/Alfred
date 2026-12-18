@@ -443,6 +443,14 @@ impl Device {
                     let remote = self.remote.clone();
                     tokio::task::spawn_blocking(move || remote.send(ToCore::Acted { id, result: crate::learn::act(&app, &geste, &cible, &texte) }));
                 }
+                Ok(Some(ToClient::System { id, cmd })) => {
+                    // message, appel, Raccourci : exécuté jusqu'au bout, le résultat réel repart au noyau
+                    let remote = self.remote.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result = akastan_core::system::execute_checked(&cmd).map(|()| serde_json::json!({"ok": true}));
+                        remote.send(ToCore::SystemDone { id, result });
+                    });
+                }
                 Ok(Some(ToClient::ReadScreen { id })) => {
                     // lecture complète (texte du PDF compris), à la demande d'Alfred
                     let remote = self.remote.clone();
