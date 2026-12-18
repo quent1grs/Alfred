@@ -3,62 +3,151 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn connectors(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn connectors(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         if self.medic.is_none() {
             self.fetch(Request::Medic);
         }
-        let mut cards = Vec::new();
-        // Internet, cartes et PetKit servent tout le serveur : réglés par l'administrateur
-        let admin = self.admin;
-        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| admin || !matches!(s.0, "internet" | "cartes" | "petkit")) {
-            let st = self.service_state(medic, self.service_configured(id));
-            let info = self.service_info(id);
-            cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
+        if self.caps.is_none() {
+            self.fetch(Request::Capabilities);
         }
-        let mut out = vec![div().px(px(4.0)).text_size(px(12.0)).text_color(c_muted()).child("Cliquez sur un service pour le régler : chacun s'enregistre à part.").into_any_element()];
-        out.extend(tiles(cards));
-        out.push(
-            div()
-                .flex()
-                .justify_end()
-                .child(small_button("to-mcp", "Ajouter un autre service (MCP)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.page = Page::Mcp;
+        if self.sso_google.is_none() {
+            self.fetch(Request::SsoProviders);
+        }
+        let server = self.scope_server && self.admin;
+        // Autorisations Mac : les permissions et les apps que l'apprentissage ne regarde pas
+        if self.svc_tab == 2 && !server {
+            let ex = self.draft.learning.exclude_apps.clone();
+            return vec![
+                self.permissions_group(cx),
+                group(Some("Apprentissage"), vec![self.chips_row("svc-excl", "Apps exclues", "Jamais regardées.", &ex, |s, v| s.learning.exclude_apps = v, window, cx)], None),
+            ];
+        }
+        let caps = self.caps.clone().unwrap_or_default();
+        let known = self.caps.is_some();
+        let ready = self.sso_google != Some(false);
+        let accounts = self.draft.mail.google_accounts.clone();
+        let mut active: Vec<AnyElement> = Vec::new();
+        let mut catalog: Vec<AnyElement> = Vec::new();
+        let connect_google = move |this: &mut Self, cx: &mut Context<Self>| {
+            if ready {
+                this.link_google(cx);
+            } else {
+                this.inspect_google(GoogleView::Gmail); // l'inspecteur dit quoi régler d'abord
+            }
+        };
+        if !server {
+            // Gmail : les boîtes ; Google Agenda : les agendas (chacun ne règle que lui-même)
+            let manual = self.service_configured("gmail");
+            let mut tags: Vec<String> = accounts.iter().filter(|a| a.mail).map(|a| a.email.clone()).collect();
+            if let Some(first) = tags.first_mut() {
+                *first = format!("{first} · Principale");
+            }
+            if manual {
+                tags.push(format!("{} · IMAP manuel", self.draft.mail.gmail_address));
+            }
+            if !tags.is_empty() {
+                let quick = small_button("q-box", "+ Boîte", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    connect_google(this, cx);
+                    cx.notify();
+                }));
+                let st = self.gmail_state();
+                active.push(self.svc_line("gmail", app_logo("", true), "Gmail", tags, st, Some(quick.into_any_element()), self.google_view == Some(GoogleView::Gmail), |this| this.inspect_google(GoogleView::Gmail), cx));
+            } else {
+                catalog.push(self.catalog_card("gmail", app_logo("", true), "Gmail", "Boîtes triées par le Vigile, factures repérées.", Some(Box::new(connect_google)), cx));
+            }
+            let cal: Vec<String> = accounts.iter().filter(|a| a.calendar).map(|a| a.email.clone()).collect();
+            if !cal.is_empty() {
+                let quick = small_button("q-cal", "+ Agenda", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.inspect_google(GoogleView::Calendar);
+                    cx.notify();
+                }));
+                let st = self.google_cal_state();
+                active.push(self.svc_line("gcal", app_logo("", true), "Google Agenda", cal, st, Some(quick.into_any_element()), self.google_view == Some(GoogleView::Calendar), |this| this.inspect_google(GoogleView::Calendar), cx));
+            } else {
+                catalog.push(self.catalog_card("gcal", app_logo("", true), "Google Agenda", "Rendez-vous et conflits, en lecture seule.", Some(Box::new(connect_google)), cx));
+            }
+        }
+        // services du profil, ou du serveur (Internet, cartes, PetKit : l'administrateur)
+        for (id, title, glyph, _tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| s.0 != "gmail" && matches!(s.0, "internet" | "cartes" | "petkit") == server) {
+            let unavailable_here = id == "agenda" && known && !caps.eventkit && !self.draft.calendar.source.eq(&CalendarSource::Ics);
+            let configured = self.service_configured(id) && !(id == "cartes" && !self.admin);
+            if configured && !unavailable_here {
+                let st = self.service_state(medic, true);
+                let tags: Vec<String> = self.service_info(id).into_iter().filter(|l| !l.is_empty()).take(2).collect();
+                let d = Dialog::Service(id);
+                let selected = self.google_view.is_none() && self.dialog.as_ref() == Some(&d);
+                active.push(self.svc_line(id, app_logo(glyph, false), title, tags, Some((st.0.to_string(), st.1)), None, selected, move |this| this.inspect(d.clone()), cx));
+            } else {
+                let d = Dialog::Service(id);
+                let go: Option<Connect> = if unavailable_here { None } else { Some(Box::new(move |this: &mut Self, _: &mut Context<Self>| this.inspect(d.clone()))) };
+                catalog.push(self.catalog_card(id, app_logo(glyph, false), title, purpose, go, cx));
+            }
+        }
+        if !server {
+            let imsg = !self.draft.text.imessage_from.is_empty();
+            if !imsg {
+                let go: Option<Connect> = if known && !caps.imessage {
+                    None
+                } else {
+                    Some(Box::new(|this: &mut Self, _: &mut Context<Self>| {
+                        this.svc_tab = 0; // réglé dans Téléphone et messages, sous la liste
+                        this.page = Page::Phone;
+                    }))
+                };
+                catalog.push(self.catalog_card("imessage", app_logo("✉", false), "iMessage", "Alfred vous répond dans Messages.", go, cx));
+            }
+        }
+        // Actifs et Catalogue : même grille de cartes, 2 colonnes, 1 sous 640 px de liste
+        let win_w = window.viewport_size().width / px(1.0);
+        let list_w = (win_w - 220.0 - 56.0).min(880.0 - 56.0);
+        let cols = if list_w < 640.0 { 1 } else { 2 };
+        if self.svc_tab == 1 {
+            return vec![div().grid().grid_cols(cols).gap(px(12.0)).children(catalog).into_any_element()];
+        }
+        if active.is_empty() {
+            return vec![group(
+                None,
+                vec![line("", "Aucun service connecté", "Voir le catalogue disponible.", small_button("to-cat", "Catalogue", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.svc_tab = 1;
                     cx.notify();
                 })))
-                .into_any_element(),
-        );
-        out
+                .into_any_element()],
+                None,
+            )];
+        }
+        vec![div().grid().grid_cols(cols).gap(px(12.0)).children(active).into_any_element()]
     }
 
-    /// Les vrais services du noyau (Gmail, agenda) ; la connexion des comptes par le navigateur viendra avec le
-    /// serveur de comptes.
-    pub(super) fn mail_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        if self.medic.is_none() {
-            self.fetch(Request::Medic); // états des services
-        }
-        let mut cards = Vec::new();
-        for (id, title, glyph, tint, purpose, medic, _) in SERVICES.into_iter().filter(|s| matches!(s.0, "gmail" | "agenda")) {
-            let st = self.service_state(medic, self.service_configured(id));
-            let info = self.service_info(id);
-            cards.push(self.connection_card(id, glyph, rgb(tint), title, purpose, info, st, Dialog::Service(id), cx));
-        }
-        let mut out = vec![div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Cliquez sur un service pour le régler. Alfred lit vos e-mails et votre agenda ; il n'envoie rien sans votre accord.").into_any_element()];
-        out.extend(tiles(cards));
-        out.push(
-            div()
-                .flex()
-                .justify_end()
-                .child(small_button("mail-adv", "Autres services (banque, Internet, marchés…)…", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.page = Page::Connectors;
-                    this.medic = None;
-                    cx.notify();
-                })))
-                .into_any_element(),
-        );
-        out
+    /// Relie un compte Google : la fenêtre de Google s'ouvre dans le navigateur ; au retour, le noyau reconstruit
+    /// le profil et les réglages sont relus.
+    pub(super) fn link_google(&mut self, cx: &mut Context<Self>) {
+        let add = !self.draft.mail.google_accounts.is_empty();
+        let fut = crate::live::link_google(self.remote.clone(), add);
+        self.google_busy = true;
+        self.toast = None;
+        cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+            let r = fut.await;
+            let ok = r.is_ok();
+            let _ = this.update(cx, |w, cx| {
+                w.google_busy = false;
+                w.toast = Some(match r {
+                    Ok(email) => (format!("{email} relié. Alfred lit ses mails et son agenda d'ici quelques secondes."), false),
+                    Err(e) => (e, true),
+                });
+                cx.notify();
+            });
+            if ok {
+                // le profil se reconstruit : réglages relus une fois la liaison rouverte
+                cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                let _ = this.update(cx, |w, _| w.send(Request::Settings));
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
-    /// « ✓ Enregistrée » / « Configuré » : ce qui manque à un service intégré.
     pub(super) fn service_configured(&self, id: &str) -> bool {
         let s = &self.draft;
         let has = |n: &str| self.secrets.contains(n) || self.pending_secrets.contains_key(n);
@@ -99,7 +188,7 @@ impl SettingsWindow {
             }
             cx.notify();
         }));
-        rows.push(row("Relier ou renouveler une banque", "Son nom tel qu'Enable Banking le connaît ; l'accord s'ouvre dans le navigateur.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(link)));
+        rows.push(row("Relier ou renouveler une banque", "Nom chez Enable Banking ; accord dans le navigateur.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(link)));
         if let Some(bank) = self.bank_waiting.clone() {
             let commit: Commit = Rc::new(|this, v| {
                 this.bank_return = v.trim().to_string();
@@ -114,10 +203,9 @@ impl SettingsWindow {
                 }
                 cx.notify();
             }));
-            rows.push(row(&format!("Adresse de retour ({bank})"), "À la fin, la page « localhost » ne s'affiche pas : copiez son adresse ici.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(done)));
+            rows.push(row(&format!("Adresse de retour ({bank})"), "Collez ici l'adresse de la page « localhost » finale.", div().flex().items_center().gap(px(8.0)).child(div().w(px(200.0)).child(input)).child(done)));
         }
-        rows.push(self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", self.draft.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx));
-        rows.push(self.stepper_row("horizon", "Horizon", "Jours de projection.", self.draft.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx));
+        rows.push(self.stepper_row("bank-poll", "Lecture toutes les", "4 lectures par jour et par compte, en général.", self.draft.bank.poll_minutes as f64, 60.0, 1440.0, 30.0, " min", |s, v| s.bank.poll_minutes = v as u32, cx));
         rows
     }
 
@@ -128,7 +216,8 @@ impl SettingsWindow {
             "gmail" => (vec![
                 self.text_row("gmail", "Adresse Gmail", "Courrier reçu en temps réel.", s.mail.gmail_address.clone(), |s, v| s.mail.gmail_address = v, window, cx),
                 self.secret_row(names::GMAIL_APP_PASSWORD.into(), "Mot de passe d'application", window, cx),
-            ], Some("Mot de passe d'application : myaccount.google.com › Sécurité › Mots de passe des applications (validation en deux étapes requise).")),
+                self.list_row("std-senders", "Courrier ordinaire", "Expéditeurs que le Vigile survole (lettres, notifications).", &s.mail.standard_senders, |s, v| s.mail.standard_senders = v, window, cx),
+            ], Some("À créer sur myaccount.google.com › Sécurité.")),
             "agenda" => {
                 let cal = match s.calendar.source {
                     CalendarSource::Auto => "auto",
@@ -136,7 +225,7 @@ impl SettingsWindow {
                     CalendarSource::Ics => "ics",
                 };
                 (vec![
-                    self.segmented_row("cal", "Source", "« Mac » lit tous les agendas configurés sur le Mac du noyau (iCloud, Google…).", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
+                    self.segmented_row("cal", "Source", "« Mac » : tous les agendas du Mac du noyau.", &[("auto", "Automatique"), ("mac", "Mac"), ("ics", "iCal")], cal, |s, v| {
                         s.calendar.source = match v {
                             "mac" => CalendarSource::Mac,
                             "ics" => CalendarSource::Ics,
@@ -144,37 +233,40 @@ impl SettingsWindow {
                         }
                     }, cx),
                     self.secret_row(names::CALENDAR_ICS_URL.into(), "Adresse iCal secrète", window, cx),
-                ], Some("L'adresse iCal secrète se trouve dans les réglages de partage de votre agenda."))
+                    self.list_row("cal-excl", "Agendas ignorés", "Agendas du Mac qu'Alfred ne lit pas.", &s.calendar.mac_exclude, |s, v| s.calendar.mac_exclude = v, window, cx),
+                ], Some("Adresse iCal secrète, dans le partage de votre agenda."))
             }
             "banque" if !s.bank.enablebanking_app_id.is_empty() => (self.bank_rows(window, cx), Some("Accès en lecture seule à vos comptes (Enable Banking, DSP2). Chaque banque donne son accord pour 180 jours environ ; renouvelez-le ici.")),
             "banque" => (vec![
                 self.secret_row(names::GOCARDLESS_SECRET_ID.into(), "Identifiant GoCardless", window, cx),
                 self.secret_row(names::GOCARDLESS_SECRET_KEY.into(), "Clé GoCardless", window, cx),
-                self.text_row("bank-acc", "Comptes", "Identifiants de comptes GoCardless, séparés par des virgules (obtenus en reliant la banque).", s.bank.account_ids.join(", "), |s, v| s.bank.account_ids = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(), window, cx),
-                self.stepper_row("treso", "Seuil de trésorerie", "Alfred vous prévient en dessous.", s.finance.treasury_threshold, 0.0, 100_000.0, 50.0, " €", |s, v| s.finance.treasury_threshold = v, cx),
-                self.stepper_row("horizon", "Horizon", "Jours de projection.", s.finance.horizon_days as f64, 1.0, 60.0, 1.0, " j", |s, v| s.finance.horizon_days = v as u32, cx),
-            ], Some("Accès en lecture seule à vos comptes (GoCardless Bank Account Data).")),
-            "internet" => (self.engine_rows(window, cx), Some("Moteurs essayés de haut en bas : si l'un échoue, le suivant prend le relais. Ce qui vient du web demande votre accord avant toute action. La lecture de pages marche sans moteur.")),
+                self.text_row("bank-acc", "Comptes", "Comptes GoCardless, séparés par des virgules.", s.bank.account_ids.join(", "), |s, v| s.bank.account_ids = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(), window, cx),
+                self.stepper_row("bank-poll", "Lecture toutes les", "4 lectures par jour et par compte, en général.", s.bank.poll_minutes as f64, 60.0, 1440.0, 30.0, " min", |s, v| s.bank.poll_minutes = v as u32, cx),
+            ], Some("Lecture seule. Seuil d'alerte dans Général.")),
+            "internet" => (self.engine_rows(window, cx), Some("Essayés dans l'ordre ; le web n'agit jamais sans accord.")),
             "marches" => (vec![
-                self.text_row("watch", "Valeurs suivies", "Symboles séparés par des virgules : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
-                self.stepper_row("mkt-alert", "Alerte de variation", "Une valeur qui bouge plus que cela dans la journée remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
-            ], Some("Yahoo Finance (API publique non officielle, sans clé) ; seuls les symboles partent.")),
+                self.text_row("watch", "Valeurs suivies", "Symboles : AIR.PA, ^FCHI, EURUSD=X, BTC-EUR…", s.markets.watchlist.join(", "), |s, v| s.markets.watchlist = v.split(',').map(|x| x.trim().to_uppercase()).filter(|x| !x.is_empty()).collect(), window, cx),
+                self.stepper_row("mkt-alert", "Alerte de variation", "Variation du jour qui remonte au Vigile.", s.markets.alert_pct, 1.0, 50.0, 0.5, " %", |s, v| s.markets.alert_pct = v, cx),
+            ], Some("Yahoo Finance, sans clé ; seuls les symboles partent.")),
             "cartes" => (vec![
                 self.secret_row(names::NAVITIA_API_KEY.into(), "Clé Navitia (transports en commun)", window, cx),
                 self.secret_row(names::MAPTILER_KEY.into(), "Clé MapTiler (carte sombre)", window, cx),
-                self.text_row("maps-contact", "Contact pour Nominatim", "Adresse e-mail envoyée avec chaque recherche d'adresse, comme le demande la charte d'OpenStreetMap (facultatif).", s.maps.contact.clone(), |s, v| s.maps.contact = v.trim().to_string(), window, cx),
+                self.text_row("maps-contact", "Contact pour Nominatim", "Facultatif ; demandé par la charte OpenStreetMap.", s.maps.contact.clone(), |s, v| s.maps.contact = v.trim().to_string(), window, cx),
                 self.text_row("maps-nominatim", "Serveur d'adresses (Nominatim)", "", s.maps.nominatim_url.clone(), |s, v| s.maps.nominatim_url = v.trim().to_string(), window, cx),
                 self.text_row("maps-osrm", "Serveur d'itinéraires (OSRM)", "{profil} devient car, bike ou foot.", s.maps.osrm_url.clone(), |s, v| s.maps.osrm_url = v.trim().to_string(), window, cx),
                 self.text_row("maps-overpass", "Serveur de lieux (Overpass)", "", s.maps.overpass_url.clone(), |s, v| s.maps.overpass_url = v.trim().to_string(), window, cx),
-            ], Some("OpenStreetMap fonctionne sans clé. Avec une clé MapTiler (cloud.maptiler.com), les cartes du HUD passent en sombre ; MapTiler voit alors la zone affichée. Clé Navitia gratuite sur navitia.io (SNCF, TCL et la plupart des réseaux). Seules les adresses demandées partent.")),
+            ], Some("OpenStreetMap sans clé ; MapTiler pour les cartes sombres.")),
             "petkit" => (vec![
                 self.secret_row(names::PETKIT_EMAIL.into(), "E-mail du compte PetKit", window, cx),
                 self.secret_row(names::PETKIT_PASSWORD.into(), "Mot de passe PetKit", window, cx),
-            ], Some("Conseil : créez un compte PetKit pour Alfred et partagez-lui la litière depuis l'application (Partage familial) ; se connecter avec votre compte principal peut déconnecter votre téléphone. Le mot de passe part haché, en HTTPS, vers le serveur européen de PetKit.")),
+            ], Some("Créez un compte PetKit dédié et partagez-lui la litière.")),
             "github" => (vec![
                 self.text_row("ghlogin", "Identifiant", "", s.github.login.clone(), |s, v| s.github.login = v, window, cx),
                 self.secret_row(names::GITHUB_TOKEN.into(), "Jeton d'accès", window, cx),
-            ], Some("Jeton à créer sur github.com › Settings › Developer settings (droits : notifications, repo en lecture).")),
+                self.stepper_row("gh-poll", "Lecture toutes les", "", s.github.poll_minutes as f64, 1.0, 120.0, 1.0, " min", |s, v| s.github.poll_minutes = v as u32, cx),
+                self.stepper_row("gh-hook", "Port des webhooks", "0 = désactivé. Signature HMAC obligatoire.", s.github.webhook_port as f64, 0.0, 65535.0, 1.0, "", |s, v| s.github.webhook_port = v as u16, cx),
+                self.secret_row(names::GITHUB_WEBHOOK_SECRET.into(), "Secret des webhooks", window, cx),
+            ], Some("Jeton GitHub : notifications et repo en lecture.")),
             _ => (Vec::new(), None),
         }
     }
@@ -262,7 +354,7 @@ impl SettingsWindow {
         let n = engines.len();
         let mut out = Vec::new();
         if engines.is_empty() {
-            out.push(div().px(px(14.0)).py(px(14.0)).text_size(px(12.0)).text_color(c_muted()).child("Aucun moteur : Alfred lit les pages qu'on lui donne mais ne cherche pas. Ajoutez-en un ci-dessous.").into_any_element());
+            out.push(div().px(px(14.0)).py(px(14.0)).text_size(px(12.0)).text_color(c_muted()).child("Aucun moteur : Alfred lit les pages mais ne cherche pas.").into_any_element());
         }
         for (i, e) in engines.iter().enumerate() {
             let enabled = e.enabled;
@@ -346,7 +438,7 @@ impl SettingsWindow {
                 self.engine_field(i, "label", "Nom", "", &e.label, |e, v| e.label = v, window, cx),
                 self.engine_field(i, "method", "Méthode", "GET ou POST.", &e.method, |e, v| e.method = v.to_uppercase(), window, cx),
                 self.engine_field(i, "body", "Corps (POST)", "JSON avec {q}.", &e.body, |e, v| e.body = v, window, cx),
-                self.engine_field(i, "auth", "En-tête de la clé", "Exemple : Authorization (vide : clé dans l'adresse ou aucune).", &e.auth_header, |e, v| e.auth_header = v, window, cx),
+                self.engine_field(i, "auth", "En-tête de la clé", "Exemple : Authorization (vide si aucune).", &e.auth_header, |e, v| e.auth_header = v, window, cx),
                 self.engine_field(i, "authv", "Valeur de l'en-tête", "Exemple : Bearer {key}.", &e.auth_value, |e, v| e.auth_value = v, window, cx),
                 self.engine_field(i, "results", "Liste des résultats", "Chemin dans la réponse JSON : web.results, items, organic…", &e.results, |e, v| e.results = v, window, cx),
                 self.engine_field(i, "title", "Titre", "Champ de chaque résultat.", &e.title, |e, v| e.title = v, window, cx),
@@ -360,7 +452,7 @@ impl SettingsWindow {
             let needs = e.needs_key;
             adv.push(row(
                 "Demande une clé",
-                "La clé va dans le coffre du noyau et ne part que vers ce moteur.",
+                "Gardée dans le coffre ; ne part que vers ce moteur.",
                 toggle(SharedString::from(format!("eng-key-{i}")), needs).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     let _ = this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { e.needs_key = !needs });
                     cx.notify();
@@ -396,6 +488,6 @@ impl SettingsWindow {
         let id = self.draft.search.engines.get(i).map(|e| e.id.clone()).unwrap_or_default();
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(e) = s.search.engines.get_mut(i) { write(e, v.trim().to_string()) }));
         let input = self.input(&format!("eng:{id}:{f}"), value, "", false, commit, window, cx);
-        row(title, caption, div().w(px(280.0)).child(input))
+        field_row(title, caption, 280.0, input)
     }
 }

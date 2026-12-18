@@ -3,15 +3,58 @@
 use super::*;
 use gpui_kit::{Div, Stateful};
 
-/// Fiches deux par ligne.
+/// Anciennes fiches : désormais des lignes plates dans un seul groupe, séparées d'un filet.
 pub(super) fn tiles(cards: Vec<AnyElement>) -> Vec<AnyElement> {
-    let mut out = Vec::new();
-    let mut it = cards.into_iter();
-    while let Some(a) = it.next() {
-        let b = it.next().unwrap_or_else(|| div().flex_1().into_any_element());
-        out.push(div().w_full().flex().gap(px(12.0)).child(a).child(b).into_any_element());
-    }
-    out
+    if cards.is_empty() { Vec::new() } else { vec![group(None, cards, None)] }
+}
+
+/// Ligne de liste façon Linear / GitHub : icône sobre de 18 px, titre, sous-titre d'une ligne ; à droite, ce qu'on
+/// y met (statut discret, interrupteur, bouton secondaire).
+pub(super) fn line(icon: impl IntoElement, title: &str, sub: &str, right: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .min_h(px(52.0))
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .py(px(8.0))
+        .child(div().flex_none().size(px(18.0)).flex().items_center().justify_center().text_size(px(14.0)).text_color(c_muted()).child(icon))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.0))
+                .child(div().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).truncate().child(title.to_string()))
+                .when(!sub.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).truncate().child(sub.to_string()))),
+        )
+        .child(div().flex_none().flex().items_center().gap(px(10.0)).child(right))
+}
+
+/// Statut discret : un point de couleur et un mot.
+pub(super) fn status_text(text: &str, color: Rgba) -> AnyElement {
+    div().flex().items_center().gap(px(6.0)).child(div().size(px(6.0)).rounded_full().bg(color)).child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(text.to_string())).into_any_element()
+}
+
+/// Capacité absente du noyau (agenda du Mac sur un serveur Linux…).
+pub(super) fn unavailable() -> AnyElement {
+    div().px(px(8.0)).py(px(2.0)).rounded(px(6.0)).border(px(ds::HAIRLINE)).border_color(c_sep()).text_size(px(11.0)).text_color(c_muted()).child("Indisponible sur ce serveur").into_any_element()
+}
+
+/// Groupe avec une action alignée à droite de son titre (« + Ajouter », « Connecter un compte Google »).
+pub(super) fn group_action(title: &str, action: impl IntoElement, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .child(div().pb(px(ds::S2)).flex().items_center().child(div().flex_1().text_size(px(ds::BODY.size)).font_weight(FontWeight::SEMIBOLD).child(title.to_string())).child(action))
+        .child(group(None, rows, footer))
+        .into_any_element()
+}
+
+/// Lien discret (texte accentué, sans bouton).
+pub(super) fn text_link(id: impl Into<ElementId>, label: &str) -> Stateful<Div> {
+    div().id(id).py(px(ds::S2)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).cursor_pointer().hover(|s| s.text_color(c_text())).child(label.to_string())
 }
 
 /// Pastille d'état (« Connecté », « À configurer »…).
@@ -48,8 +91,7 @@ pub(super) fn health_row(name: &str, place: &str, health: Health, latency: Optio
         .flex()
         .items_center()
         .gap(px(12.0))
-        .px(px(14.0))
-        .py(px(8.0))
+        .py(px(10.0))
         .child(div().size(px(9.0)).rounded_full().bg(color))
         .child(div().flex_1().flex().flex_col().gap(px(2.0)).child(div().text_size(px(13.0)).child(name.to_string())).child(div().text_size(px(11.0)).text_color(c_muted()).child(caption)))
         .child(div().text_size(px(12.0)).text_color(c_muted()).child(latency.map(|l| format!("{l} ms")).unwrap_or_default()))
@@ -58,49 +100,104 @@ pub(super) fn health_row(name: &str, place: &str, health: Health, latency: Optio
 
 /// Bloc d'attente (données en route depuis le noyau).
 pub(super) fn loading(text: &str) -> AnyElement {
-    group(None, vec![div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
+    group(None, vec![div().py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child(text.to_string()).into_any_element()], None)
+}
+
+thread_local! {
+    /// Vrai pendant le rendu du tiroir inspecteur (368 px) : les champs s'y empilent sous leur titre.
+    static STACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Empile les champs de formulaire tant qu'il vit (rendu du tiroir inspecteur).
+pub(super) struct StackGuard;
+
+impl StackGuard {
+    pub(super) fn new() -> Self {
+        STACKED.with(|c| c.set(true));
+        StackGuard
+    }
+}
+
+impl Drop for StackGuard {
+    fn drop(&mut self) {
+        STACKED.with(|c| c.set(false));
+    }
+}
+
+fn stacked() -> bool {
+    STACKED.with(|c| c.get())
+}
+
+fn row_label(title: &str, caption: &str) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
+        .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string())))
 }
 
 pub(super) fn row(title: &str, caption: &str, control: impl IntoElement) -> AnyElement {
+    // le titre garde 140 px au moins ; faute de place, le contrôle passe à la ligne au lieu d'écraser le texte
+    div()
+        .w_full()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap_x(px(ds::S4))
+        .gap_y(px(8.0))
+        .min_h(px(48.0))
+        .py(px(ds::S3))
+        .child(row_label(title, caption).flex_1().min_w(px(140.0)))
+        .child(div().flex_none().child(control))
+        .into_any_element()
+}
+
+/// Ligne à champ texte : le champ s'adapte (jusqu'à `max` px) ; dans l'inspecteur, titre au-dessus et champ en pleine largeur.
+pub(super) fn field_row(title: &str, caption: &str, max: f32, field: impl IntoElement) -> AnyElement {
+    if stacked() {
+        return div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .py(px(ds::S3))
+            .child(row_label(title, caption))
+            .child(div().w_full().child(field))
+            .into_any_element();
+    }
     div()
         .w_full()
         .flex()
         .items_center()
         .gap(px(ds::S4))
-        .px(px(ds::S4))
-        .min_h(px(52.0))
+        .min_h(px(48.0))
         .py(px(ds::S3))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(div().text_size(px(ds::BODY.size)).line_height(px(ds::BODY.line)).child(title.to_string()))
-                .when(!caption.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(caption.to_string()))),
-        )
-        .child(div().flex_none().max_w(px(320.0)).child(control))
+        .child(row_label(title, caption).flex_1().min_w(px(140.0)))
+        .child(div().flex_1().min_w(px(120.0)).max_w(px(max)).child(field))
         .into_any_element()
 }
 
 pub(super) fn group(title: Option<&str>, rows: Vec<AnyElement>, footer: Option<&str>) -> AnyElement {
-    let n = rows.len();
+    // encadré façon Linear / réglages de macOS : un titre au-dessus, les lignes dans une surface unie, filets internes
+    let last = rows.len().saturating_sub(1);
     div()
         .flex()
         .flex_col()
-        .gap(px(ds::S2))
-        .when_some(title, |d, t| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_uppercase())))
-        .child(
-            ds::components::panel(ds::RADIUS_CARD, &P)
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .children(rows.into_iter().enumerate().map(move |(i, r)| {
-                    div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)
-                })),
-        )
-        .when_some(footer, |d, f| d.child(div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
+        .when_some(title, |d, t| d.child(div().pb(px(ds::S2)).px(px(2.0)).text_size(px(ds::CAPTION.size)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(t.to_string())))
+        .when(!rows.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .bg(c_group())
+                    .border(px(ds::HAIRLINE))
+                    .border_color(c_group_border())
+                    .rounded(px(10.0))
+                    .children(rows.into_iter().enumerate().map(move |(i, r)| div().px(px(16.0)).py(px(2.0)).when(i < last, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_inner_sep())).child(r))),
+            )
+        })
+        .when_some(footer, |d, f| d.child(div().pt(px(ds::S2)).text_size(px(ds::CAPTION.size)).line_height(px(ds::CAPTION.line)).text_color(c_muted()).child(f.to_string())))
         .into_any_element()
 }
 
@@ -119,10 +216,11 @@ pub(super) fn small_button(id: impl Into<ElementId>, label: &str, primary: bool)
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.0))
+        .rounded(px(7.0))
         .border(px(ds::BORDER))
         .text_size(px(ds::CAPTION.size))
         .font_weight(FontWeight::MEDIUM)
+        .whitespace_nowrap()
         .cursor_pointer()
         .child(label.to_string());
     if primary {
@@ -161,6 +259,19 @@ pub(super) fn step_button(id: impl Into<ElementId>, label: &'static str) -> gpui
         .child(label)
 }
 
+/// Barre de progression fine (4 px) remplie d'indigo, pourcentage en chiffres tabulaires à droite.
+pub(super) fn progress_bar(frac: f32) -> AnyElement {
+    let f = frac.clamp(0.0, 1.0);
+    div()
+        .w(px(200.0))
+        .flex()
+        .items_center()
+        .gap(px(10.0))
+        .child(div().flex_1().h(px(4.0)).rounded_full().bg(rgba(0xffffff1a)).child(div().h_full().w(gpui_kit::relative(f)).rounded_full().bg(c_accent())))
+        .child(div().w(px(36.0)).flex().justify_end().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(format!("{} %", (f * 100.0).round() as u32)))
+        .into_any_element()
+}
+
 /// Pastille de choix compacte (formule, âge).
 pub(super) fn chip(id: impl Into<ElementId>, label: &str, on: bool) -> Stateful<Div> {
     div()
@@ -193,8 +304,10 @@ impl SettingsWindow {
                 let Some(f) = this.fields.get(&k) else { return };
                 let commit = f.commit.clone();
                 let text = s.read(cx).value().to_string();
-                // le brouillon suit la saisie ; rien ne part avant « Enregistrer »
+                // le brouillon suit la saisie ; il part au noyau à la sortie du champ (ou après une pause de frappe)
                 let _ = commit(this, text);
+                let wait = if matches!(ev, InputEvent::Change) { 1200 } else { 0 };
+                this.autosave_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(wait));
                 let _ = (masked, &window);
                 cx.notify();
             });
@@ -209,7 +322,15 @@ impl SettingsWindow {
     pub(super) fn text_row(&mut self, key: &str, title: &str, caption: &str, value: String, write: fn(&mut Settings, String), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.trim().to_string())));
         let input = self.input(key, &value, "", false, commit, window, cx);
-        row(title, caption, div().w(px(260.0)).child(input))
+        field_row(title, caption, 260.0, input)
+    }
+
+    /// Liste saisie en une ligne, séparée par des virgules.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn list_row(&mut self, key: &str, title: &str, caption: &str, value: &[String], write: fn(&mut Settings, Vec<String>), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let commit: Commit = Rc::new(move |this, v| this.edit(|s| write(s, v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect())));
+        let input = self.input(key, &value.join(", "), "Séparés par des virgules", false, commit, window, cx);
+        field_row(title, caption, 260.0, input)
     }
 
     /// Clé ou mot de passe : « ✓ Enregistrée » avec Remplacer / Retirer ; le champ n'apparaît que pour saisir.
@@ -362,73 +483,209 @@ impl SettingsWindow {
         row(title, caption, seg)
     }
 
-    /// Choix parmi une liste construite à la volée (fournisseurs…).
+    /// Choix parmi une liste construite à la volée (fournisseurs…) : menu déroulant fermé sur une ligne.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn choice_row(&self, id: &str, title: &str, caption: &str, options: Vec<(String, String)>, selected: &str, write: fn(&mut Settings, String), cx: &mut Context<Self>) -> AnyElement {
-        let seg = div().flex().flex_wrap().p(px(2.0)).gap(px(2.0)).rounded(px(7.0)).bg(c_control()).children(options.into_iter().map(|(value, label)| {
-            let on = value == selected;
-            div()
-                .id(SharedString::from(format!("{id}-{value}")))
-                .px(px(10.0))
-                .h(px(22.0))
-                .flex()
-                .items_center()
-                .rounded(px(5.0))
-                .text_size(px(12.0))
-                .when(on, |d| d.bg(rgba(0xffffff33)).font_weight(FontWeight::MEDIUM))
-                .when(!on, |d| d.text_color(c_muted()).hover(|s| s.text_color(c_text())))
-                .cursor_pointer()
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    let v = value.clone();
-                    let _ = this.edit(|s| write(s, v));
-                    cx.notify();
-                }))
-        }));
-        row(title, caption, div().max_w(px(330.0)).child(seg))
+        let pick: Pick = Rc::new(move |this, v| {
+            let _ = this.edit(|s| write(s, v));
+        });
+        row(title, caption, self.dropdown(id, 220.0, options, selected, pick, cx))
     }
 
-    /// Fiche d'une connexion : pictogramme, nom, pastille d'état, rôle et infos du moment (une ligne chacune).
-    /// Toute la fiche est cliquable : elle ouvre la fenêtre de réglage de ce service, enregistrée à part.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, cx: &mut Context<Self>) -> AnyElement {
-        let mut lines: Vec<String> = info.into_iter().filter(|l| !l.is_empty()).collect();
-        if !state.2.is_empty() && !lines.contains(&state.2) {
-            lines.push(state.2.clone());
-        }
-        let todo = state.0 == "À configurer";
-        div()
-            .id(SharedString::from(format!("card-{key}")))
-            .flex_1()
-            .min_w_0()
-            .min_h(px(150.0))
+    /// Menu déroulant : bouton fermé (« Claude (abonnement) ▾ »), liste défilante de 280 px au plus, refermée au
+    /// choix ou au clic à côté. Un seul ouvert à la fois (clé `menu:<id>` dans `open`).
+    pub(super) fn dropdown(&self, id: &str, width: f32, options: Vec<(String, String)>, selected: &str, pick: Pick, cx: &mut Context<Self>) -> AnyElement {
+        let key = format!("menu:{id}");
+        let opened = self.open.contains(&key);
+        let shown = options.iter().find(|(v, _)| v == selected).map(|(_, l)| l.clone()).unwrap_or_else(|| if selected.is_empty() { "Aucun".into() } else { selected.to_string() });
+        let k = key.clone();
+        let button = div()
+            .id(SharedString::from(format!("dd-{id}")))
+            .h(px(32.0))
+            .w(px(width))
+            .px(px(12.0))
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(8.0))
-            .p(px(14.0))
-            .rounded(px(12.0))
-            .bg(c_card())
-            .border(px(0.5))
-            .border_color(rgba(0xffffff14))
+            .rounded(px(7.0))
+            .border(px(1.0))
+            .border_color(P.secondary_border)
+            .bg(P.secondary_fill)
             .cursor_pointer()
-            .hover(|d| d.bg(rgba(0xffffff12)).border_color(rgba(0xffffff33)))
-            .child(
+            .hover(|s| s.bg(P.secondary_hover))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(ds::CAPTION.size)).text_color(P.secondary_text).child(shown))
+            .child(div().text_size(px(10.0)).text_color(c_muted()).child("▾"))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let was = this.open.contains(&k);
+                this.open.retain(|o| !o.starts_with("menu:"));
+                if !was {
+                    this.open.insert(k.clone());
+                }
+                cx.notify();
+            }));
+        let menu = opened.then(|| {
+            let sel = selected.to_string();
+            let items = options.into_iter().enumerate().map(|(n, (value, label))| {
+                let on = value == sel;
+                let (pick, k) = (pick.clone(), key.clone());
                 div()
+                    .id(SharedString::from(format!("{id}-opt-{n}")))
+                    .h(px(30.0))
+                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_none().size(px(32.0)).rounded(px(8.0)).bg(tint).flex().items_center().justify_center().text_size(px(15.0)).text_color(rgb(0xffffff)).child(glyph.to_string()))
-                    .child(div().flex_1().min_w_0().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).truncate().child(name.to_string()))
-                    .child(div().flex_none().child(pill(state.0, state.1))),
+                    .gap(px(8.0))
+                    .rounded(px(6.0))
+                    .text_size(px(ds::CAPTION.size))
+                    .when(on, |d| d.bg(P.accent_soft).font_weight(FontWeight::MEDIUM))
+                    .when(!on, |d| d.hover(|s| s.bg(P.secondary_hover)))
+                    .cursor_pointer()
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(on, |d| d.child(div().text_size(px(11.0)).text_color(c_accent()).child("✓")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        pick(this, value.clone());
+                        this.open.remove(&k);
+                        cx.notify();
+                    }))
+            });
+            let k = key.clone();
+            gpui_kit::deferred(
+                gpui_kit::anchored().snap_to_window_with_margin(px(8.0)).child(
+                    div()
+                        .id(SharedString::from(format!("{id}-menu")))
+                        .occlude()
+                        .mt(px(4.0))
+                        .w(px(width.max(240.0)))
+                        .max_h(px(280.0))
+                        .overflow_y_scroll()
+                        .p(px(4.0))
+                        .rounded(px(8.0))
+                        .bg(c_card())
+                        .border(px(1.0))
+                        .border_color(rgba(0xffffff1f))
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(move |this, _: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.open.remove(&k);
+                            cx.notify();
+                        }))
+                        .children(items),
+                ),
             )
-            .child(div().text_size(px(11.0)).text_color(c_muted()).child(purpose.to_string()))
-            .child(div().flex_1())
-            .children(lines.into_iter().take(2).map(|l| div().text_size(px(11.0)).text_color(c_text()).truncate().child(l)))
-            .child(div().text_size(px(11.0)).text_color(c_accent()).child(if todo { "Configurer ›" } else { "Régler ›" }))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.open_dialog(dialog.clone());
+            .with_priority(1)
+        });
+        div().flex().flex_col().child(button).children(menu).into_any_element()
+    }
+
+    /// Pastille supprimable (« 1Password × »).
+    pub(super) fn removable_chip(&self, id: String, label: &str, remove: impl Fn(&mut Self, &mut Context<Self>) + 'static, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .h(px(26.0))
+            .pl(px(10.0))
+            .pr(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .rounded(px(6.0))
+            .bg(P.secondary_fill)
+            .border(px(1.0))
+            .border_color(P.secondary_border)
+            .text_size(px(ds::CAPTION.size))
+            .child(label.to_string())
+            .child(
+                div()
+                    .id(SharedString::from(id))
+                    .size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.0))
+                    .text_color(c_muted())
+                    .hover(|s| s.bg(P.secondary_hover).text_color(c_text()))
+                    .cursor_pointer()
+                    .child("×")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        remove(this, cx);
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Liste en pastilles avec « + Ajouter » (champ qui s'ouvre sous la ligne). Enregistrée aussitôt.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn chips_row(&mut self, key: &str, title: &str, caption: &str, values: &[String], write: fn(&mut Settings, Vec<String>), window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let adding = self.open.contains(&format!("add:{key}"));
+        let chips: Vec<AnyElement> = values
+            .iter()
+            .map(|v| {
+                let (all, gone) = (values.to_vec(), v.clone());
+                self.removable_chip(format!("{key}-x-{v}"), v, move |this, _| {
+                    let list = all.iter().filter(|x| **x != gone).cloned().collect();
+                    let _ = this.edit(|s| write(s, list));
+                }, cx)
+            })
+            .collect();
+        let k = key.to_string();
+        let add = small_button(SharedString::from(format!("{key}-add")), if adding { "Fermer" } else { "+ Ajouter" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            let o = format!("add:{k}");
+            if !this.open.remove(&o) {
+                this.open.insert(o);
+            }
+            this.fields.remove(&format!("{k}-new"));
+            this.admin_draft.remove(&format!("{k}-new"));
+            cx.notify();
+        }));
+        let mut body = div().flex().flex_col().child(row(title, caption, add)).child(
+            div().pb(px(12.0)).flex().flex_wrap().gap(px(6.0)).when(values.is_empty(), |d| d.child(div().text_size(px(ds::CAPTION.size)).text_color(c_faint()).child("Aucune."))).children(chips),
+        );
+        if adding {
+            let fk = format!("{key}-new");
+            let field = self.admin_input(&fk, "", "Nom", false, window, cx);
+            let (k, list) = (key.to_string(), values.to_vec());
+            let ok = small_button(SharedString::from(format!("{key}-ok")), "Ajouter", true).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let fk = format!("{k}-new");
+                let typed = this.admin_draft.remove(&fk).unwrap_or_default();
+                let mut l = list.clone();
+                for t in typed.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+                    if !l.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+                        l.push(t.to_string());
+                    }
+                }
+                let _ = this.edit(|s| write(s, l));
+                this.fields.remove(&fk);
+                this.open.remove(&format!("add:{k}"));
                 cx.notify();
-            }))
+            }));
+            body = body.child(div().pb(px(12.0)).flex().items_center().gap(px(8.0)).child(field).child(ok));
+        }
+        body.into_any_element()
+    }
+
+    /// Ligne d'une connexion : icône, nom, une ligne d'infos ; à droite, statut discret et « Configurer » ou
+    /// « Modifier », qui ouvre la fenêtre de réglage de ce service (enregistrée à part).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn connection_card(&mut self, key: &str, glyph: &str, _tint: Rgba, name: &str, purpose: &str, info: Vec<String>, state: (&'static str, Rgba, String), dialog: Dialog, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let todo = state.0 == "À configurer";
+        let sub = info.into_iter().find(|l| !l.is_empty()).unwrap_or_else(|| purpose.to_string());
+        let opened = self.dialog.as_ref() == Some(&dialog);
+        let d = dialog.clone();
+        let open = small_button(SharedString::from(format!("cfg-{key}")), if opened { "Replier" } else if todo { "Configurer" } else { "Modifier" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            if this.dialog.as_ref() == Some(&d) {
+                this.close_dialog(false);
+            } else {
+                if this.dialog.is_some() {
+                    this.close_dialog(false);
+                }
+                this.open_dialog(d.clone());
+            }
+            cx.notify();
+        }));
+        let panel = self.inline_panel(dialog, window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .child(line(glyph.to_string(), name, &sub, div().flex().items_center().gap(px(12.0)).when(!todo, |d| d.child(status_text(state.0, state.1))).child(open)))
+            .when_some(panel, |d, p| d.child(p))
             .into_any_element()
     }
 }

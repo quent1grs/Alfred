@@ -43,6 +43,8 @@ pub struct Hub {
     voice: Arc<RemoteVoice>,
     /// Appareil qui a la conversation.
     speaker: Mutex<Option<String>>,
+    /// Profil à reconstruire (services changés) : le prochain appareil qui se relie en démarre un neuf.
+    stale: std::sync::atomic::AtomicBool,
 }
 
 impl Hub {
@@ -62,7 +64,7 @@ impl Hub {
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
         };
         tokio::spawn(home.run(home_rx));
-        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None) });
+        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None), stale: Default::default() });
         let weak = Arc::downgrade(&hub);
         crate::screen::set_asker(Box::new(move |msg| {
             if let Some(h) = weak.upgrade() {
@@ -186,7 +188,8 @@ impl Hub {
     }
 
     /// Option Scribe : la phrase est transcrite ici (la clé ElevenLabs reste sur le noyau), puis traitée comme
-    /// une phrase entendue. Rien n'est gardé : ni l'audio, ni la session.
+    /// une phrase entendue. Rien n'est gardé : ni l'audio, ni la session. Scribe absent, en panne, trop lent ou
+    /// refusé (réseau, quota) : la phrase est transcrite en local, jamais perdue.
     pub async fn heard_audio(&self, id: &str, pcm16_b64: &str, wake: bool) {
         use base64::Engine as _;
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(pcm16_b64) else { return };
@@ -194,25 +197,51 @@ impl Hub {
             return; // 30 s au plus
         }
         let pcm: Vec<f32> = bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
-        let Some(key) = self.engine.vault.get(akastan_core::secrets::names::ELEVENLABS_API_KEY) else {
-            self.route(ToClient::Hud(HudCommand::Show(akastan_core::hud::Card::new("scribe", akastan_core::hud::CardKind::Info, "Transcription en ligne").rows(vec![akastan_core::hud::Row::text("Clé ElevenLabs manquante : Réglages > Voix")]))));
-            return;
-        };
         let t0 = Instant::now();
-        let text = async {
-            let mut sc = akastan_voice::scribe::Scribe::connect(key.expose(), &akastan_voice::scribe::KEYTERMS).await?;
-            sc.feed(&pcm).await?;
-            let t = sc.commit(Duration::from_secs(5)).await?;
-            sc.close().await;
-            Ok::<_, akastan_voice::Error>(t.unwrap_or_default())
-        };
-        match text.await {
-            Ok(t) if !t.trim().is_empty() => {
-                self.engine.latency.lock().await.insert("scribe", t0.elapsed().as_millis() as u32);
-                self.heard(id, t, wake);
+        let online = match self.engine.vault.get(akastan_core::secrets::names::ELEVENLABS_API_KEY) {
+            Some(key) => {
+                let attempt = async {
+                    let mut sc = akastan_voice::scribe::Scribe::connect(key.expose(), &akastan_voice::scribe::KEYTERMS).await?;
+                    sc.feed(&pcm).await?;
+                    let t = sc.commit(Duration::from_secs(5)).await?;
+                    sc.close().await;
+                    Ok::<_, akastan_voice::Error>(t.unwrap_or_default())
+                };
+                match tokio::time::timeout(SCRIBE_DEADLINE, attempt).await {
+                    Ok(Ok(t)) => Some(t),
+                    Ok(Err(e)) => {
+                        tracing::warn!(erreur = %e, "Scribe (appareil) : transcription locale");
+                        None
+                    }
+                    Err(_) => {
+                        tracing::warn!("Scribe (appareil) trop lent : transcription locale");
+                        None
+                    }
+                }
             }
-            Ok(_) => {}
-            Err(e) => tracing::warn!(erreur = %e, "Scribe (appareil)"),
+            None => {
+                self.route(ToClient::Hud(HudCommand::Show(akastan_core::hud::Card::new("scribe", akastan_core::hud::CardKind::Info, "Transcription en ligne").rows(vec![akastan_core::hud::Row::text("Clé ElevenLabs manquante : Réglages > Voix. Transcription locale en attendant.")]))));
+                None
+            }
+        };
+        let text = match online {
+            Some(t) => {
+                self.engine.latency.lock().await.insert("scribe", t0.elapsed().as_millis() as u32);
+                t
+            }
+            None => match local_transcription(pcm).await {
+                Ok(t) => {
+                    self.engine.latency.lock().await.insert("scribe_repli", t0.elapsed().as_millis() as u32);
+                    t
+                }
+                Err(e) => {
+                    tracing::warn!(erreur = %e, "transcription locale indisponible : phrase perdue");
+                    return;
+                }
+            },
+        };
+        if !text.trim().is_empty() {
+            self.heard(id, text, wake);
         }
     }
 
@@ -272,9 +301,38 @@ impl Hub {
         self.aim_voice();
     }
 
+    /// Profil arrêté pour être reconstruit.
+    pub fn is_stale(&self) -> bool {
+        self.stale.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Reconstruit ce profil seul (comptes Google, services lus au démarrage) : la réponse partie, il s'arrête et
+    /// ses appareils se reconnectent, ce qui en démarre un neuf. Les autres profils ne bougent pas.
+    pub fn reload_soon(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            me.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+            me.stop().await;
+            let ids: Vec<String> = me.clients.lock().unwrap().keys().cloned().collect();
+            for id in ids {
+                me.kick(&id);
+            }
+        });
+    }
+
     pub async fn stop(&self) {
         let _ = self.home.send(HomeCommand::Stop);
         tokio::time::sleep(Duration::from_millis(300)).await; // la conversation en cours se ferme
         self.engine.shutdown().await;
     }
+}
+
+/// Délai total accordé à Scribe (connexion comprise) avant la transcription locale.
+const SCRIBE_DEADLINE: Duration = Duration::from_secs(6);
+
+/// Repli de Scribe : le modèle de transcription local du noyau (chargé une fois, partagé avec les appels).
+async fn local_transcription(pcm: Vec<f32>) -> anyhow::Result<String> {
+    let stt = akastan_voice::models::loaded().await?.2;
+    Ok(akastan_voice::home::whisper(stt, pcm, akastan_voice::home::STT_PROMPT).await?)
 }

@@ -3,7 +3,7 @@
 use super::*;
 
 impl SettingsWindow {
-    pub(super) fn models(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn models(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let s = self.draft.clone();
         let presets = div()
             .flex()
@@ -20,23 +20,28 @@ impl SettingsWindow {
         phone.extend(self.providers(|_| true));
         let night_cloud = self.is_cloud(&s.brain.night_provider);
         vec![
-            group(Some("Préréglages"), vec![row("Appliquer", "« Tout local » : rien ne sort de chez vous (sauf la voix si ElevenLabs).", presets)], None),
+            group(Some("Préréglages"), vec![row("Appliquer", "« Tout local » : rien ne sort, sauf la voix ElevenLabs.", presets)], None),
             group(Some("Cerveau"), vec![
                 self.choice_row("m-home", "Conversation à la maison", if self.is_cloud(&s.brain.voice_provider) { "En ligne : ce que vous dites part chez ce fournisseur." } else { "Local." }, self.providers(|_| true), &s.brain.voice_provider, |s, v| s.brain.voice_provider = v, cx),
                 self.choice_row("m-phone", "Conversation au téléphone", "Peut différer (un modèle plus rapide).", phone, &s.brain.phone_provider, |s, v| s.brain.phone_provider = v, cx),
-                self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions de la journée partent chez ce fournisseur." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
-                self.choice_row("m-local", "Modèle local (Vigile, données sensibles)", "Ollama du noyau ou serveur de votre réseau compatible OpenAI (vLLM, LM Studio, ferme de modèles…). Il lit tout ce qui arrive : jamais en ligne.", self.providers(|p| p.kind == ProviderKind::Ollama || p.local), &s.brain.local_provider, |s, v| s.brain.local_provider = v, cx),
-                row("Vigile (tri des mails, de la banque…)", "Modèle du fournisseur local (pour Ollama : réglable dans « Cerveau »).", div().text_size(px(12.0)).text_color(c_muted()).child(match s.provider(&s.brain.local_provider) { Some(p) if p.kind != ProviderKind::Ollama => p.model.clone(), _ => s.brain.vigile_model.clone() })),
-                self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées sur la première réponse ; ≈ 150 Mo de mémoire en permanence sur le noyau.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
-                self.stepper_row("m-budget", "Plafond mensuel", "Au-delà, les veilles s'arrêtent jusqu'au mois suivant ; les conversations continuent. 0 = aucun. Coûts dans Alfred Medic.", s.brain.monthly_budget_usd, 0.0, 500.0, 5.0, " $", |s, v| s.brain.monthly_budget_usd = v, cx),
+                self.choice_row("m-night", "Résumés et rangement de la nuit", if night_cloud { "⚠ En ligne : les transcriptions partent chez lui." } else { "Local : les transcriptions ne sortent pas." }, self.providers(|p| p.kind != ProviderKind::ClaudeCli), &s.brain.night_provider, |s, v| s.brain.night_provider = v, cx),
+                self.choice_row("m-local", "Modèle local (Vigile, données sensibles)", "Ollama ou serveur local compatible OpenAI. Jamais en ligne.", self.providers(|p| p.kind == ProviderKind::Ollama || p.local), &s.brain.local_provider, |s, v| s.brain.local_provider = v, cx),
+                match s.provider(&s.brain.local_provider) {
+                    Some(p) if p.kind != ProviderKind::Ollama => row("Vigile", "Modèle du fournisseur local.", div().w(px(220.0)).h(px(32.0)).px(px(12.0)).flex().items_center().rounded(px(7.0)).border(px(1.0)).border_color(P.secondary_border).bg(P.secondary_fill).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(div().truncate().child(p.model.clone()))),
+                    _ => self.text_row("m-vigile", "Vigile", "Modèle Ollama qui trie mails et banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx),
+                },
+                self.choice_row("m-heavy", "Cerveau fort", "Pour les tâches de réflexion ; sinon, la conversation.", { let mut v = vec![(String::new(), "Aucun".to_string())]; v.extend(self.providers(|_| true)); v }, &s.brain.heavy_provider, |s, v| s.brain.heavy_provider = v, cx),
+                self.stepper_row("m-timeout", "Délai de réponse", "Au-delà, la demande est abandonnée.", s.brain.timeout_secs as f64, 30.0, 600.0, 10.0, " s", |s, v| s.brain.timeout_secs = v as u64, cx),
+                self.toggle_row("m-warm", "Cerveau prêt d'avance", "1 à 3 s gagnées ; ≈ 150 Mo de mémoire en permanence.", s.brain.warm_session, |s, v| s.brain.warm_session = v, cx),
+                self.stepper_row("m-budget", "Plafond mensuel", "Au-delà, les veilles s'arrêtent. 0 = aucun plafond.", s.brain.monthly_budget_usd, 0.0, 500.0, 5.0, " $", |s, v| s.brain.monthly_budget_usd = v, cx),
             ], None),
             group(Some("Écoute et voix"), vec![
-                self.segmented_row("m-stt", "Transcription sur l'appareil", if s.voice.stt_device == "scribe" { "⚠ Scribe : après « Alfred », votre phrase part chez ElevenLabs (via le noyau, sans conservation)." } else { "« Auto » : grand modèle avec accélération graphique, plus petit sinon. Votre voix ne quitte pas l'appareil." }, &[("auto", "Auto"), ("turbo", "Grand"), ("small", "Petit"), ("scribe", "Scribe")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
-                self.segmented_row("m-end", "Fin de parole", "Smart Turn comprend qu'une phrase est finie ; « Silence » attend 0,7 s.", &[("smart_turn", "Smart Turn"), ("silence", "Silence")], &s.voice.endpoint, |s, v| s.voice.endpoint = v.into(), cx),
-                self.toggle_row("m-unload", "Libérer la transcription au repos", "≈ 1 Go rendu après 10 min sans conversation ; ≈ 1 s de plus sur la demande suivante.", s.voice.unload_idle, |s, v| s.voice.unload_idle = v, cx),
+                self.segmented_row("m-stt", "Transcription sur l'appareil", if s.voice.stt_device == "scribe" { "⚠ Scribe : votre phrase part chez ElevenLabs." } else { "Votre voix ne quitte pas l'appareil." }, &[("auto", "Parakeet"), ("turbo", "Whisper"), ("small", "Petit"), ("scribe", "Scribe")], &s.voice.stt_device, |s, v| s.voice.stt_device = v.into(), cx),
+                self.segmented_row("m-end", "Fin de parole", "Smart Turn devine la fin ; « Silence » attend 0,7 s.", &[("smart_turn", "Smart Turn"), ("silence", "Silence")], &s.voice.endpoint, |s, v| s.voice.endpoint = v.into(), cx),
+                self.toggle_row("m-unload", "Libérer la transcription au repos", "≈ 1 Go libéré après 10 min ; ≈ 1 s au réveil.", s.voice.unload_idle, |s, v| s.voice.unload_idle = v, cx),
                 self.segmented_row("m-call", "Transcription des appels", "Après la phrase secrète (elle, toujours en local).", &[("local", "Whisper local"), ("elevenlabs", "ElevenLabs Scribe")], if s.voice.stt_after_unlock == SttMode::Local { "local" } else { "elevenlabs" }, |s, v| s.voice.stt_after_unlock = if v == "local" { SttMode::Local } else { SttMode::Elevenlabs }, cx),
                 row("Voix d'Alfred", "ElevenLabs (clé et voix dans « Voix »).", div().text_size(px(12.0)).text_color(c_muted()).child("ElevenLabs")),
-            ], Some("Toujours locaux, non réglables : le mot « Alfred » (sinon le micro partirait en continu) et la phrase secrète au téléphone.")),
+            ], Some("Toujours locaux : le mot « Alfred » et la phrase secrète.")),
         ]
     }
 
@@ -52,14 +57,14 @@ impl SettingsWindow {
             .bg(c_card())
             .cursor_pointer()
             .hover(|d| d.bg(rgba(0xffffff0a)))
-            .child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Ici, les fournisseurs disponibles. Pour choisir lequel sert à quoi (conversation, téléphone, nuit…) :"))
+            .child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Lequel sert à quoi (conversation, téléphone, nuit…) :"))
             .child(div().text_size(px(12.0)).text_color(c_accent()).child("Modèles par besoin ›"))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.page = Page::Models;
                 cx.notify();
             }))
             .into_any_element();
-        let vigile = vec![self.text_row("vigile", "Modèle du Vigile", "Modèle Ollama du noyau ; toujours local : il lit vos mails et votre banque.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)];
+        let vigile = vec![self.text_row("vigile", "Modèle du Vigile", "Modèle Ollama du noyau, toujours local.", s.brain.vigile_model.clone(), |s, v| s.brain.vigile_model = v, window, cx)];
         let mut out = vec![to_models, self.advanced("vigile", vigile, cx)];
         let mut cards = Vec::new();
         for (i, p) in s.providers.iter().enumerate() {
@@ -75,7 +80,7 @@ impl SettingsWindow {
                 _ => true,
             };
             let st = if !p.enabled { ("Désactivé", rgb(0x8e8e93), String::new()) } else if ready { ("Prêt", c_success(), String::new()) } else { ("Clé manquante", c_warning(), String::new()) };
-            cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), cx));
+            cards.push(self.connection_card(&format!("prov-{i}"), "✦", Page::Brain.tint(), &p.label, kind, vec![format!("Modèle : {}", p.model)], st, Dialog::Provider(i), window, cx));
         }
         out.extend(tiles(cards));
         out.push(
@@ -86,7 +91,7 @@ impl SettingsWindow {
                 .gap(px(8.0))
                 .child(div().text_size(px(12.0)).text_color(c_muted()).child("Ajouter :"))
                 .children(CATALOGUE.iter().enumerate().map(|(n, c)| {
-                    small_button(SharedString::from(format!("add-prov-{n}")), c.label, n == 0).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    small_button(SharedString::from(format!("add-prov-{n}")), c.label, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         let c = &CATALOGUE[n];
                         this.open_dialog(Dialog::Provider(this.draft.providers.len()));
                         let _ = this.edit(|st| {
@@ -135,10 +140,10 @@ impl SettingsWindow {
         let key = |f: &str| format!("prov:{}:{f}", p.id);
         let mut rows = vec![header];
         let commit_label: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.label = v.trim().into() }));
-        rows.push(row("Nom", "", div().w(px(240.0)).child(self.input(&key("label"), &p.label, "", false, commit_label, window, cx))));
+        rows.push(field_row("Nom", "", 240.0, self.input(&key("label"), &p.label, "", false, commit_label, window, cx)));
         if p.kind != ProviderKind::ClaudeCli {
             let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.base_url = v.trim().into() }));
-            rows.push(row("Adresse de l'API", "HTTPS pour un service distant.", div().w(px(240.0)).child(self.input(&key("url"), &p.base_url, "https://…/v1", false, c, window, cx))));
+            rows.push(field_row("Adresse de l'API", "HTTPS pour un service distant.", 240.0, self.input(&key("url"), &p.base_url, "https://…/v1", false, c, window, cx)));
         }
         let c: Commit = Rc::new(move |this, v| this.edit(|s| if let Some(p) = at(s, i) { p.model = v.trim().into() }));
         let loading = self.models_loading.contains(&p.id);
@@ -152,7 +157,7 @@ impl SettingsWindow {
                 cx.notify();
             }))
         };
-        rows.push(row("Modèle", "Identifiant exact chez ce fournisseur, ou choisi dans sa liste.", div().flex().items_center().gap(px(8.0)).child(div().w(px(240.0)).child(self.input(&key("model"), &p.model, "", false, c, window, cx))).child(fetch)));
+        rows.push(row("Modèle", "Identifiant exact, ou choisi dans la liste.", div().flex().items_center().gap(px(8.0)).child(div().w(px(240.0)).child(self.input(&key("model"), &p.model, "", false, c, window, cx))).child(fetch)));
         if let Some(list) = self.provider_models.get(&p.id) {
             let q = p.model.to_lowercase();
             let near: Vec<&String> = list.iter().filter(|m| q.is_empty() || m.to_lowercase().contains(&q)).collect();
@@ -169,6 +174,15 @@ impl SettingsWindow {
             }));
             let hint = if more > 0 { format!("{} modèles ; {more} de plus : tapez une partie du nom pour filtrer.", list.len()) } else { format!("{} modèles chez ce fournisseur.", list.len()) };
             rows.push(row("", &hint, chips));
+        }
+        if matches!(p.kind, ProviderKind::OpenAi | ProviderKind::Ollama) {
+            let chips = div().flex().flex_wrap().gap(px(6.0)).children([("", "Auto"), ("none", "Aucune"), ("low", "Faible"), ("medium", "Moyenne"), ("high", "Forte")].into_iter().map(|(v, label)| {
+                chip(SharedString::from(format!("{}-{v}", key("effort"))), label, p.reasoning_effort == v).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    let _ = this.edit(|s| if let Some(p) = s.providers.get_mut(i) { p.reasoning_effort = v.into() });
+                    cx.notify();
+                }))
+            }));
+            rows.push(row("Réflexion", "Moins de réflexion : réponse plus rapide.", chips));
         }
         if p.kind == ProviderKind::Anthropic {
             rows.push(self.secret_row(secrets::provider_key(&p.id), "Clé d'API", window, cx));

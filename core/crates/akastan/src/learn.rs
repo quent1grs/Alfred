@@ -107,6 +107,8 @@ mod imp {
         fn CGRectMakeWithDictionaryRepresentation(dict: Ref, rect: *mut CGRect) -> bool;
         static kCGWindowOwnerPID: Ref;
         static kCGWindowBounds: Ref;
+        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
     }
     unsafe extern "C" {
         static _dispatch_main_q: c_void;
@@ -230,6 +232,26 @@ mod imp {
             }
         }
         false
+    }
+
+    /// Le point est-il dans la barre des menus d'un écran ? L'icône d'Alfred y vit, et la liste des fenêtres ne
+    /// la montre pas toujours comme une fenêtre d'Alfred : la requête d'accessibilité y passe alors par le fil
+    /// principal (plantages du 10/12 en cliquant l'icône).
+    fn in_menu_bar(x: f64, y: f64) -> bool {
+        // barre des menus : 24 pt, jusqu'à 38 pt sous l'encoche ; marge gardée
+        const BAND: f64 = 44.0;
+        let mut ids = [0u32; 16];
+        let mut n = 0u32;
+        // SAFETY : tableau de 16 places donné avec sa taille ; CGDisplayBounds lit un écran actif.
+        unsafe {
+            if CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) != 0 {
+                return true; // dans le doute, le fil principal
+            }
+            ids[..n as usize].iter().any(|&d| {
+                let r = CGDisplayBounds(d);
+                x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + BAND
+            })
+        }
     }
 
     /// Akastan est-il l'app au premier plan ?
@@ -465,7 +487,7 @@ mod imp {
                         && !hit.is_null();
                     ok.then(|| describe(Owned(hit).0))
                 };
-                let described = if own_window_at(at.x, at.y) { on_main(probe) } else { probe() };
+                let described = if in_menu_bar(at.x, at.y) || own_window_at(at.x, at.y) { on_main(probe) } else { probe() };
                 if let Some((role, name)) = described
                     && !role.is_empty()
                 {

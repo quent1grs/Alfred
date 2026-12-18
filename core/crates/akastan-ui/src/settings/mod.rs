@@ -32,20 +32,51 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::design::{self as ds, Palette, alpha};
 
-/// Les réglages suivent la palette sombre du design system : encre, fond liquide, verre fumé.
-const P: Palette = Palette::dark();
+/// Palette sombre du design system, assagie façon Linear : accent indigo, bouton principal blanc perle,
+/// boutons secondaires mats sans biseau.
+const P: Palette = Palette {
+    accent: ds::rgba_const(0x5e6ad2ff),
+    accent_soft: ds::rgba_const(0x5e6ad233),
+    on_accent: ds::rgba_const(0x0b0c0eff),
+    button_top: ds::rgba_const(0xf4f4f6ff),
+    button_bottom: ds::rgba_const(0xf4f4f6ff),
+    button_top_hover: ds::rgba_const(0xffffffff),
+    button_bottom_hover: ds::rgba_const(0xffffffff),
+    button_pressed_top: ds::rgba_const(0xd4d4d8ff),
+    button_pressed_bottom: ds::rgba_const(0xd4d4d8ff),
+    button_border: ds::rgba_const(0xf4f4f6ff),
+    button_border_hover: ds::rgba_const(0xffffffff),
+    button_bevel: ds::rgba_const(0xffffff00),
+    secondary_fill: ds::rgba_const(0x1c1f26ff),
+    secondary_hover: ds::rgba_const(0x252831ff),
+    secondary_border: ds::rgba_const(0xffffff14),
+    secondary_bevel: ds::rgba_const(0xffffff00),
+    secondary_text: ds::rgba_const(0xd4d4d8ff),
+    ..Palette::dark()
+};
 
+/// Fond principal façon Linear : encre presque noire, surfaces un cran au-dessus, filets à 8 %.
 fn c_window() -> Rgba {
-    P.window
+    rgb(0x0b0c0e)
 }
 fn c_sidebar() -> Rgba {
-    alpha(rgb(0xffffff), 0.025)
+    rgb(0x111216)
 }
 fn c_card() -> Rgba {
-    P.surface
+    rgb(0x16181e)
 }
 fn c_sep() -> Rgba {
-    P.line
+    rgba(0xffffff14)
+}
+/// Groupe encadré façon Linear : surface un cran au-dessus du fond, bord à 6 %, filets internes à 4 %.
+fn c_group() -> Rgba {
+    rgb(0x16181e)
+}
+fn c_group_border() -> Rgba {
+    rgba(0xffffff14)
+}
+fn c_inner_sep() -> Rgba {
+    rgba(0xffffff0a)
 }
 fn c_text() -> Rgba {
     P.text
@@ -99,16 +130,6 @@ enum Page {
 }
 
 impl Page {
-    /// Les pages du quotidien, visibles pour tout le monde.
-    const MAIN: [Page; 10] = [Page::Account, Page::General, Page::Voice, Page::Mail, Page::Phone, Page::Memory, Page::Reminders, Page::Privacy, Page::Admin, Page::Advanced];
-
-    /// Pages techniques, rangées sous « Avancé » (montrées quand on y est, ou par la recherche).
-    const ADVANCED: [Page; 8] = [Page::Home, Page::Models, Page::Brain, Page::Connectors, Page::Mcp, Page::Map, Page::Medic, Page::Devices];
-
-    fn is_advanced(self) -> bool {
-        Self::ADVANCED.contains(&self)
-    }
-
     /// Pages qui règlent le serveur : l'administrateur seulement (le noyau refuse de toute façon le reste).
     fn allowed(self, admin: bool) -> bool {
         admin || !matches!(self, Page::Admin | Page::Brain | Page::Models | Page::Home | Page::Medic)
@@ -148,7 +169,7 @@ impl Page {
             Page::Home => "État d'Alfred",
             Page::General => "Profil",
             Page::Brain => "Fournisseurs",
-            Page::Mcp => "Outils MCP",
+            Page::Mcp => "MCP & API REST",
             Page::Connectors => "Services",
             Page::Voice => "Voix",
             Page::Phone => "Téléphone",
@@ -163,29 +184,7 @@ impl Page {
             Page::Medic => "Alfred Medic",
         }
     }
-    fn glyph(self) -> &'static str {
-        match self {
-            Page::Mail => "✉",
-            Page::Advanced => "⚙",
-            Page::Home => "⌂",
-            Page::General => "☺",
-            Page::Brain => "✦",
-            Page::Mcp => "⌘",
-            Page::Connectors => "⇄",
-            Page::Voice => "◉",
-            Page::Phone => "☏",
-            Page::Memory => "✎",
-            Page::Reminders => "⏰",
-            Page::Privacy => "⛨",
-            Page::Admin => "♛",
-            Page::Account => "◉",
-            Page::Models => "◈",
-            Page::Map => "◎",
-            Page::Devices => "▭",
-            Page::Medic => "✚",
-        }
-    }
-    /// Couleur de la pastille, comme les icônes de Réglages Système.
+
     fn tint(self) -> Rgba {
         match self {
             Page::Mail => c_danger(),
@@ -232,7 +231,73 @@ impl Page {
     }
 }
 
+/// Les six sections de la barre latérale : chacune affiche ses pages l'une sous l'autre, sur une seule page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    General,
+    Services,
+    Voice,
+    Mcp,
+    System,
+    Admin,
+}
+
+impl Section {
+    const ALL: [Section; 6] = [Section::General, Section::Services, Section::Voice, Section::Mcp, Section::System, Section::Admin];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::General => "Général",
+            Section::Services => "Comptes et services",
+            Section::Voice => "Voix et modèles",
+            Section::Mcp => "MCP & API REST",
+            Section::System => "Système et confidentialité",
+            Section::Admin => "Administration",
+        }
+    }
+
+    fn glyph(self) -> &'static str {
+        match self {
+            Section::General => "☺",
+            Section::Services => "⇄",
+            Section::Voice => "◉",
+            Section::Mcp => "⌘",
+            Section::System => "⛨",
+            Section::Admin => "✱",
+        }
+    }
+
+    /// Pages de la section, dans l'ordre d'affichage.
+    fn pages(self) -> &'static [Page] {
+        match self {
+            Section::General => &[Page::Account, Page::General, Page::Reminders],
+            Section::Services => &[Page::Connectors, Page::Phone],
+            Section::Voice => &[Page::Voice, Page::Models, Page::Brain],
+            Section::Mcp => &[Page::Mcp],
+            Section::System => &[Page::Privacy, Page::Medic, Page::Devices, Page::Home, Page::Map, Page::Memory],
+            Section::Admin => &[Page::Admin],
+        }
+    }
+}
+
+impl Page {
+    fn section(self) -> Section {
+        match self {
+            Page::Mail | Page::Connectors | Page::Phone => Section::Services,
+            Page::Voice | Page::Models | Page::Brain => Section::Voice,
+            Page::Mcp => Section::Mcp,
+            Page::Advanced | Page::Memory | Page::Privacy | Page::Devices | Page::Home | Page::Medic | Page::Map => Section::System,
+            Page::Admin => Section::Admin,
+            Page::Account | Page::General | Page::Reminders => Section::General,
+        }
+    }
+}
+
 type Commit = Rc<dyn Fn(&mut SettingsWindow, String) -> Result<(), String>>;
+/// Choix d'un menu déroulant.
+type Pick = Rc<dyn Fn(&mut SettingsWindow, String)>;
+/// « + Connecter » d'une carte du catalogue.
+type Connect = Box<dyn Fn(&mut SettingsWindow, &mut Context<SettingsWindow>)>;
 
 mod account;
 mod admin;
@@ -248,6 +313,10 @@ mod profile;
 mod reminders;
 mod voice;
 mod widgets;
+mod inspector;
+mod rest;
+
+use inspector::{GoogleView, NARROW_W, app_logo};
 
 use widgets::*;
 
@@ -264,14 +333,14 @@ enum Dialog {
 type ServiceSpec = (&'static str, &'static str, &'static str, u32, &'static str, &'static str, Option<&'static str>);
 
 const SERVICES: [ServiceSpec; 8] = [
-    ("gmail", "Gmail", "✉", 0xff453a, "Mails reçus en temps réel, triés par le Vigile ; brouillons et envois avec votre accord.", "Gmail", Some("gmail")),
+    ("gmail", "Gmail", "✉", 0xff453a, "Mails triés par le Vigile ; envois avec votre accord.", "Gmail", Some("gmail")),
     ("agenda", "Agenda", "▦", 0xff9f0a, "Rendez-vous à venir et conflits ; lecture seule.", "Agenda", None),
-    ("banque", "Banque", "€", 0x30d158, "Soldes, prélèvements à venir, trésorerie projetée (Enable Banking ou GoCardless, lecture seule).", "Banque", None),
-    ("internet", "Internet", "◍", 0x0a84ff, "Recherche avec les moteurs de votre choix (essayés dans l'ordre) et lecture de pages.", "Internet", Some("internet")),
+    ("banque", "Banque", "€", 0x30d158, "Soldes et prélèvements à venir, en lecture seule.", "Banque", None),
+    ("internet", "Internet", "◍", 0x0a84ff, "Recherche web et lecture de pages.", "Internet", Some("internet")),
     ("marches", "Marchés", "↗", 0xbf5af2, "Cours, variation du jour, courbes dans le HUD, alertes.", "Marchés", Some("marches")),
     ("github", "GitHub", "⌥", 0x636366, "Notifications, issues et revues qui vous concernent.", "GitHub", None),
-    ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets et lieux autour (OpenStreetMap) ; transports en commun (Navitia).", "Cartes", None),
-    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état (niveau, bac plein, passages du chat) et commandes (nettoyer, désodoriser…).", "PetKit", None),
+    ("cartes", "Cartes", "⌖", 0x64d2ff, "Adresses, trajets, lieux et transports en commun.", "Cartes", None),
+    ("petkit", "PetKit", "✿", 0xff9f0a, "Litière Pura Max : état et commandes.", "PetKit", None),
 ];
 
 struct Field {
@@ -337,6 +406,14 @@ pub struct SettingsWindow {
     failed: std::collections::HashSet<&'static str>,
     /// Banques reliées par Enable Banking (demandées une fois à l'ouverture de la page).
     bank_links: Option<Vec<akastan_link::proto::BankLinkInfo>>,
+    /// Capacités du noyau (badge « Indisponible sur ce serveur », autorisations du Mac du noyau).
+    caps: Option<akastan_link::proto::Capabilities>,
+    /// Voix ElevenLabs du serveur (identifiant, nom).
+    voices: Option<Vec<(String, String)>>,
+    /// Connexion Google ouverte par l'administrateur sur le noyau.
+    sso_google: Option<bool>,
+    /// Connexion d'un compte Google en cours (fenêtre du navigateur ouverte).
+    google_busy: bool,
     bank_name: String,
     bank_return: String,
     /// Autorisation ouverte dans le navigateur (en attente de l'adresse de retour).
@@ -352,6 +429,10 @@ pub struct SettingsWindow {
     sso_cfg: Option<akastan_link::proto::SsoConfigInfo>,
     /// Saisies de la page Administration (identifiants OAuth, invitation), envoyées par leur bouton.
     admin_draft: HashMap<String, String>,
+    /// Comptes et services, Outils MCP : portée « Serveur Akastan » (administrateur), onglet, inspecteur Google.
+    scope_server: bool,
+    svc_tab: u8,
+    google_view: Option<GoogleView>,
     /// Modèles annoncés par chaque fournisseur (lus chez lui à la demande), et ceux en cours de lecture.
     provider_models: HashMap<String, Vec<String>>,
     models_loading: std::collections::HashSet<String>,
@@ -362,9 +443,11 @@ pub struct SettingsWindow {
     /// Dernier enregistrement (« ✓ Enregistré » dans l'en-tête).
     saved_at: Option<std::time::Instant>,
     saved_timer: bool,
+    /// Sauvegarde automatique prévue à cet instant, et sa minuterie armée.
+    autosave_at: Option<std::time::Instant>,
+    autosave_armed: bool,
     /// Profil de l'accueil (prénom, formule, âge), gardé sur ce Mac.
     profile: crate::services::Profile,
-    aurora: Entity<crate::design::aurora::Aurora>,
     dark_applied: bool,
     /// Lien au noyau, pour l'enregistrement de la voix (ses phrases se jugent sur ce Mac).
     remote: Remote,
@@ -417,7 +500,9 @@ impl SettingsWindow {
         let sub = cx.subscribe_in(&search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let q = s.read(cx).value().to_lowercase();
-                if let Some(p) = Page::MAIN.into_iter().chain(Page::ADVANCED).find(|p| p.allowed(this.admin) && matches_query(*p, &q)) {
+                if !q.is_empty()
+                    && let Some(p) = Section::ALL.into_iter().flat_map(|sec| sec.pages().iter().copied()).find(|p| p.allowed(this.admin) && matches_query(*p, &q))
+                {
                     this.page = p;
                 }
                 cx.notify();
@@ -460,6 +545,10 @@ impl SettingsWindow {
             in_flight: Default::default(),
             failed: Default::default(),
             bank_links: None,
+            caps: None,
+            voices: None,
+            sso_google: None,
+            google_busy: false,
             bank_name: String::new(),
             bank_return: String::new(),
             bank_waiting: None,
@@ -470,14 +559,18 @@ impl SettingsWindow {
             accounts_cache: None,
             sso_cfg: None,
             admin_draft: HashMap::new(),
+            scope_server: false,
+            svc_tab: 0,
+            google_view: None,
             provider_models: HashMap::new(),
             models_loading: Default::default(),
             local,
             open: Default::default(),
             saved_at: None,
             saved_timer: false,
+            autosave_at: None,
+            autosave_armed: false,
             profile: crate::services::Profile::load(),
-            aurora: cx.new(crate::design::aurora::Aurora::new),
             dark_applied: false,
             remote: link,
             calib: None,
@@ -523,7 +616,10 @@ impl SettingsWindow {
                 self.provider_models.insert(id, models);
             }
             Ok(Response::Me { account }) => self.me = Some(account),
-            Ok(Response::SsoProviders { .. }) | Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
+            Ok(Response::Capabilities { caps }) => self.caps = Some(caps),
+            Ok(Response::Voices { voices }) => self.voices = Some(voices),
+            Ok(Response::SsoProviders { google, .. }) => self.sso_google = Some(google),
+            Ok(Response::SsoUrl { .. }) | Ok(Response::SignedIn { .. }) | Ok(Response::MailLinked { .. }) => {}
             Ok(Response::Done) if self.pw_pending => {
                 self.pw_pending = false;
                 self.toast = Some(("Mot de passe changé.".into(), false));
@@ -572,8 +668,11 @@ impl SettingsWindow {
                 self.mcp_detect.insert(name, (mode, detail));
             }
             Ok(Response::McpAuthSet { name, auth }) => {
-                if matches!(auth, McpAuth::Key { .. }) {
+                if matches!(auth, McpAuth::Key { .. } | McpAuth::Query { .. }) {
                     self.secrets.insert(format!("mcp:{name}:__key"));
+                }
+                if matches!(auth, McpAuth::Oauth) {
+                    self.secrets.insert(format!("mcp:{name}:__oauth"));
                 }
                 self.mcp_busy.remove(&name);
                 self.mcp_tools_asked.remove(&name);
@@ -583,6 +682,13 @@ impl SettingsWindow {
                 self.mcp_tools.remove(&name);
             }
             Ok(Response::McpOauthUrl { url, .. }) => crate::tiles::open_url(&url),
+            Ok(Response::RestDetected { name, auth, detail }) => {
+                self.mcp_busy.remove(&name);
+                self.mcp_detect.insert(name.clone(), ("rest".into(), detail));
+                self.set_mcp_auth(&name, auth);
+                self.mcp_tools.remove(&name);
+                self.mcp_tools_asked.remove(&name);
+            }
             Ok(Response::McpTools { name, tools }) => {
                 self.mcp_busy.remove(&format!("tools:{name}"));
                 self.mcp_tools.insert(name, tools);
@@ -592,6 +698,14 @@ impl SettingsWindow {
                     self.tries.insert(n, (ok, latency_ms, detail));
                 }
             }
+        }
+    }
+
+    /// Relit les réglages : Alfred vient d'en changer un (ou de l'annuler).
+    pub fn reload(&mut self) {
+        // des changements pas encore enregistrés dans la fenêtre ne sont pas écrasés
+        if self.loaded && self.draft == self.settings && self.pending_secrets.is_empty() && self.pending_deletes.is_empty() {
+            self.send(Request::Settings);
         }
     }
 
@@ -610,10 +724,57 @@ impl SettingsWindow {
         }
     }
 
-    /// Modifie le brouillon ; rien ne part au noyau avant « Enregistrer ».
+    /// Modifie le brouillon ; il part tout seul au noyau un instant plus tard (sauvegarde automatique).
     fn edit(&mut self, f: impl FnOnce(&mut Settings)) -> Result<(), String> {
         f(&mut self.draft);
+        self.autosave_at = Some(std::time::Instant::now() + std::time::Duration::from_millis(350));
         Ok(())
+    }
+
+    /// Ce qui ne part pas tout seul : l'adresse de mise à jour (une faute couperait les mises à jour), à confirmer.
+    fn autosaved(&self) -> Settings {
+        let mut next = self.draft.clone();
+        next.general.update_url = self.settings.general.update_url.clone();
+        next
+    }
+
+    /// Sauvegarde automatique : tout le brouillon vérifié, sauf ce qui demande une confirmation. Les fenêtres de
+    /// service (clés, fournisseurs, MCP) gardent leur propre « Enregistrer ».
+    fn autosave(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let next = self.autosaved();
+        if next == self.settings {
+            return;
+        }
+        if let Err(e) = next.validate() {
+            self.toast = Some((format!("Pas encore enregistré : {e}"), true));
+            return;
+        }
+        let _ = self.commit(next, HashMap::new(), Default::default());
+    }
+
+    /// Arme la sauvegarde automatique (une minuterie à la fois).
+    fn autosave_tick(&mut self, cx: &mut Context<Self>) {
+        let Some(at) = self.autosave_at else { return };
+        if self.autosave_armed {
+            return;
+        }
+        self.autosave_armed = true;
+        let wait = at.saturating_duration_since(std::time::Instant::now());
+        cx.spawn(async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |w, cx| {
+                w.autosave_armed = false;
+                if w.autosave_at.is_some_and(|t| t <= std::time::Instant::now()) {
+                    w.autosave_at = None;
+                    w.autosave();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_secret(&mut self, name: &str, value: &str) -> Result<(), String> {
@@ -734,7 +895,9 @@ impl SettingsWindow {
             self.toast = Some((e.to_string(), true));
             return Err((secrets, deletes));
         }
-        let services = |s: &Settings| (s.mail.clone(), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
+        // comptes Google : le noyau reconstruit le profil de lui-même
+        let mail = |s: &Settings| akastan_core::settings::Mail { google_accounts: Vec::new(), ..s.mail.clone() };
+        let services = |s: &Settings| (mail(s), s.calendar.clone(), s.bank.clone(), s.github.clone(), s.markets.clone());
         // clés lues par le noyau à son démarrage seulement
         let service_secret = |n: &str| {
             [
@@ -801,120 +964,124 @@ impl SettingsWindow {
         self.dialog_base = None;
     }
 
-    /// Fenêtre de configuration : en-tête, champs, Tester / Annuler / Enregistrer.
-    fn dialog_view(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (title, subtitle, glyph, tint, body, footer, test): (String, String, String, Rgba, Vec<AnyElement>, Option<&'static str>, Option<String>) = match &d {
+    /// L'élément visé par le réglage ouvert existe-t-il encore ?
+    fn dialog_exists(&self, d: &Dialog) -> bool {
+        match d {
+            Dialog::Service(id) => SERVICES.iter().any(|x| x.0 == *id),
+            Dialog::Provider(i) => *i < self.draft.providers.len(),
+            Dialog::Mcp(i) => *i < self.draft.mcp.len(),
+        }
+    }
+
+    /// L'essai a-t-il de quoi tourner ? Pas sans la clé qu'il demande.
+    fn testable(&self, d: &Dialog) -> bool {
+        match d {
+            Dialog::Service(id) => self.service_configured(id),
+            Dialog::Provider(i) => self.draft.providers.get(*i).is_some_and(|p| match p.kind {
+                ProviderKind::OpenAi | ProviderKind::Anthropic if !p.local => {
+                    let k = secrets::provider_key(&p.id);
+                    self.secrets.contains(&k) || self.pending_secrets.contains_key(&k)
+                }
+                _ => true,
+            }),
+            Dialog::Mcp(_) => true,
+        }
+    }
+
+    /// Réglage d'une connexion, déplié sous sa ligne (plus de fenêtre flottante) : champs, puis Tester / Annuler /
+    /// Enregistrer. Rien n'est enregistré avant « Enregistrer » : il contient des clés.
+    fn inline_panel(&mut self, d: Dialog, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.dialog.as_ref() != Some(&d) {
+            return None;
+        }
+        let (body, footer, test): (Vec<AnyElement>, Option<&'static str>, Option<String>) = match &d {
             Dialog::Service(id) => {
-                let (_, t, g, tint, purpose, _, test) = SERVICES.iter().find(|x| x.0 == *id).copied()?;
+                let test = SERVICES.iter().find(|x| x.0 == *id)?.6;
                 let (rows, footer) = self.service_rows(id, window, cx);
-                (t.into(), purpose.into(), g.into(), rgb(tint), rows, footer, test.map(String::from))
+                // le voyant d'état suffit pour un service : pas de bouton « Tester »
+                let _ = test;
+                (rows, footer, None)
             }
             Dialog::Provider(i) => {
                 let p = self.draft.providers.get(*i)?.clone();
                 let el = self.provider_group(*i, &p, window, cx);
-                (p.label.clone(), "Fournisseur de modèles".into(), "✦".into(), Page::Brain.tint(), vec![el], None, Some(format!("fournisseur:{}", p.id)))
+                (vec![el], None, Some(format!("fournisseur:{}", p.id)))
             }
             Dialog::Mcp(i) => {
                 let m = self.draft.mcp.get(*i)?.clone();
                 let el = self.mcp_group(*i, &m, window, cx);
-                (m.name.clone(), "Serveur MCP : de nouveaux outils pour Alfred".into(), "⌘".into(), Page::Mcp.tint(), vec![el], Some("Ajoutez seulement des serveurs de confiance : leurs outils agissent pour Alfred. Les actions qui écrivent demandent votre accord."), Some(format!("mcp:{}", m.name)))
+                (vec![el], Some("Serveurs de confiance seulement : ils agissent pour Alfred."), Some(format!("mcp:{}", m.name)))
             }
         };
+        let testable = self.testable(&d);
         let result = test.as_ref().and_then(|t| self.tries.get(t).cloned());
-        let dialog_dirty = self.dialog_base.as_ref().is_none_or(|b| b.0 != self.draft || b.1 != self.pending_secrets || b.2 != self.pending_deletes);
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(20.0))
-            .py(px(16.0))
-            .border_b(px(0.5))
-            .border_color(c_sep())
-            .child(div().size(px(36.0)).rounded(px(9.0)).bg(tint).flex().items_center().justify_center().text_size(px(17.0)).text_color(rgb(0xffffff)).child(glyph))
-            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.0)).child(div().text_size(px(16.0)).font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_size(px(12.0)).text_color(c_muted()).child(subtitle)));
+        let dirty = self.dialog_base.as_ref().is_none_or(|b| b.0 != self.draft || b.1 != self.pending_secrets || b.2 != self.pending_deletes);
         let n = body.len();
         let content = div()
-            .id("dialog-body")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .px(px(20.0))
-            .py(px(16.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(div().flex().flex_col().rounded(px(10.0)).bg(c_card()).border(px(0.5)).border_color(rgba(0xffffff0f)).children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(0.5)).border_color(c_sep())).child(r))))
-                    .when_some(footer, |d, f| d.child(div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child(f.to_string()))),
-            );
-        let test_key = test.clone();
+            .px(px(16.0))
+            .py(px(4.0))
+            .flex()
+            .flex_col()
+            .children(body.into_iter().enumerate().map(move |(i, r)| div().when(i + 1 < n, |d| d.border_b(px(ds::HAIRLINE)).border_color(c_sep())).child(r)))
+            .when_some(footer, |d, f| d.child(div().pb(px(8.0)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(f.to_string())));
         let foot = div()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .px(px(20.0))
-            .py(px(14.0))
-            .border_t(px(0.5))
+            .px(px(16.0))
+            .py(px(10.0))
+            .border_t(px(ds::HAIRLINE))
             .border_color(c_sep())
-            .when_some(test_key, |d, t| {
-                d.child(small_button("dlg-test", "Tester", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    // l'essai porte sur ce qui est enregistré : on enregistre d'abord
-                    if this.dirty() {
-                        this.save_dialog();
-                        if this.toast.as_ref().is_some_and(|t| t.1) {
-                            cx.notify();
-                            return;
+            .when_some(test, |d, t| {
+                let b = small_button("dlg-test", "Tester", false);
+                d.child(if testable {
+                    b.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        // l'essai porte sur ce qui est enregistré : on enregistre d'abord
+                        if this.dirty() {
+                            this.save_dialog();
+                            if this.toast.as_ref().is_some_and(|t| t.1) {
+                                cx.notify();
+                                return;
+                            }
                         }
-                    }
-                    this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
-                    this.send(Request::Try { need: t.clone() });
-                    cx.notify();
-                })))
+                        this.tries.insert(t.clone(), (true, 0, "essai en cours…".into()));
+                        this.send(Request::Try { need: t.clone() });
+                        cx.notify();
+                    }))
+                } else {
+                    b.opacity(0.4).cursor_default()
+                })
             })
-            .child(div().flex_1().min_w_0().text_size(px(12.0)).truncate().when_some(result, |d, (ok, ms, detail)| {
+            .child(div().flex_1().min_w_0().text_size(px(ds::CAPTION.size)).truncate().when_some(result, |d, (ok, ms, detail)| {
                 let color = if detail.ends_with('…') { c_muted() } else if ok { c_success() } else { c_danger() };
                 d.text_color(color).child(if ms > 0 { format!("{} {detail} ({ms} ms)", if ok { "✓" } else { "✕" }) } else { detail })
             }))
-            .when(dialog_dirty, |d| {
+            .when(dirty, |d| {
                 d.child(small_button("dlg-cancel", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.close_dialog(false);
                     cx.notify();
                 })))
             })
-            .child(small_button("dlg-save", if dialog_dirty { "Tout enregistrer" } else { "Fermer" }, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .child(small_button("dlg-save", if dirty { "Enregistrer" } else { "Fermer" }, dirty).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.save_dialog();
                 if !this.toast.as_ref().is_some_and(|t| t.1) {
                     this.close_dialog(true);
                 }
                 cx.notify();
             })));
-        let toast = self.toast.clone().filter(|t| t.1);
-        let card = div()
-            .w(px(560.0))
-            .max_h(px(620.0))
-            .flex()
-            .flex_col()
-            .rounded(px(14.0))
-            .bg(c_window())
-            .border(px(0.5))
-            .border_color(rgba(0xffffff26))
-            .shadow_lg()
-            .child(header)
-            .child(content)
-            .when_some(toast, |d, (m, _)| d.child(div().px(px(20.0)).py(px(8.0)).text_size(px(12.0)).text_color(c_danger()).child(m)))
-            .child(foot);
+        let error = self.toast.clone().filter(|t| t.1);
         Some(
             div()
-                .id("dialog-backdrop")
-                .absolute()
-                .inset_0()
-                .bg(rgba(0x00000099))
+                .mb(px(12.0))
                 .flex()
-                .items_center()
-                .justify_center()
-                .occlude()
-                .child(card)
+                .flex_col()
+                .rounded(px(8.0))
+                .bg(c_card())
+                .border(px(1.0))
+                .border_color(c_sep())
+                .child(content)
+                .when_some(error, |d, (m, _)| d.child(div().px(px(16.0)).py(px(6.0)).text_size(px(ds::CAPTION.size)).text_color(c_danger()).child(m)))
+                .child(foot)
                 .into_any_element(),
         )
     }
@@ -929,49 +1096,38 @@ impl SettingsWindow {
         self.toast = None;
     }
 
-    fn nav_item(&self, p: Page, page: Page, cx: &mut Context<Self>) -> AnyElement {
-        let on = p == page;
+    fn nav_item(&self, sec: Section, current: Section, cx: &mut Context<Self>) -> AnyElement {
+        let on = sec == current;
+        let first = sec.pages()[0];
         div()
-            .id(SharedString::from(format!("nav-{}", p.title())))
+            .id(SharedString::from(format!("nav-{}", sec.title())))
             .flex()
             .items_center()
             .gap(px(ds::S3 - 2.0))
-            .h(px(36.0))
+            .h(px(32.0))
             .px(px(ds::S2))
-            .rounded(px(9.0))
-            .border(px(ds::BORDER))
-            .when(on, |d| d.bg(P.accent_soft).border_color(alpha(P.accent, 0.55)))
-            .when(!on, |d| d.border_color(alpha(P.line, 0.0)).hover(|s| s.bg(P.tertiary_hover)))
+            .rounded(px(6.0))
+            .when(on, |d| d.bg(P.surface_hover))
+            .when(!on, |d| d.hover(|s| s.bg(P.tertiary_hover)))
             .cursor_pointer()
-            // pastille de verre, glyphe monochrome : un seul accent dans toute la fenêtre
-            .child(
-                div()
-                    .size(px(24.0))
-                    .flex_none()
-                    .rounded(px(7.0))
-                    .bg(if on { alpha(P.accent, 0.22) } else { P.surface_hover })
-                    .border(px(ds::BORDER))
-                    .border_color(if on { alpha(P.accent, 0.5) } else { P.line })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .text_color(if on { P.text } else { P.text_secondary })
-                    .child(p.glyph()),
-            )
-            .child(div().text_size(px(14.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(p.title()))
+            .child(div().w(px(18.0)).flex_none().text_size(px(13.0)).text_color(if on { P.text } else { P.text_secondary }).child(sec.glyph()))
+            .child(div().flex_1().min_w_0().truncate().text_size(px(13.0)).text_color(if on { P.text } else { P.secondary_text }).when(on, |d| d.font_weight(FontWeight::MEDIUM)).child(sec.title()))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.page = p;
+                this.close_inspector();
+                this.open.retain(|o| !o.starts_with("menu:"));
+                this.page = first;
                 this.failed.clear();
                 this.notes_cache = None; // relue à chaque visite (Alfred a pu noter entre-temps)
-                if matches!(p, Page::Home | Page::Connectors | Page::Medic) {
-                    this.medic = None; // états à jour
-                }
+                this.medic = None; // états à jour
                 cx.notify();
             }))
             .into_any_element()
     }
 
+}
+
+fn section_matches(sec: Section, q: &str) -> bool {
+    q.is_empty() || sec.title().to_lowercase().contains(q) || sec.pages().iter().any(|p| matches_query(*p, q))
 }
 
 fn matches_query(p: Page, q: &str) -> bool {
@@ -981,57 +1137,6 @@ fn matches_query(p: Page, q: &str) -> bool {
 // ------------------------------------------------------------------ éléments
 
 impl SettingsWindow {
-    pub(super) fn advanced_page(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let describe = |p: Page| match p {
-            Page::Home => "État des services, version, actions rapides.",
-            Page::Models => "Quel modèle pour quel besoin.",
-            Page::Brain => "Fournisseurs d'intelligence et leurs clés.",
-            Page::Connectors => "Gmail, agenda, banque, Internet, marchés…",
-            Page::Mcp => "Serveurs d'outils supplémentaires.",
-            Page::Map => "Ce qui sort de chez vous, service par service.",
-            Page::Medic => "Diagnostic et essais de chaque service.",
-            Page::Devices => "Appairage, appareils, mises à jour.",
-            _ => "",
-        };
-        let admin = self.admin;
-        let cards: Vec<AnyElement> = Page::ADVANCED
-            .into_iter()
-            .filter(|p| p.allowed(admin))
-            .map(|p| {
-                ds::components::panel(ds::RADIUS_CARD, &P)
-                    .id(SharedString::from(format!("adv-{}", p.title())))
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(ds::S3))
-                    .p(px(ds::S4))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(P.surface_hover).border_color(P.line_strong))
-                    .child(div().size(px(32.0)).flex_none().rounded(px(8.0)).bg(P.surface_hover).border(px(ds::BORDER)).border_color(P.line).flex().items_center().justify_center().text_size(px(14.0)).text_color(P.text_secondary).child(p.glyph()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_size(px(ds::BODY.size)).font_weight(FontWeight::MEDIUM).child(p.title()))
-                            .child(div().text_size(px(ds::CAPTION.size)).text_color(c_muted()).child(describe(p))),
-                    )
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.page = p;
-                        if matches!(p, Page::Home | Page::Connectors | Page::Medic) {
-                            this.medic = None;
-                        }
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            })
-            .collect();
-        let mut out = vec![div().px(px(ds::S1)).text_size(px(ds::CAPTION.size)).text_color(c_muted()).child("Pour les curieux : rien ici n'est nécessaire au quotidien. Alfred règle tout seul l'appairage et son cerveau.").into_any_element()];
-        out.extend(tiles(cards));
-        out
-    }
 }
 
 impl Render for SettingsWindow {
@@ -1039,14 +1144,15 @@ impl Render for SettingsWindow {
         let query = self.search.read(cx).value().to_lowercase();
         let page = self.page;
         // micro fermé dès qu'on quitte la page Voix en plein enregistrement
-        if page != Page::Voice
+        if page.section() != Section::Voice
             && let Some((c, _)) = &self.calib
             && c.read(cx).listening()
         {
             c.update(cx, |c, _| c.stop());
         }
         let sidebar = div()
-            .w(px(236.0))
+            .w(px(220.0))
+            .flex_none()
             .h_full()
             .flex()
             .flex_col()
@@ -1055,39 +1161,68 @@ impl Render for SettingsWindow {
             .px(px(ds::S3))
             .bg(c_sidebar())
             .border_r(px(ds::HAIRLINE))
-            .border_color(P.line)
-            .child(div().mb(px(10.0)).child(Input::new(&self.search).cleanable(true)))
-            .children(Page::MAIN.into_iter().filter(|p| p.allowed(self.admin)).filter(|p| matches_query(*p, &query) || (*p == Page::Advanced && !query.is_empty() && Page::ADVANCED.iter().any(|a| matches_query(*a, &query)))).flat_map(|p| {
-                let mut items = vec![self.nav_item(p, page, cx)];
-                // pages techniques : sous « Avancé », seulement quand on y est ou qu'une recherche les vise
-                if p == Page::Advanced && (page == Page::Advanced || page.is_advanced() || !query.is_empty()) {
-                    items.extend(Page::ADVANCED.into_iter().filter(|a| a.allowed(self.admin) && matches_query(*a, &query)).map(|a| div().pl(px(ds::S4)).child(self.nav_item(a, page, cx)).into_any_element()));
-                }
-                items
-            }));
+            .border_color(c_sep())
+            .child(
+                div().mb(px(10.0)).child(
+                    Input::new(&self.search)
+                        .prefix(div().text_size(px(12.0)).text_color(c_muted()).child("⌕"))
+                        .suffix(div().px(px(5.0)).h(px(18.0)).flex().items_center().rounded(px(4.0)).border(px(1.0)).border_color(c_sep()).text_size(px(10.0)).text_color(c_faint()).child("⌘F")),
+                ),
+            )
+            .children({
+                let admin = self.admin;
+                let current = page.section();
+                Section::ALL
+                    .into_iter()
+                    .filter(|sec| sec.pages().iter().any(|p| p.allowed(admin)) && section_matches(*sec, &query))
+                    .map(|sec| self.nav_item(sec, current, cx))
+                    .collect::<Vec<_>>()
+            });
 
         let page = if page.allowed(self.admin) { page } else { Page::General };
-        let groups = match page {
-            Page::Mail => self.mail_page(cx),
-            Page::Advanced => self.advanced_page(cx),
-            Page::Home => self.home(cx),
-            Page::General => self.general(window, cx),
-            Page::Brain => self.brain(window, cx),
-            Page::Mcp => self.mcp(window, cx),
-            Page::Connectors => self.connectors(window, cx),
-            Page::Voice => self.voice(window, cx),
-            Page::Phone => self.phone(window, cx),
-            Page::Memory => self.memory(cx),
-            Page::Reminders => self.reminders_page(cx),
-            Page::Privacy => self.privacy(window, cx),
-            Page::Models => self.models(cx),
-            Page::Map => self.map(cx),
-            Page::Devices => self.devices_page(window, cx),
-            Page::Medic => self.medic_page(cx),
-            Page::Admin => self.admin_page(window, cx),
-            Page::Account => self.account_page(window, cx),
-        };
-        let groups = if self.loaded || matches!(page, Page::Devices | Page::Medic | Page::Home | Page::Advanced | Page::Admin | Page::Account) { groups } else { vec![loading("Connexion au noyau…")] };
+        let section = page.section();
+        let pages: Vec<Page> = section.pages().iter().copied().filter(|p| p.allowed(self.admin)).collect();
+        let mut groups = Vec::new();
+        for p in pages {
+            if p == Page::Phone && (self.svc_tab != 0 || self.scope_server) {
+                continue;
+            }
+            let part = match p {
+                Page::Home => self.home(cx),
+                Page::General => self.general(window, cx),
+                Page::Brain => self.brain(window, cx),
+                Page::Mcp => self.mcp(window, cx),
+                Page::Connectors => self.connectors(window, cx),
+                Page::Voice => self.voice(window, cx),
+                Page::Phone => self.phone(window, cx),
+                Page::Memory => self.memory(cx),
+                Page::Reminders => self.reminders_page(cx),
+                Page::Privacy => {
+                    // en haut, ce qui s'actionne : autorisations, apprentissage et apps exclues
+                    let mut v = vec![self.permissions_group(cx)];
+                    v.extend(self.learning_groups(window, cx));
+                    v.extend(self.privacy(window, cx));
+                    v
+                }
+                Page::Models => self.models(window, cx),
+                Page::Map => self.map(cx),
+                Page::Devices => self.devices_page(window, cx),
+                Page::Medic => self.medic_page(cx),
+                Page::Admin => {
+                    let mut v = self.admin_page(window, cx);
+                    if self.loaded {
+                        v.extend(self.phone_server(window, cx));
+                    }
+                    v
+                }
+                Page::Account => self.account_page(window, cx),
+                Page::Mail | Page::Advanced => Vec::new(),
+            };
+            let part = if self.loaded || matches!(p, Page::Devices | Page::Medic | Page::Home | Page::Admin | Page::Account) { part } else { vec![loading("Connexion au noyau…")] };
+            // chaque groupe porte déjà son titre : pas de second en-tête de page
+            groups.extend(part);
+        }
+        self.autosave_tick(cx);
         // « ✓ Enregistré » quelques secondes après chaque modification
         let saved = self.saved_at.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2));
         if saved && !self.saved_timer {
@@ -1102,29 +1237,68 @@ impl Render for SettingsWindow {
             .detach();
         }
         let toast = self.toast.clone();
-        let (dirty, needs_restart) = (self.dirty(), self.needs_restart);
+        // reste à confirmer : l'adresse de mise à jour, un réglage invalide, des clés à retirer
+        let url_pending = self.draft.general.update_url != self.settings.general.update_url;
+        let invalid = self.dialog.is_none() && { let n = self.autosaved(); n != self.settings && n.validate().is_err() };
+        let dirty = self.dialog.is_none() && (url_pending || invalid || !self.pending_deletes.is_empty());
+        let needs_restart = self.needs_restart;
+        let pending_text = if url_pending { "Nouvelle adresse de mise à jour : à confirmer." } else if invalid { "Réglage invalide : corrigez-le, il s'enregistrera tout seul." } else { "Clés à retirer du coffre." };
+        // colonne centrée de 880 px au plus : rien ne déborde à 760 px de fenêtre, pas de vide à droite en plein écran
+        let column = || div().w_full().max_w(px(880.0)).mx_auto().px(px(28.0));
+        // deux zones : barre latérale et contenu ; le détail d'un service ou d'un MCP remplace la liste
+        let win_w = window.viewport_size().width / px(1.0);
+        let narrow = win_w < NARROW_W;
+        let scoped = matches!(section, Section::Services | Section::Mcp);
+        let tabs = (section == Section::Services).then(|| self.service_tabs(cx));
+        let scope = scoped.then(|| self.scope_switch(cx));
+        let detail = self.inspector(narrow, window, cx);
+        let list_hidden = detail.is_some();
         let content = div()
             .flex_1()
+            .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .child(
+            .when_some(detail, |d, dr| {
+                d.child(
+                    div()
+                        .id(SharedString::from(format!("detail-{}", section.title())))
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .overflow_y_scroll()
+                        .child(column().pt(px(28.0)).pb(px(90.0)).child(dr)),
+                )
+            })
+            .when(!list_hidden, |d| {
+                d.child(
+                    div().flex_none().pt(px(36.0)).when(tabs.is_none(), |d| d.pb(px(ds::S3))).child(
+                        column()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(div().flex_1().min_w_0().truncate().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(section.title()))
+                                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P)))
+                                    .when_some(scope, |d, s| d.child(s)),
+                            )
+                            .when_some(tabs, |d, t| d.child(div().border_b(px(1.0)).border_color(c_sep()).child(t))),
+                    ),
+                )
+            })
+            .when(!list_hidden, |d| d.child(
                 div()
-                    .h(px(76.0))
-                    .flex()
-                    .items_end()
-                    .pb(px(ds::S3))
-                    .px(px(ds::S8))
-                    .child(div().flex_1().text_size(px(ds::TITLE.size)).line_height(px(ds::TITLE.line)).font_weight(FontWeight::SEMIBOLD).child(page.title()))
-                    .when(saved, |d| d.child(ds::components::toast("Enregistré", &P))),
-            )
-            .child(
-                div()
-                    .id("content")
+                    // une zone de défilement par section : chaque section s'ouvre en haut
+                    .id(SharedString::from(format!("content-{}", section.title())))
                     .flex_1()
+                    .min_w_0()
                     .overflow_y_scroll()
-                    .child(div().w_full().flex().flex_col().gap(px(ds::S6)).px(px(ds::S8)).pt(px(ds::S4)).pb(px(90.0)).max_w(px(760.0)).children(groups)),
-            )
+                    .child(column().flex().flex_col().gap(px(ds::S6)).pt(px(ds::S4)).pb(px(90.0)).children(groups)),
+            ))
             .when_some(toast, |d, (msg, err)| {
                 d.child(
                     div()
@@ -1150,7 +1324,7 @@ impl Render for SettingsWindow {
                         .bg(alpha(rgb(0x14141a), 0.92))
                         .when(dirty, |d| {
                             d.child(div().size(px(8.0)).rounded_full().bg(c_warning()))
-                                .child(div().flex_1().text_size(px(13.0)).child("Modifications non enregistrées"))
+                                .child(div().flex_1().text_size(px(13.0)).child(pending_text))
                                 .child(small_button("discard", "Annuler", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.discard();
                                     cx.notify();
@@ -1161,19 +1335,18 @@ impl Render for SettingsWindow {
                                 })))
                         })
                         .when(!dirty && needs_restart, |d| {
-                            d.child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Les services modifiés seront pris en compte au redémarrage du noyau."))
+                            d.child(div().flex_1().text_size(px(12.0)).text_color(c_muted()).child("Pris en compte au redémarrage du noyau."))
                                 .child(small_button("restart", "Redémarrer le noyau", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                     this.send(Request::RestartCore);
                                     this.needs_restart = false;
-                                    this.toast = Some(("Le noyau redémarre ; reconnexion automatique dans quelques secondes.".into(), false));
+                                    this.toast = Some(("Le noyau redémarre ; reconnexion dans quelques secondes.".into(), false));
                                     cx.notify();
                                 })))
                         }),
                 )
             });
 
-        let dialog = self.dialog.clone().and_then(|d| self.dialog_view(d, window, cx));
-        if self.dialog.is_some() && dialog.is_none() {
+        if self.dialog.as_ref().is_some_and(|d| !self.dialog_exists(d)) {
             self.close_dialog(true); // l'élément a été retiré
         }
         if !self.dark_applied {
@@ -1188,10 +1361,16 @@ impl Render for SettingsWindow {
             .font_family(FONT)
             .text_color(c_text())
             .bg(c_window())
-            .child(self.aurora.clone())
+            .on_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                // ⌘F : la recherche des réglages
+                if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
+                    let h = gpui_kit::Focusable::focus_handle(this.search.read(cx), cx);
+                    window.focus(&h, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(sidebar)
             .child(content)
-            .when_some(dialog, |d, dl| d.child(dl))
     }
 }
 
@@ -1200,7 +1379,7 @@ pub fn open(remote: Remote, events: UnboundedSender<HudEvent>, local: LocalCheck
     let opts = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions { title: Some("Réglages d'Akastan".into()), appears_transparent: true, traffic_light_position: Some(point(px(16.0), px(18.0))) }),
-        window_min_size: Some(size(px(860.0), px(560.0))),
+        window_min_size: Some(size(px(760.0), px(520.0))),
         focus: true,
         ..Default::default()
     };
@@ -1217,6 +1396,9 @@ fn read_key(req: &Request) -> Option<&'static str> {
         Request::Devices => "devices",
         Request::BankLinks => "banks",
         Request::Accounts => "accounts",
+        Request::Capabilities => "caps",
+        Request::Voices => "voices",
+        Request::SsoProviders => "sso",
         _ => return None,
     })
 }

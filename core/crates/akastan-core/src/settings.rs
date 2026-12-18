@@ -30,7 +30,6 @@ pub struct Settings {
     pub phone: Phone,
     pub finance: Finance,
     pub antispam: AntiSpam,
-    pub hud: Hud,
     pub markets: Markets,
     pub alarms: Alarms,
     pub search: Search,
@@ -62,11 +61,13 @@ pub struct Learning {
     pub days: u32,
     /// Journées actives déjà apprises (tenu par le noyau, la nuit).
     pub learned_days: u32,
+    /// Apps jamais relevées (noms tels que dans le Dock ; comparaison sans casse, nom partiel admis).
+    pub exclude_apps: Vec<String>,
 }
 
 impl Default for Learning {
     fn default() -> Self {
-        Self { enabled: true, days: 14, learned_days: 0 }
+        Self { enabled: true, days: 14, learned_days: 0, exclude_apps: vec!["1Password".into(), "Trousseaux d'accès".into(), "Keychain Access".into()] }
     }
 }
 
@@ -74,6 +75,11 @@ impl Learning {
     /// La période court encore (active et pas terminée).
     pub fn running(&self) -> bool {
         self.enabled && self.learned_days < self.days
+    }
+    /// Geste dans une app exclue (jamais gardé).
+    pub fn excluded(&self, app: &str) -> bool {
+        let app = app.to_lowercase();
+        !app.is_empty() && self.exclude_apps.iter().map(|x| x.trim().to_lowercase()).any(|x| !x.is_empty() && app.contains(&x))
     }
     /// Avancement, de 0 à 1.
     pub fn progress(&self) -> f32 {
@@ -319,7 +325,6 @@ impl Default for Settings {
             phone: Phone::default(),
             finance: Finance::default(),
             antispam: AntiSpam::default(),
-            hud: Hud::default(),
             markets: Markets::default(),
             search: Search::default(),
             maps: Maps::default(),
@@ -465,6 +470,8 @@ pub enum McpAuth {
     None,
     /// Clé fixe (coffre : `mcp:<nom>:__key`) envoyée dans `header`, précédée de `prefix` (« Bearer »).
     Key { header: String, prefix: String },
+    /// Clé fixe (coffre : `mcp:<nom>:__key`) ajoutée à l'adresse en paramètre `param` (API REST).
+    Query { param: String },
     /// OAuth 2.1 (jetons dans le coffre : `mcp:<nom>:__oauth`, renouvelés seuls).
     Oauth,
 }
@@ -512,6 +519,22 @@ pub enum McpTransport {
     Stdio { command: String, #[serde(default)] args: Vec<String>, #[serde(default)] env: Vec<String> },
     /// Serveur MCP distant (HTTP « streamable ») ; `headers` liste les en-têtes dont la valeur est dans le coffre.
     Http { url: String, #[serde(default)] headers: Vec<String> },
+    /// API REST décrite par un fichier OpenAPI (`spec`, JSON ou YAML) : chaque opération devient un outil.
+    /// `base_url` remplace l'adresse annoncée par le fichier ; `client_id` : application OAuth 2 déclarée chez le
+    /// fournisseur (son secret éventuel est dans le coffre, `mcp:<nom>:__client_secret`).
+    Rest {
+        spec: String,
+        #[serde(default)]
+        base_url: String,
+        #[serde(default)]
+        client_id: String,
+    },
+}
+
+impl McpTransport {
+    pub fn is_rest(&self) -> bool {
+        matches!(self, McpTransport::Rest { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -535,9 +558,13 @@ pub struct McpServer {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Mail {
+    /// Adresse Gmail ouverte par mot de passe d'application (connexion manuelle, IMAP).
     pub gmail_address: String,
     /// Expéditeurs traités comme du courrier ordinaire (pas d'analyse approfondie).
     pub standard_senders: Vec<String>,
+    /// Comptes Google reliés par OAuth (« Connecter un compte Google »), dans l'ordre : le premier dont les mails
+    /// sont suivis est la boîte principale (recherche, brouillons, envois).
+    pub google_accounts: Vec<GoogleAccount>,
 }
 
 impl Default for Mail {
@@ -545,7 +572,32 @@ impl Default for Mail {
         Self {
             gmail_address: String::new(),
             standard_senders: vec!["notifications@github.com".into(), "noreply@github.com".into()],
+            google_accounts: Vec::new(),
         }
+    }
+}
+
+impl Mail {
+    /// Adresse de Monsieur : le premier compte Google dont les mails sont suivis, sinon l'adresse manuelle.
+    pub fn primary_address(&self) -> String {
+        self.google_accounts.iter().find(|a| a.mail).map(|a| a.email.clone()).unwrap_or_else(|| self.gmail_address.clone())
+    }
+}
+
+/// Compte Google relié : ses jetons sont dans le coffre du profil ([`crate::secrets::google_key`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GoogleAccount {
+    pub email: String,
+    /// Mails suivis (Vigile et factures).
+    pub mail: bool,
+    /// Agenda Google lu.
+    pub calendar: bool,
+}
+
+impl Default for GoogleAccount {
+    fn default() -> Self {
+        Self { email: String::new(), mail: true, calendar: true }
     }
 }
 
@@ -666,7 +718,6 @@ pub struct Phone {
     pub ovh_login: String,
     pub ovh_domain: String,
     pub ovh_proxy: String,
-    pub ovh_number: String,
     /// Seul numéro de portable appelé (+33…).
     pub mobile_to: String,
     /// Compte SMS OVH (`sms-ab12345-1`) : envoi du code qui vérifie le numéro.
@@ -684,7 +735,6 @@ impl Default for Phone {
             ovh_login: String::new(),
             ovh_domain: String::new(),
             ovh_proxy: String::new(),
-            ovh_number: String::new(),
             mobile_to: String::new(),
             sms_service: String::new(),
             ring_seconds: 45,
@@ -721,22 +771,6 @@ impl Default for AntiSpam {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Hud {
-    /// Écran du HUD (0 = écran principal).
-    pub display: u32,
-    /// Délai avant que le HUD disparaisse une fois la conversation finie.
-    /// Plus utilisé (phase 4 : le HUD part avec Alfred, persistance apprise) ; gardé pour relire les anciens réglages.
-    pub hide_after_secs: u32,
-}
-
-impl Default for Hud {
-    fn default() -> Self {
-        Self { display: 0, hide_after_secs: 8 }
-    }
-}
-
 /// Préfixe des serveurs MCP personnels : réglés par la personne, en HTTPS seulement, clés dans son coffre.
 pub const PERSONAL_MCP: &str = "moi-";
 
@@ -762,7 +796,6 @@ impl Settings {
         p.ovh_login = f.ovh_login.clone();
         p.ovh_domain = f.ovh_domain.clone();
         p.ovh_proxy = f.ovh_proxy.clone();
-        p.ovh_number = f.ovh_number.clone();
         p.sms_service = f.sms_service.clone();
         p.max_minutes = f.max_minutes;
     }
@@ -995,6 +1028,17 @@ impl Settings {
                         return bad(format!("{} : variable invalide {v}", m.name));
                     }
                 }
+                McpTransport::Rest { spec, base_url, client_id } => {
+                    let personal = is_personal_mcp(&m.name);
+                    for u in [spec, base_url].into_iter().filter(|u| !u.is_empty()) {
+                        if !u.starts_with("https://") && (personal || !crate::llm::is_local_url(u)) {
+                            return bad(format!("{} : HTTPS obligatoire", m.name));
+                        }
+                    }
+                    if client_id.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                        return bad(format!("{} : identifiant OAuth invalide", m.name));
+                    }
+                }
                 McpTransport::Http { url, headers } => {
                     if !url.starts_with("https://") && !crate::llm::is_local_url(url) {
                         return bad(format!("{} : HTTPS obligatoire", m.name));
@@ -1036,6 +1080,16 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learning_skips_excluded_apps_and_primary_mail_follows_google() {
+        let l = Learning { exclude_apps: vec!["1password".into(), " ".into()], ..Default::default() };
+        assert!(l.excluded("1Password 8") && !l.excluded("Safari") && !l.excluded(""));
+        let mut m = Mail { gmail_address: "manuel@x.fr".into(), ..Default::default() };
+        assert_eq!(m.primary_address(), "manuel@x.fr");
+        m.google_accounts = vec![GoogleAccount { email: "a@gmail.com".into(), mail: false, calendar: true }, GoogleAccount { email: "b@gmail.com".into(), ..Default::default() }];
+        assert_eq!(m.primary_address(), "b@gmail.com");
+    }
 
     #[test]
     fn server_part_is_split_from_personal_part() {

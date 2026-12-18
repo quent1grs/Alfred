@@ -17,75 +17,22 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::{AudioOut, Mic, RATE, Speaker, level};
-use crate::stt::{VAD_FRAME, Vad, Whisper};
+use crate::stt::{Vad, Whisper};
 use crate::text::{Sentences, wake_request};
 use crate::tts::ElevenLabs;
 use crate::{Error, Result};
 
-/// Amorce donnée à Whisper : jamais le seul mot « Alfred, » (le modèle l'avalerait).
-const WAKE_PROMPT: &str = "Alfred, Akastan, Lyon, météo, rappelez-moi, je confirme";
+mod capture;
+mod lexical;
+mod segmenter;
+
+use capture::{Isolation, SystemCapture};
+use lexical::{Held, LexInput, LexicalQueue, WORD_MARGIN, WORD_SPAN, aligned, debug_clip, gentle_phrase, word_window};
+use segmenter::{BARGE_IN_SPEECH, END_SILENCE, MAX_SEGMENT, PRE_ROLL, STRICT_VOICE_SHIFT, VOICED_PROB, voice_of};
+pub use segmenter::{BargeGate, PATIENCE, STRICT_BARGE_SPEECH, Seg, Segmenter};
+
 /// Amorce du grand modèle : une phrase (une liste de mots le pousse à répondre par une liste).
 pub const STT_PROMPT: &str = "Monsieur s'adresse à Alfred, son majordome, à Lyon.";
-const PRE_ROLL: f32 = 0.35;
-const START_PROB: f32 = 0.6;
-const STOP_PROB: f32 = 0.35;
-const END_SILENCE: Duration = Duration::from_millis(700);
-/// Avec Smart Turn : silence à partir duquel on demande au modèle si la phrase est finie.
-const SEMANTIC_PAUSE: Duration = Duration::from_millis(400);
-/// Avec Smart Turn : certitude exigée que la phrase est finie (en dessous, on attend encore).
-const COMPLETE_PROB: f32 = 0.7;
-/// Pendant qu'Alfred parle, il faut au moins cela de parole continue pour l'interrompre (un bruit, un reste
-/// d'écho ne suffisent pas).
-const BARGE_IN_SPEECH: f32 = 0.5;
-/// Interruption : la voix doit dépasser le bruit de fond mesuré de 12 dB (proche du micro, pas la télé ni l'écho).
-const BARGE_IN_DB: f32 = 12.0;
-
-/// Garde de l'interruption (phase 6.3) : jamais sur un simple début de parole ; il faut `BARGE_IN_SPEECH` de
-/// parole continue (VAD) dont l'essentiel dépasse de 12 dB le bruit de fond mesuré hors parole. L'empreinte de
-/// la voix de Monsieur s'ajoutera avec l'enrôlement (phase 6.2).
-#[derive(Debug, Default)]
-pub struct BargeGate {
-    /// Bruit de fond (RMS, moyenne glissante hors parole).
-    floor: f32,
-    speech: usize,
-    loud: usize,
-}
-
-impl BargeGate {
-    /// Un bloc du micro ; `speaking` : une phrase est en cours (VAD). `true` : il faut interrompre.
-    pub fn feed(&mut self, block: &[f32], speaking: bool) -> bool {
-        let rms = (block.iter().map(|x| x * x).sum::<f32>() / block.len().max(1) as f32).sqrt();
-        if !speaking {
-            self.floor = if self.floor == 0.0 { rms } else { self.floor * 0.95 + rms * 0.05 };
-            self.speech = 0;
-            self.loud = 0;
-            return false;
-        }
-        self.speech += block.len();
-        if rms >= self.floor.max(1e-4) * 10f32.powf(BARGE_IN_DB / 20.0) {
-            self.loud += block.len();
-        }
-        let need = (BARGE_IN_SPEECH * RATE as f32) as usize;
-        self.speech >= need && self.loud * 3 >= need * 2
-    }
-
-    /// La parole en cours dépasse-t-elle le bruit de fond (au moins 2/3 de ses blocs) ?
-    pub fn loud(&self) -> bool {
-        self.speech > 0 && self.loud * 3 >= self.speech * 2
-    }
-
-    pub fn reset(&mut self) {
-        self.speech = 0;
-        self.loud = 0;
-    }
-}
-
-/// Avec Smart Turn, en conversation : attente maximale quand Monsieur hésite (phrase jugée inachevée).
-pub const PATIENCE: Duration = Duration::from_millis(1800);
-const MAX_SEGMENT: f32 = 15.0;
-const MAX_WAKE_SEGMENT: f32 = 4.0;
-/// En dessous de ce niveau (≈ -50 dBFS), la pièce est silencieuse.
-const SILENCE_RMS: f32 = 0.003;
 
 /// Validation à la voix : `true` = « je confirme », `false` = « annulez ». Renvoie la phrase à dire, ou `None`
 /// s'il n'y a rien à valider. Décidé par Akastan sur la transcription de Monsieur, jamais par le modèle.
@@ -119,6 +66,8 @@ pub enum HomeCommand {
     Act { text: String, speak: bool },
     /// Monsieur coupe la parole à Alfred (son appareil a déjà vidé le haut-parleur).
     Interrupt,
+    /// Phrase fixe dite telle quelle, sans passer par le cerveau (« Débrief annulé. ») ; `note` est notée pour Alfred.
+    Say { text: String, note: String },
     Stop,
 }
 
@@ -126,133 +75,6 @@ pub struct Models {
     pub vad: std::path::PathBuf,
     pub wake: Arc<Whisper>,
     pub stt: Arc<Whisper>,
-}
-
-/// Découpe le flux du micro en prises de parole.
-fn samples(d: Duration) -> usize {
-    (d.as_secs_f32() * RATE as f32) as usize
-}
-
-pub struct Segmenter {
-    vad: Vad,
-    ring: Vec<f32>,
-    current: Option<Vec<f32>>,
-    /// Échantillons de silence depuis la dernière voix (temps audio, pas l'horloge : insensible aux retards de calcul).
-    silent: usize,
-    since_check: usize,
-    /// Fin de parole sémantique (facultative).
-    pub turn: Option<Arc<crate::turn::SmartTurn>>,
-    /// Silence maximal (échantillons) avant de clore une phrase jugée inachevée.
-    patience: usize,
-    /// Signaler le début de chaque pause ([`Seg::Pause`]) : transcription anticipée.
-    pub pauses: bool,
-    /// Longueur de la phrase en cours à la dernière trame de voix.
-    voice_len: usize,
-    paused: bool,
-}
-
-pub enum Seg {
-    None,
-    /// Début de parole (pour l'interruption).
-    Started,
-    /// Début d'une pause dans la phrase (si [`Segmenter::pauses`]) : tout ce qui a été dit jusque-là.
-    Pause(Vec<f32>),
-    Done(Vec<f32>),
-}
-
-impl Segmenter {
-    pub fn new(vad: Vad) -> Self {
-        Self { vad, ring: Vec::new(), current: None, silent: 0, since_check: 0, turn: None, patience: samples(END_SILENCE), pauses: false, voice_len: 0, paused: false }
-    }
-
-    /// Active Smart Turn : une phrase finie est close dès ~250 ms de silence, une hésitation attend `patience`.
-    pub fn with_turn(mut self, turn: Option<Arc<crate::turn::SmartTurn>>) -> Self {
-        self.turn = turn;
-        self
-    }
-
-    /// Attente maximale quand la phrase semble inachevée. Jamais moins que le silence classique : avec
-    /// `END_SILENCE` (mot d'appel, phrase secrète), Smart Turn ne peut qu'accélérer.
-    pub fn set_patience(&mut self, d: Duration) {
-        self.patience = samples(d).max(samples(END_SILENCE));
-    }
-
-    pub fn push(&mut self, block: &[f32]) -> Seg {
-        self.ring.extend_from_slice(block);
-        let keep = (RATE as f32 * 0.6) as usize;
-        if self.ring.len() > keep {
-            self.ring.drain(..self.ring.len() - keep);
-        }
-        if let Some(c) = self.current.as_mut() {
-            c.extend_from_slice(block);
-        }
-        self.since_check += block.len();
-        if self.since_check < VAD_FRAME * 8 {
-            return Seg::None; // une analyse toutes les ~256 ms
-        }
-        let step = self.since_check;
-        self.since_check = 0;
-        // pièce silencieuse : pas d'analyse du tout (Silero ne tourne que s'il y a du son)
-        let recent = &self.ring[self.ring.len().saturating_sub(VAD_FRAME * 8)..];
-        let rms = (recent.iter().map(|x| x * x).sum::<f32>() / recent.len().max(1) as f32).sqrt();
-        if self.current.is_none() && rms < SILENCE_RMS {
-            return Seg::None;
-        }
-        let p = self.vad.speech_prob(&self.ring, 8); // Silero a besoin d'environ 0,6 s de contexte
-        match self.current.as_ref() {
-            None if p >= START_PROB => {
-                let pre = (RATE as f32 * PRE_ROLL) as usize;
-                self.current = Some(self.ring[self.ring.len().saturating_sub(pre)..].to_vec());
-                self.silent = 0;
-                self.voice_len = self.current.as_ref().map_or(0, Vec::len);
-                self.paused = false;
-                Seg::Started
-            }
-            None => Seg::None,
-            Some(c) => {
-                let mut pause = false;
-                if p >= STOP_PROB {
-                    self.silent = 0;
-                    self.voice_len = c.len();
-                    self.paused = false;
-                } else {
-                    self.silent += step;
-                    pause = !self.paused;
-                    self.paused = true;
-                }
-                let too_long = c.len() as f32 / RATE as f32 > MAX_SEGMENT;
-                let done = too_long
-                    || match &self.turn {
-                        None => self.silent >= samples(END_SILENCE),
-                        Some(t) => {
-                            self.silent >= self.patience
-                                || (self.silent >= samples(SEMANTIC_PAUSE) && t.complete(c).map(|p| p >= COMPLETE_PROB).unwrap_or(self.silent >= samples(END_SILENCE)))
-                        }
-                    };
-                if done {
-                    Seg::Done(self.current.take().unwrap_or_default())
-                } else if pause && self.pauses {
-                    Seg::Pause(c.clone())
-                } else {
-                    Seg::None
-                }
-            }
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.current = None;
-    }
-
-    /// Longueur (échantillons) de la phrase en cours ou tout juste close à sa dernière trame de voix.
-    pub fn voice_len(&self) -> usize {
-        self.voice_len
-    }
-
-    /// Phrase en cours (pré-enregistrement compris), vide hors parole.
-    pub fn current(&self) -> &[f32] {
-        self.current.as_deref().unwrap_or_default()
-    }
 }
 
 /// Un tour de conversation : réflexion, réponse dite phrase par phrase, interruption possible.
@@ -348,22 +170,36 @@ static GPU: std::sync::LazyLock<Arc<tokio::sync::Mutex<()>>> = std::sync::LazyLo
 
 /// Transcription Whisper en fond, sérialisée derrière [`GPU`].
 pub fn whisper(w: Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> tokio::task::JoinHandle<String> {
+    transcribe_bg(w, audio, prompt)
+}
+
+/// Transcription en fond par un moteur local ; sérialisée derrière [`GPU`] s'il tourne sur la carte graphique.
+pub fn transcribe_bg(engine: crate::asr::Engine, audio: Vec<f32>, prompt: &'static str) -> tokio::task::JoinHandle<String> {
     tokio::spawn(async move {
-        let guard = GPU.clone().lock_owned().await;
+        let guard = if engine.gpu() { Some(GPU.clone().lock_owned().await) } else { None };
         tokio::task::spawn_blocking(move || {
             let _gpu = guard; // tenu jusqu'à la fin de l'inférence, même si plus personne n'attend le texte
-            w.transcribe(&audio, prompt).unwrap_or_default()
+            engine.transcribe(&audio, prompt).unwrap_or_default()
         })
         .await
         .unwrap_or_default()
     })
 }
 
-/// Transcription lancée au début d'une pause : `len` échantillons de la phrase.
-struct Early {
-    len: usize,
-    task: tokio::task::JoinHandle<String>,
+/// Morceau de phrase transcrit en fond (voir [`crate::transcript`]), sérialisé derrière [`GPU`] si besoin.
+pub fn transcribe_part_bg(engine: crate::asr::Engine, audio: Vec<f32>) -> tokio::task::JoinHandle<String> {
+    tokio::spawn(async move {
+        let guard = if engine.gpu() { Some(GPU.clone().lock_owned().await) } else { None };
+        tokio::task::spawn_blocking(move || {
+            let _gpu = guard;
+            engine.transcribe_part(&audio).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default()
+    })
 }
+
+pub type EngineLoader = Arc<dyn Fn() -> Result<crate::asr::Engine> + Send + Sync>;
 
 /// Ce que l'écoute de l'appareil transmet au noyau.
 #[derive(Debug, Clone, PartialEq)]
@@ -378,17 +214,19 @@ pub enum Heard {
     Noisy { dba: f32 },
 }
 
-/// Écoute de l'appareil : micro → détection de voix → fin de parole (Smart Turn) → « Alfred » (petit modèle)
-/// → transcription (grand modèle). Seul le **texte** sort d'ici ; la voix de Monsieur reste sur l'appareil.
+/// Écoute de l'appareil (voie rapide, temps réel) : micro → annulation de l'écho du Mac → détection de voix → fin
+/// de parole (Smart Turn, toutes les 160 ms pendant une pause) → réveil par fusion de la voix et du mot « Alfred »
+/// ([`crate::fusion`]) → transcription en un seul passage (Parakeet TDT v3, [`crate::transcript`]). Seul le
+/// **texte** sort d'ici ; la voix de Monsieur reste sur l'appareil. Le raisonnement (cerveau, outils) vit dans le
+/// noyau, jamais dans cette boucle.
 pub struct Ears {
     pub vad: std::path::PathBuf,
-    pub wake: Arc<Whisper>,
     /// Détecteur dédié du mot « Alfred », appris sur la voix de Monsieur (voir [`crate::kws`]). Sans lui, le mot
-    /// est cherché par le petit modèle Whisper.
+    /// est cherché par Parakeet au début de la phrase.
     pub kws: Option<Arc<crate::kws::Detector>>,
     /// Modèle de transcription (chargé à la demande s'il a été libéré au repos).
-    pub stt_path: std::path::PathBuf,
-    pub stt: std::sync::Mutex<Option<Arc<Whisper>>>,
+    pub stt_load: EngineLoader,
+    pub stt: std::sync::Mutex<Option<crate::asr::Engine>>,
     /// Libérer le modèle de transcription après 10 min sans conversation.
     pub unload_idle: Arc<std::sync::atomic::AtomicBool>,
     /// Fin de parole sémantique (Smart Turn) ; sinon au silence.
@@ -402,86 +240,243 @@ pub struct Ears {
     pub wake_word: Arc<std::sync::atomic::AtomicBool>,
     /// Empreinte de la voix de Monsieur (Réglages → Voix) : avec elle, « Alfred » dit par une autre voix est ignoré.
     pub voice_id: Arc<std::sync::RwLock<Option<crate::speaker::VoiceId>>>,
-    /// Mode open space : sans empreinte, l'interruption n'est permise qu'au casque ; pas de proposition au bruit.
+    /// Mode open space forcé : extraction de la voix toujours active (sinon automatique, voir [`crate::shield`]) ;
+    /// sans empreinte, l'interruption n'est permise qu'au casque ; pas de proposition au bruit.
     pub open_space: Arc<std::sync::atomic::AtomicBool>,
+    /// Mesures pour Alfred Medic.
+    pub stats: Arc<crate::stats::VoiceStats>,
 }
 
-/// Son pris pour reconnaître la voix au mot « Alfred » (le début de la phrase).
-const VOICE_CHECK_SECS: f32 = 3.0;
+/// Son brut (après annulation d'écho, sans extraction de voix) gardé pour le réveil : voix et fenêtre du mot.
+const BIO_KEEP: usize = RATE as usize * 4;
+/// Sortie douce de l'annulation d'écho gardée pour le réveil (voix et Parakeet), jusqu'à la seconde écoute.
+const GENTLE_KEEP: usize = RATE as usize * 10;
+/// Un score de voix sert encore pendant ce temps après son calcul, strictement (jamais prolongé par une
+/// réutilisation) : au plus quatre empreintes par seconde dans la boucle du micro, et un bruit refusé ne masque
+/// pas la voix de Monsieur plus de 250 ms.
+const BIO_REUSE: Duration = Duration::from_millis(250);
+
+/// Début de phrase transcrit pour chercher « Alfred » (fenêtre glissante, ou début de la phrase close).
+const HEAD: usize = RATE as usize * 5 / 2;
+/// Seconde écoute de Parakeet (voir [`crate::fusion::second_chance`]) : la phrase entière, jusqu'à 8 s.
+const SECOND_SPAN: usize = RATE as usize * 8;
+
+/// Score de la voix : (score, seuil, empreinte AS-Norm ?).
+type Bio = (f32, f32, bool);
+
+/// Plancher absolu du son après annulation d'écho (RMS des 0,5 dernières secondes) pour qu'un candidat « Alfred »
+/// soit évalué : au-dessus du silence normal du micro (≈ 0,0035). La voix de Monsieur pendant une vidéo fait
+/// 0,006 à 0,011 ; le reste d'écho, 0,0004 à 0,0015.
+const SPEECH_FLOOR: f32 = 0.0035;
+
+/// Le son récent est-il assez fort pour être de la parole (voir [`SPEECH_FLOOR`]) ?
+fn audible(recent: &[f32]) -> bool {
+    let tail = &recent[recent.len().saturating_sub(RATE as usize / 2)..];
+    !tail.is_empty() && (tail.iter().map(|x| x * x).sum::<f32>() / tail.len() as f32).sqrt() >= SPEECH_FLOOR
+}
+
+/// Le score de voix gardé en cache, s'il a été calculé il y a moins de [`BIO_REUSE`].
+fn cached_bio(cache: Option<(std::time::Instant, Bio)>) -> Option<Bio> {
+    cache.filter(|(t, _)| t.elapsed() < BIO_REUSE).map(|(_, b)| b)
+}
+
+/// Le mot sur la phrase entière et la voix (verdict de l'empreinte, score).
+type EndVerdict = (Option<f32>, Option<(bool, Bio)>);
+
+/// Décision de fin de phrase sur sa tâche (mot sur la phrase entière, voix) : la boucle du micro ne l'attend pas
+/// (17/12, 17:47:48 et 17:47:58 : 110 ms de blocage, la référence de l'annulation d'écho sautait de 20 à 160 ms).
+struct EndJob {
+    handle: tokio::task::JoinHandle<EndVerdict>,
+    phrase: u64,
+    cancelling: bool,
+    /// Début de la phrase pour Parakeet (sortie douce) et sa capture de diagnostic.
+    head: Vec<f32>,
+    debug: Option<(Vec<f32>, Vec<f32>)>,
+    held: Held,
+}
+
+/// Réveil accordé en cours de phrase tenue ouverte par un son continu : elle repart juste avant le mot.
+fn trim_to_word(seg: &mut Segmenter) {
+    let keep = (crate::kws::SPOT_SECONDS + PRE_ROLL) * RATE as f32;
+    let len = seg.current().len();
+    if len as f32 > keep + RATE as f32 * 2.0 {
+        seg.trim_front(len - keep as usize);
+    }
+}
 
 impl Ears {
     /// Ce son vient-il de Monsieur ? Toujours oui sans empreinte enregistrée (ou modèle indisponible).
-    /// ≈ 50 ms de processeur, seulement au mot « Alfred » ou à une interruption candidate.
-    async fn is_monsieur(&self, rec: &[f32], why: &'static str) -> bool {
-        let Some(id) = self.voice_id.read().unwrap().clone() else { return true };
-        let model = match crate::models::speaker().await {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(erreur = %e, "empreinte vocale indisponible : toute voix acceptée");
-                return true;
-            }
-        };
-        let head = rec[..rec.len().min((VOICE_CHECK_SECS * RATE as f32) as usize)].to_vec();
-        let score = match tokio::task::spawn_blocking(move || model.embed(&head)).await {
-            Ok(Ok(e)) => id.score(&e),
-            _ => return true,
-        };
-        // au casque, la voix arrive plus nette mais plus basse : seuil abaissé de 0,05
-        let threshold = id.threshold - if crate::headset::on() { 0.05 } else { 0.0 };
-        // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
-        tracing::info!(score = format!("{score:.2}"), seuil = format!("{threshold:.2}"), moment = why, "voix de Monsieur ?");
-        score >= threshold
+    /// Empreintes sur des fenêtres de 1,4 s (pas de 0,4 s) prises dans les zones où le détecteur de voix est sûr
+    /// (`steps`, voir [`Segmenter::steps`]) ; la meilleure compte, et le calcul s'arrête à la première qui passe.
+    /// `strict` : verrou biométrique pendant qu'Alfred parle (seuil relevé). ≈ 30 ms par fenêtre.
+    async fn is_monsieur(&self, rec: &[f32], steps: &[(std::ops::Range<usize>, f32)], why: &'static str, strict: bool) -> bool {
+        self.voice_check(rec, steps, why, strict).await.is_none_or(|(ok, _)| ok)
     }
 
-    async fn transcribe(w: &Arc<Whisper>, audio: Vec<f32>, prompt: &'static str) -> String {
-        let w = w.clone();
-        whisper(w, audio, prompt).await.unwrap_or_default()
+    /// Comme [`Ears::is_monsieur`], avec le score : `None` sans empreinte (ou modèle indisponible).
+    async fn voice_check(&self, rec: &[f32], steps: &[(std::ops::Range<usize>, f32)], why: &'static str, strict: bool) -> Option<(bool, Bio)> {
+        self.voice_task(rec, steps, why, strict).await
     }
 
-    /// Le grand modèle, rechargé s'il avait été libéré.
-    async fn stt(&self) -> Option<Arc<Whisper>> {
+    /// [`Ears::voice_check`] à lancer sur une tâche : tout ce qu'il lui faut est pris ici.
+    fn voice_task(&self, rec: &[f32], steps: &[(std::ops::Range<usize>, f32)], why: &'static str, strict: bool) -> impl std::future::Future<Output = Option<(bool, Bio)>> + Send + 'static {
+        let id = self.voice_id.read().unwrap().clone();
+        let windows = crate::speaker::voiced_windows(rec.len(), steps, VOICED_PROB);
+        let pcm: Vec<Vec<f32>> = windows.into_iter().map(|r| rec[r].to_vec()).collect();
+        let stats = self.stats.clone();
+        let headset = crate::headset::on();
+        async move {
+            let id = id?;
+            let model = match crate::models::speaker().await {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(erreur = %e, "empreinte vocale indisponible");
+                    return None;
+                }
+            };
+            Self::voice_score(id, model, pcm, why, strict, headset, &stats).await
+        }
+    }
+
+    async fn voice_score(id: crate::speaker::VoiceId, model: std::sync::Arc<crate::speaker::Speaker>, pcm: Vec<Vec<f32>>, why: &'static str, strict: bool, headset: bool, stats: &crate::stats::VoiceStats) -> Option<(bool, Bio)> {
+        let n = pcm.len();
+        // au casque, la voix arrive plus nette mais plus basse : seuil abaissé de 0,05. En AS-Norm, jamais sous le
+        // plancher du réveil (4,5) : la conversation ouverte acceptait une voix à 2,01, et chaque faux réveil laissait
+        // passer les phrases suivantes (16/12, 09:16–09:33)
+        let shift = if strict { STRICT_VOICE_SHIFT } else { 0.0 } - if headset { 0.05 } else { 0.0 };
+        let threshold = id.wake_threshold(shift);
+        let enrolled = id.threshold_with(shift);
+        let as_norm = !id.refs.is_empty();
+        let (ok, best) = tokio::task::spawn_blocking(move || id.verify_at(pcm.iter().filter_map(|w| model.embed(w).ok()), threshold)).await.ok()?;
+        stats.verdict(ok, best);
+        // les chiffres seuls, pour régler le seuil (jamais ce qui a été dit)
+        tracing::info!(score = format!("{best:.2}"), seuil = format!("{threshold:.2}"), fenetres = n, moment = why, "voix de Monsieur ?");
+        // le seuil de l'empreinte seul : le réveil applique son propre plancher (voir `wake_inputs`)
+        Some((ok, (best, enrolled, as_norm)))
+    }
+
+    /// Branche biométrique du réveil : la voix sur la dernière fenêtre de 1,4 s du son brut (après annulation d'écho,
+    /// sans extraction de voix), calculée sur une tâche à part. La boucle du micro ne l'attend pas : elle continue de
+    /// pomper le micro et le son du Mac (17/12, 17:18 : 80 à 120 ms de blocage sur le mot faisaient sauter la
+    /// référence de l'annulation d'écho de 20 à 153 ms). `None` sans empreinte ou fenêtre trop courte.
+    fn bio_spawn(&self, raw: &[f32]) -> Option<tokio::task::JoinHandle<Option<Bio>>> {
+        let id = self.voice_id.read().unwrap().clone()?;
+        let shift = if crate::headset::on() { -0.05 } else { 0.0 };
+        // seuil de l'empreinte seul : le plancher du réveil dépend du son du Mac (voir `wake_inputs`)
+        let threshold = id.threshold_with(shift);
+        let as_norm = !id.refs.is_empty();
+        let pcm = raw[raw.len().saturating_sub(crate::speaker::WINDOW_SAMPLES)..].to_vec();
+        if pcm.len() < RATE as usize / 2 {
+            return None;
+        }
+        Some(tokio::spawn(async move {
+            let model = crate::models::speaker().await.ok()?;
+            let score = tokio::task::spawn_blocking(move || model.embed(&pcm).ok().map(|e| id.score(&e))).await.ok()??;
+            Some((score, threshold, as_norm))
+        }))
+    }
+
+    /// Entrées de la fusion ([`crate::fusion`]) : le mot, la voix, l'état du Mac.
+    /// `cancelling` : le Mac joue du son et l'annulation d'écho le retire (plafond du mot élargi, Parakeet
+    /// obligatoire). Le seuil de la voix ne descend jamais sous le plancher du réveil
+    /// ([`crate::speaker::WAKE_FLOOR`], AS-Norm), y compris pour la voix d'une phrase entière.
+    /// `speech` : phrase entière où le détecteur de voix a entendu de la parole (voir [`crate::fusion`]).
+    fn wake_inputs(&self, dtw: Option<f32>, cancelling: bool, speech: bool, bio: Option<Bio>) -> crate::fusion::WakeInputs {
+        use crate::fusion::{dtw_ceiling, strong_margin};
+        let (strict, relaxed) = self.kws.as_ref().map_or((0.0, 0.0), |d| (d.voice.threshold, d.threshold(cancelling)));
+        crate::fusion::WakeInputs {
+            dtw,
+            dtw_strict: strict,
+            dtw_relaxed: relaxed,
+            dtw_ceiling: dtw_ceiling(cancelling),
+            bio: bio.map(|b| b.0),
+            // plancher 4,5 au calme, 3,0 quand le Mac joue du son (pour consulter Parakeet, qui doit entendre « Alfred »)
+            bio_threshold: bio.map(|(_, t, as_norm)| if as_norm { t.max(crate::speaker::wake_floor(cancelling)) } else { t }),
+            strong_margin: strong_margin(bio.is_none_or(|b| b.2)),
+            lexical: None,
+            speech,
+            playing: cancelling,
+        }
+    }
+
+    /// Journal et Alfred Medic : la décision et ses chiffres. `text` : ce que Parakeet a entendu dans la fenêtre du
+    /// mot (1,7 s), quand il a été consulté.
+    fn note_wake(&self, i: &crate::fusion::WakeInputs, v: crate::fusion::Verdict, heard: Option<(&str, LexInput)>) {
+        let text = heard.map(|h| h.0);
+        use crate::fusion::Verdict;
+        let decision = match v {
+            Verdict::Wake(w) => w.label(),
+            Verdict::NeedTranscript => "en attente de la transcription",
+            Verdict::Reject => "refusé",
+        };
+        *self.stats.wake.lock().unwrap() = Some(crate::stats::WakeScores { bio: i.bio, bio_threshold: i.bio_threshold, dtw: i.dtw, decision });
+        let fmt = |x: Option<f32>| x.map_or("—".to_string(), |v| format!("{v:.3}"));
+        let (voix, seuil_voix, mot, seuil_mot, plafond_mot) = (fmt(i.bio), fmt(i.bio_threshold), fmt(i.dtw), fmt(Some(i.dtw_relaxed)), fmt(Some(i.dtw_ceiling)));
+        // ce que Parakeet a reçu : un extrait quasi muet ou tronqué se voit tout de suite
+        let (parakeet_rms, parakeet_crete, parakeet_ms, gain) = match heard {
+            Some((_, x)) => (format!("{:.4}", x.rms), format!("{:.3}", x.peak), x.ms.to_string(), format!("{:.1}", x.gain)),
+            None => ("—".into(), "—".into(), "—".into(), "—".into()),
+        };
+        match (v, text) {
+            // réveil accordé : la raison, les scores et tout ce que Parakeet a entendu
+            (Verdict::Wake(_), _) => tracing::info!(decision = "accordé", raison = decision, voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte = text.unwrap_or("—"), parakeet_rms, parakeet_crete, parakeet_ms, gain, "réveil (fusion)"),
+            (_, Some(texte)) => tracing::info!(voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte, parakeet_rms, parakeet_crete, parakeet_ms, gain, decision, "réveil (fusion)"),
+            (_, None) => tracing::info!(voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, decision, "réveil (fusion)"),
+        }
+    }
+
+    /// Décision sans Parakeet ([`crate::fusion::decide`]) : réveil, refus, ou avis de Parakeet à demander.
+    fn wake_decision(&self, dtw: Option<f32>, cancelling: bool, speech: bool, bio: Option<Bio>) -> (crate::fusion::Verdict, crate::fusion::WakeInputs) {
+        let i = self.wake_inputs(dtw, cancelling, speech, bio);
+        let v = crate::fusion::decide(&i);
+        self.note_wake(&i, v, None);
+        (v, i)
+    }
+
+    /// Le moteur de transcription s'il est chargé (jamais d'attente).
+    fn engine_now(&self) -> Option<crate::asr::Engine> {
+        self.stt.lock().unwrap().clone()
+    }
+
+    /// Réveil accordé sur une phrase close : transcrite et transmise au noyau (« Alfred » remis en tête si la
+    /// transcription l'a avalé).
+    async fn deliver(&self, out: &mpsc::UnboundedSender<Heard>, rec: Vec<f32>, transcript: &mut crate::transcript::Incremental, why: crate::fusion::Why, ended: std::time::Instant, pause: Duration) {
+        tracing::info!(raison = why.label(), "réveil accordé");
+        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
+            transcript.reset();
+            self.send(out, Heard::Audio { pcm: rec, wake: true }, ended, pause);
+            return;
+        }
+        let said = self.finish(transcript, &rec).await;
+        let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
+        self.send(out, Heard::Utterance { text, wake: true }, ended, pause);
+    }
+
+    /// Le détecteur dédié entend-il « Alfred » au début de `pcm` ? Faux sans détecteur enregistré.
+    async fn kws_hit(&self, pcm: &[f32]) -> bool {
+        let Some(det) = self.kws.clone() else { return false };
+        if pcm.len() as f32 / RATE as f32 > MAX_SEGMENT {
+            return false;
+        }
+        let (pcm, threshold) = (pcm.to_vec(), det.voice.threshold);
+        tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY) <= threshold
+    }
+
+    /// Le moteur de transcription, rechargé s'il avait été libéré.
+    async fn stt(&self) -> Option<crate::asr::Engine> {
         if let Some(w) = self.stt.lock().unwrap().clone() {
             return Some(w);
         }
-        let p = self.stt_path.clone();
-        let w = tokio::task::spawn_blocking(move || Whisper::load(&p)).await.ok()?.ok()?.shared();
+        let load = self.stt_load.clone();
+        let w = tokio::task::spawn_blocking(move || load()).await.ok()?.ok()?;
         *self.stt.lock().unwrap() = Some(w.clone());
         Some(w)
-    }
-
-    /// Transcription anticipée : lancée en fond au début d'une pause, sur tout ce qui a été dit jusque-là.
-    async fn start_early(&self, audio: Vec<f32>) -> Option<Early> {
-        let w = self.stt().await?;
-        let len = audio.len();
-        let task = whisper(w, audio, STT_PROMPT);
-        Some(Early { len, task })
-    }
-
-    /// Texte anticipé s'il couvre toute la phrase (aucune voix après la pause). Attend toujours la tâche : deux
-    /// modèles en même temps sur la carte graphique se gênent.
-    async fn take_early(early: Option<Early>, voice_len: usize, secs: f32) -> Option<String> {
-        let e = early?;
-        let t0 = std::time::Instant::now();
-        let text = e.task.await.unwrap_or_default();
-        if e.len < voice_len {
-            return None;
-        }
-        tracing::info!(parole_s = format!("{secs:.1}"), attente_ms = t0.elapsed().as_millis() as u64, "minutage : transcription anticipée");
-        Some(text)
-    }
-
-    /// Texte de la phrase close : la transcription anticipée si aucune voix n'a suivi la pause, sinon la complète.
-    async fn finish(&self, rec: Vec<f32>, voice_len: usize, early: Option<Early>) -> String {
-        match Self::take_early(early, voice_len, rec.len() as f32 / RATE as f32).await {
-            Some(t) => t,
-            None => self.full(rec).await,
-        }
     }
 
     async fn full(&self, audio: Vec<f32>) -> String {
         let (t0, secs) = (std::time::Instant::now(), audio.len() as f32 / RATE as f32);
         let out = match self.stt().await {
-            Some(w) => Self::transcribe(&w, audio, STT_PROMPT).await,
+            Some(w) => transcribe_bg(w, audio, STT_PROMPT).await.unwrap_or_default(),
             None => String::new(),
         };
         // durées seulement, jamais ce qui a été dit
@@ -489,43 +484,100 @@ impl Ears {
         out
     }
 
+    /// Texte de la phrase close : seul ce qui n'a pas encore été décodé l'est maintenant.
+    async fn finish(&self, transcript: &mut crate::transcript::Incremental, rec: &[f32]) -> String {
+        let t0 = std::time::Instant::now();
+        let Some(engine) = self.stt().await else { return String::new() };
+        let before = transcript.committed();
+        let text = transcript.finish(&engine, rec).await;
+        tracing::info!(parole_s = format!("{:.1}", rec.len() as f32 / RATE as f32), deja_s = format!("{:.1}", before as f32 / RATE as f32), ms = t0.elapsed().as_millis() as u64, "minutage : transcription");
+        text
+    }
+
+    /// Envoi au noyau, latence notée (depuis la fin de la parole).
+    fn send(&self, out: &mpsc::UnboundedSender<Heard>, h: Heard, ended: std::time::Instant, pause: Duration) {
+        let _ = out.send(h);
+        self.stats.sent(ended.elapsed(), pause);
+        tracing::info!(ms = ended.elapsed().as_millis() as u64, pause_ms = pause.as_millis() as u64, "minutage : fin de parole → noyau");
+    }
+
     /// Boucle d'écoute. `conversation` : vrai quand le noyau a une conversation ouverte avec cet appareil.
     pub async fn run(self, out: mpsc::UnboundedSender<Heard>, conversation: tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        use std::sync::atomic::Ordering::Relaxed;
         let (_mic, mut audio) = Mic::open()?;
         let turn = crate::models::turn().await;
-        let mut smart = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
+        let mut smart = self.smart_turn.load(Relaxed);
         let mut seg = Segmenter::new(Vad::load(&self.vad)?).with_turn(if smart { turn.clone() } else { None });
         seg.pauses = true;
-        // transcription anticipée de la phrase en cours (conversation ouverte ou écoute sans mot d'appel)
-        let mut early: Option<Early> = None;
+        // transcription de la phrase en cours, morceau par morceau (un seul passage)
+        let mut transcript = crate::transcript::Incremental::default();
         let mut last_use = std::time::Instant::now();
         // parole commencée pendant qu'Alfred parlait : elle ne l'interrompt qu'une fois confirmée
         let mut barging = false;
         let mut gate = BargeGate::default();
         // interruption refusée (autre voix que celle de Monsieur) : la phrase en cours est ignorée
         let mut stranger = false;
-        let confirm = ((PRE_ROLL + BARGE_IN_SPEECH) * RATE as f32) as usize;
+        // parole exigée pour couper Alfred, pré-enregistrement compris
+        let confirm_of = |strict: bool| ((PRE_ROLL + if strict { STRICT_BARGE_SPEECH } else { BARGE_IN_SPEECH }) * RATE as f32) as usize;
         // ⌥ Espace maintenu, et bruit ambiant continu
         let mut hold = crate::ptt::Hold::default();
         let mut ambient = crate::ambient::Ambient::default();
+        let mut isolation = Isolation::default();
+        // bouclier open space adaptatif (VoxLock seulement quand il sert)
+        let mut shield = crate::shield::Shield::default();
+        let mut windows_seen = 0u64;
+        // son du Mac retiré du micro au repos (référence : son du système), puis « Alfred » cherché en continu
+        let mut system = SystemCapture::default();
+        let mut echo = crate::echo::SystemEcho::new(system.reference.clone());
+        let mut spotter = self.kws.clone().map(crate::kws::Spotter::new);
+        // son brut récent (après annulation d'écho, sans VoxLock) : branche biométrique du réveil
+        let mut recent_raw: Vec<f32> = Vec::with_capacity(BIO_KEEP * 2);
+        // sortie douce de l'annulation d'écho (voir `crate::echo::gentle_config`) : voix et Parakeet du réveil
+        let mut recent_gentle: Vec<f32> = Vec::with_capacity(GENTLE_KEEP * 2);
+        let mut gentle_total = 0u64;
+        // décision de fin de phrase en cours sur sa tâche
+        let mut end_job: Option<EndJob> = None;
+        // capture de diagnostic (ALFRED_DEBUG_AUDIO=1) : micro avant annulation et référence, alignés sur la sortie
+        // de l'annuleur ; position de leur fin
+        let mut trace: Option<(Vec<f32>, Vec<f32>)> = crate::wakeclip::debug_enabled().then(Default::default);
+        let mut trace_total = 0u64;
+        if trace.is_some() {
+            tracing::info!(dossier = crate::wakeclip::DIR, "capture de diagnostic du réveil activée");
+        }
+        // réveil accordé pendant la phrase en cours (instant, raison) ; meilleur candidat DTW de la phrase
+        let mut woke: Option<(std::time::Instant, crate::fusion::Why)> = None;
+        let mut alfred: Option<(std::time::Instant, f32)> = None;
+        let mut bio_cache: Option<(std::time::Instant, Bio)> = None;
+        // empreinte en cours de calcul (tâche à part) : meilleur mot proposé entre-temps et sa position
+        let mut bio_job: Option<(tokio::task::JoinHandle<Option<Bio>>, f32, u64)> = None;
+        // seconde écoute promise à la phrase en cours (voir `crate::fusion::second_chance`)
+        let mut second: Option<crate::fusion::WakeInputs> = None;
+        // meilleur pic de la phrase qui attend Parakeet, Parakeet sur sa tâche, numéro de la phrase en cours, et
+        // position du son brut
+        let mut peak = crate::fusion::PhrasePeak::default();
+        let mut lexq = LexicalQueue::start();
+        let mut phrase_no: u64 = 0;
+        let mut raw_total: u64 = 0;
+        let mut was_active = false;
+        let mut want_voice = false;
         crate::headset::start();
         tracing::info!("écoute");
         while let Some(block) = audio.recv().await {
-            let want = self.smart_turn.load(std::sync::atomic::Ordering::Relaxed);
+            let want = self.smart_turn.load(Relaxed);
             if want != smart {
                 smart = want;
                 seg.turn = if smart { turn.clone() } else { None };
             }
-            if self.unload_idle.load(std::sync::atomic::Ordering::Relaxed) && last_use.elapsed() > Duration::from_secs(600) && self.stt.lock().unwrap().take().is_some() {
+            if self.unload_idle.load(Relaxed) && last_use.elapsed() > Duration::from_secs(600) && self.stt.lock().unwrap().take().is_some() {
                 tracing::info!("transcription libérée (repos)");
             }
-            let _ = level(&block);
             // parler en appuyant : prioritaire sur l'écoute habituelle (ni mot « Alfred », ni détection de voix)
             match hold.feed(&block, crate::ptt::held(), RATE) {
                 crate::ptt::Step::Idle => {}
                 crate::ptt::Step::Began => {
                     seg.reset();
-                    early = None;
+                    transcript.reset();
+                    woke = None;
                     barging = false;
                     stranger = false;
                     ambient.pause();
@@ -541,15 +593,16 @@ impl Ears {
                 crate::ptt::Step::Done(rec) => {
                     seg.reset();
                     last_use = std::time::Instant::now();
+                    let ended = std::time::Instant::now();
                     tracing::info!(parole_s = format!("{:.1}", rec.len() as f32 / RATE as f32), "parler en appuyant");
                     // la conversation est déjà ouverte par l'appui ; « Alfred » en tête au cas où elle ne le serait plus
-                    if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = out.send(Heard::Audio { pcm: rec, wake: true });
+                    if self.scribe.load(Relaxed) {
+                        self.send(&out, Heard::Audio { pcm: rec, wake: true }, ended, Duration::ZERO);
                     } else {
                         let said = self.full(rec).await;
                         if !said.trim().is_empty() {
                             let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
-                            let _ = out.send(Heard::Utterance { text, wake: true });
+                            self.send(&out, Heard::Utterance { text, wake: true }, ended, Duration::ZERO);
                         }
                     }
                     continue;
@@ -557,137 +610,436 @@ impl Ears {
             }
             let talking = self.speaker.pending_secs() > 0.05;
             let active = *conversation.borrow();
+            if active != was_active {
+                // fin de conversation : le son du Mac est rendu dès que le son discret du départ a fini de sortir
+                crate::audio::echo_release(!active);
+                was_active = active;
+            }
+            if (talking || active) != want_voice {
+                want_voice = talking || active;
+                tracing::info!(voulu = want_voice, alfred_parle = talking, conversation = active, "traitement de la voix (vpio::want)");
+            }
             crate::audio::echo_processing(talking || active);
+            let headset = crate::headset::on();
+            // avant tout le reste : le son du Mac (vidéo, musique) retiré du micro, sauf au casque ou quand macOS
+            // traite déjà la voix (conversation, Alfred qui parle)
+            system.update(!headset);
+            system.pump(talking && self.speaker.level() > 0.02);
+            let bypass = if headset {
+                Some(crate::echo::State::Headset)
+            } else if talking || active {
+                Some(crate::echo::State::Voice)
+            } else if !system.live() {
+                Some(crate::echo::State::Unavailable)
+            } else {
+                None
+            };
+            (echo.ring_depth, echo.ring_dropped) = system.ring();
+            echo.mic_backlog = audio.len() * block.len();
+            if trace.is_some() && echo.trace.is_none() {
+                echo.trace = Some(Default::default());
+            }
+            let block = echo.process(block, bypass);
+            gentle_total += echo.gentle.len() as u64;
+            recent_gentle.append(&mut echo.gentle);
+            if recent_gentle.len() > GENTLE_KEEP {
+                recent_gentle.drain(..recent_gentle.len() - GENTLE_KEEP);
+            }
+            if let (Some(t), Some(e)) = (trace.as_mut(), echo.trace.as_mut()) {
+                trace_total += e.0.len() as u64;
+                t.0.append(&mut e.0);
+                t.1.append(&mut e.1);
+                if t.0.len() > BIO_KEEP {
+                    let n = t.0.len() - BIO_KEEP;
+                    t.0.drain(..n);
+                    t.1.drain(..n);
+                }
+            }
+            self.stats.echo(echo.state, echo.erle());
+            *self.stats.tap.lock().unwrap() = system.label(headset);
+            if block.is_empty() {
+                continue;
+            }
+            let forced = self.open_space.load(Relaxed);
             // bruit ambiant : seulement au repos (traitement de la voix coupé, Alfred muet)
             if talking || active {
                 ambient.pause();
-            } else if ambient.feed(&block, RATE) && !self.open_space.load(std::sync::atomic::Ordering::Relaxed) {
+            } else if ambient.feed(&block, RATE) && !forced {
                 let dba = ambient.last_dba.unwrap_or_default();
                 tracing::info!(dba = format!("{dba:.0}"), "bruit ambiant continu depuis 5 min");
                 let _ = out.send(Heard::Noisy { dba });
             }
-            let headset = crate::headset::on();
+            if ambient.windows != windows_seen {
+                windows_seen = ambient.windows;
+                if let Some(dba) = ambient.last_dba {
+                    shield.noise(dba, std::time::Instant::now());
+                }
+            }
+            let mode = shield.mode(forced, std::time::Instant::now());
+            *self.stats.shield.lock().unwrap() = mode.label();
+            let enrolled = self.voice_id.read().unwrap().is_some();
             // open space sans empreinte : un collègue pourrait couper Alfred ; interruption au casque seulement
-            let locked = self.open_space.load(std::sync::atomic::Ordering::Relaxed) && self.voice_id.read().unwrap().is_none() && !headset;
-            let barge_in = !locked && (self.barge_in.load(std::sync::atomic::Ordering::Relaxed) || crate::audio::echo_cancelled() || headset);
+            let locked = forced && !enrolled && !headset;
+            let barge_in = !locked && (self.barge_in.load(Relaxed) || crate::audio::echo_cancelled() || headset);
+            // verrou biométrique (empreinte apprise ou open space, sans casque) : 1 s de voix de Monsieur (seuil
+            // relevé), ou « Alfred » dit par lui
+            let strict = (enrolled || forced) && !headset;
+            let confirm = confirm_of(strict);
+            gate.set_strict(strict);
             if talking && !barge_in {
                 seg.reset(); // sans annulation d'écho ni casque, Alfred s'entendrait lui-même
                 continue;
             }
+            // bouclier allumé : seule la voix de Monsieur va vers la détection de voix, « Alfred » et la
+            // transcription ; le son brut reste pour l'empreinte du locuteur
+            let sample = self.voice_id.read().unwrap().as_ref().map(|v| v.sample_pcm()).filter(|p| p.len() >= 3 * RATE as usize);
+            if lexq.sample.as_ref().map(|s| s.len()) != sample.as_ref().map(Vec::len) {
+                lexq.sample = sample.clone().map(Arc::new);
+            }
+            isolation.update(mode.on(), sample, &self.stats);
+            let fed = if active { isolation.feed(block, &self.stats) } else { Some(isolation.idle(block)) };
+            let Some((block, raw)) = fed else { continue };
+            if block.is_empty() {
+                continue;
+            }
+            recent_raw.extend_from_slice(&raw);
+            raw_total += raw.len() as u64;
+            if recent_raw.len() > BIO_KEEP {
+                recent_raw.drain(..recent_raw.len() - BIO_KEEP);
+            }
+            seg.push_raw(&raw);
+            seg.vad_raw = !active;
             seg.set_patience(if active { PATIENCE } else { END_SILENCE });
+            let wake_word = self.wake_word.load(Relaxed);
+            // avis de Parakeet rendu par sa tâche (jamais attendu ici)
+            if let Some((p, done)) = lexq.poll() {
+                use crate::fusion::Verdict;
+                if let Some(e) = done.loaded {
+                    *self.stt.lock().unwrap() = Some(e);
+                }
+                let mut i = p.inputs;
+                i.lexical = Some(done.lexical);
+                let v = crate::fusion::decide(&i);
+                tracing::info!(ms = done.ms, fenetre_s = format!("{:.2}", done.secs), avis = ?done.lexical, "mot « Alfred » : avis de la transcription");
+                self.note_wake(&i, v, Some((&done.text, done.input)));
+                let current = p.phrase == phrase_no && p.held.is_none();
+                if current {
+                    peak.answered(matches!(v, Verdict::Wake(_)));
+                }
+                // voix et mot forts pendant que le Mac joue : un refus de Parakeet sur le mot seul n'est pas définitif
+                let retry = !p.second && crate::fusion::second_chance(&i);
+                match (v, p.held) {
+                    // phrase déjà close : la phrase entière part aussitôt
+                    (Verdict::Reject, Some(h)) if retry => {
+                        let heard = gentle_phrase(&recent_gentle, gentle_total, raw_total, h.end, &h.rec);
+                        let pcm = heard[..heard.len().min(SECOND_SPAN)].to_vec();
+                        lexq.submit_second(p.phrase, p.inputs, pcm, Some(h), self.engine_now(), self.stt_load.clone());
+                    }
+                    // phrase encore ouverte : la phrase entière partira à sa fin
+                    (Verdict::Reject, None) if retry && current => second = Some(p.inputs),
+                    (Verdict::Wake(why), Some(h)) => {
+                        last_use = std::time::Instant::now();
+                        let mut fresh = crate::transcript::Incremental::default();
+                        self.deliver(&out, h.rec, &mut fresh, why, h.ended, h.pause).await;
+                    }
+                    (Verdict::Wake(why), None) if current && woke.is_none() && !active => {
+                        if let Some(sp) = spotter.as_mut() {
+                            sp.accept();
+                        }
+                        woke = Some((std::time::Instant::now(), why));
+                        trim_to_word(&mut seg);
+                        transcript.reset();
+                    }
+                    (Verdict::Reject, _) if i.bio.zip(i.bio_threshold).is_some_and(|(b, t)| b < t) => shield.stranger(std::time::Instant::now()),
+                    _ => {}
+                }
+            }
+            // décision de fin de phrase rendue par sa tâche (jamais attendue)
+            if end_job.as_ref().is_some_and(|j| j.handle.is_finished()) {
+                use crate::fusion::Verdict;
+                let job = end_job.take().unwrap();
+                if let Ok((dtw, check)) = job.handle.await {
+                    let (verdict, inputs) = self.wake_decision(dtw, job.cancelling, true, check.map(|c| c.1));
+                    if inputs.bio.zip(inputs.bio_threshold).is_some_and(|(b, t)| b < t) {
+                        shield.stranger(std::time::Instant::now());
+                    }
+                    match verdict {
+                        Verdict::Wake(why) => {
+                            last_use = std::time::Instant::now();
+                            let mut fresh = crate::transcript::Incremental::default();
+                            self.deliver(&out, job.held.rec, &mut fresh, why, job.held.ended, job.held.pause).await;
+                        }
+                        Verdict::NeedTranscript => lexq.submit(job.phrase, inputs, job.head, Some(job.held), self.engine_now(), self.stt_load.clone(), job.debug),
+                        Verdict::Reject => {}
+                    }
+                }
+            }
+            // réveil en flux (toutes les 80 ms) : le mot propose, la voix et le mot décident ensemble
+            match spotter.as_mut() {
+                Some(sp) if !active && !talking && wake_word && woke.is_none() => {
+                    use crate::fusion::Verdict;
+                    let cancelling = echo.cancelling();
+                    let ceiling = crate::fusion::dtw_ceiling(cancelling).max(self.kws.as_ref().map_or(0.0, |d| d.threshold(cancelling)));
+                    let now = std::time::Instant::now();
+                    let mut decided = None;
+                    // le son brut (après annulation d'écho, avant VoxLock) : l'extraction de voix ne déforme pas le mot
+                    // seule une phrase ouverte par le détecteur de voix (parole après annulation d'écho) propose des
+                    // candidats : la vidéo seule ne réveille ni l'empreinte ni Parakeet
+                    // et un son nettement audible après annulation (plancher absolu, au-dessus du silence normal du
+                    // micro) : un reste d'écho de vidéo à 0,0015 n'est jamais une phrase de Monsieur
+                    let speaking = !seg.current().is_empty() && audible(&recent_raw);
+                    // candidat à juger : (mot, voix, position) ; la voix vient du cache ou d'une empreinte terminée
+                    let mut ready: Option<(f32, Option<Bio>, u64)> = None;
+                    // le mot est écouté sur la sortie **douce** de l'annuleur (même instant que `raw`) : la sévère hache
+                    // les consonnes d'« Alfred » quand Monsieur parle par-dessus la vidéo ; la phrase, elle, reste
+                    // ouverte par le détecteur de voix sur la sortie sévère (la vidéo seule n'en ouvre jamais)
+                    let soft = aligned(&recent_gentle, gentle_total, raw_total, raw_total, raw.len());
+                    sp.set_playing(cancelling);
+                    if let Some(score) = sp.feed(&soft, ceiling).filter(|_| speaking) {
+                        alfred = Some((now, alfred.filter(|(t, _)| t.elapsed() < Duration::from_secs(2)).map_or(score, |(_, s)| s.min(score))));
+                        // voie rapide (sans Parakeet) à chaque meilleur pas : la voix et le mot suffisent-ils ? Un
+                        // candidat « en attente de la transcription » devient le pic de la phrase (voix la plus haute,
+                        // mot le plus proche) ; un calcul plus bas ne le remplace jamais
+                        if !peak.sent && peak.peak().is_none_or(|p| p.inputs.dtw.is_none_or(|d| score < d)) {
+                            match (cached_bio(bio_cache), bio_job.as_mut()) {
+                                (Some(b), _) => ready = Some((score, Some(b), raw_total)),
+                                // empreinte en cours : le mot le plus proche l'attend
+                                (None, Some(job)) => {
+                                    if score < job.1 {
+                                        (job.1, job.2) = (score, raw_total);
+                                    }
+                                }
+                                (None, None) => match self.bio_spawn(&aligned(&recent_gentle, gentle_total, raw_total, raw_total, crate::speaker::WINDOW_SAMPLES)) {
+                                    Some(h) => bio_job = Some((h, score, raw_total)),
+                                    None => ready = Some((score, None, raw_total)),
+                                },
+                            }
+                        }
+                    }
+                    // empreinte terminée (jamais attendue) : le mot en attente est jugé avec elle
+                    if ready.is_none() && bio_job.as_ref().is_some_and(|j| j.0.is_finished()) {
+                        let (h, score, at) = bio_job.take().unwrap();
+                        let bio = h.await.ok().flatten();
+                        bio_cache = bio.map(|b| (now, b));
+                        if !peak.sent && peak.peak().is_none_or(|p| p.inputs.dtw.is_none_or(|d| score < d)) {
+                            ready = Some((score, bio, at));
+                        }
+                    }
+                    if let Some((score, bio, at)) = ready {
+                        let (verdict, inputs) = self.wake_decision(Some(score), cancelling, false, bio);
+                        peak.note(&inputs, verdict, at);
+                        match verdict {
+                            Verdict::Wake(_) => decided = Some((verdict, inputs)),
+                            Verdict::Reject if peak.peak().is_none() => decided = Some((verdict, inputs)),
+                            _ => {}
+                        }
+                    }
+                    // fenêtre du mot complète (0,4 s après le meilleur pas) : le pic, avec sa voix, et sa fenêtre de
+                    // 1,7 s centrée sur le mot partent à Parakeet, sur sa tâche
+                    if decided.is_none()
+                        && !peak.sent
+                        && let Some(p) = peak.peak()
+                        && let Some(window) = word_window(&recent_gentle, raw_total, p.end)
+                    {
+                        peak.sent = true;
+                        let debug = trace.as_ref().map(|t| debug_clip(t, trace_total, raw_total, p.end + WORD_MARGIN as u64, window.len()));
+                        lexq.submit(phrase_no, p.inputs, window, None, self.engine_now(), self.stt_load.clone(), debug);
+                    }
+                    match decided {
+                        Some((Verdict::Wake(why), _)) => {
+                            peak.reset();
+                            sp.accept();
+                            woke = Some((now, why));
+                            trim_to_word(&mut seg);
+                            transcript.reset();
+                        }
+                        Some((Verdict::Reject, inputs)) if inputs.bio.zip(inputs.bio_threshold).is_some_and(|(b, t)| b < t) => shield.stranger(now),
+                        _ => {}
+                    }
+                }
+                Some(sp) if active || talking || !wake_word => {
+                    sp.reset();
+                    peak.reset();
+                    if let Some((h, ..)) = bio_job.take() {
+                        h.abort();
+                    }
+                }
+                _ => {}
+            }
             let pushed = seg.push(&block);
             gate.feed(&block, !seg.current().is_empty());
             match pushed {
                 Seg::Started => {
-                    early = None;
+                    phrase_no += 1;
+                    peak.reset();
+                    // empreinte d'un mot de la phrase précédente : oubliée
+                    if let Some((h, ..)) = bio_job.take() {
+                        h.abort();
+                    }
+                    second = None;
+                    if let Some(sp) = spotter.as_mut() {
+                        sp.take_best(); // meilleure distance comptée à partir de cette phrase
+                    }
                     barging = talking;
                     stranger = false;
+                    // réveil d'une phrase précédente : oublié (celui du mot qui ouvre cette phrase reste)
+                    if woke.is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(1)) {
+                        woke = None;
+                    }
+                    transcript.reset();
                 }
                 Seg::Pause(so_far) => {
-                    let free = !self.scribe.load(std::sync::atomic::Ordering::Relaxed) && !barging && early.as_ref().is_none_or(|e| e.task.is_finished());
-                    let open = active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed);
-                    // une seule à la fois ; hors conversation, seulement si le détecteur dédié entend « Alfred »
-                    // (quelques ms) : la télé ne réveille pas le grand modèle
-                    let wanted = free
-                        && (open || match self.kws.clone() {
-                            Some(det) if so_far.len() as f32 / RATE as f32 <= MAX_SEGMENT => {
-                                let (pcm, threshold) = (so_far.clone(), det.voice.threshold);
-                                tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY) <= threshold
-                            }
-                            _ => false,
-                        });
-                    if wanted {
-                        early = self.start_early(so_far).await;
+                    // morceau clos à la pause : décodé en fond, une seule fois (conversation, écoute sans mot
+                    // d'appel, ou réveil accordé)
+                    if !self.scribe.load(Relaxed)
+                        && !barging
+                        && (active || !wake_word || woke.is_some())
+                        && let Some(engine) = self.stt().await
+                    {
+                        transcript.commit(&engine, &so_far, so_far.len());
                     }
                 }
                 Seg::Done(rec) if barging && rec.len() < confirm => {
-                    // parole brève pendant qu'Alfred parlait : un « stop », « chut », « arrête » le fait taire ;
-                    // sinon c'est un bruit ou un reste d'écho (ni interruption, ni phrase)
+                    // parole brève pendant qu'Alfred parlait : un « stop », « chut », « arrête » le fait taire, dit par
+                    // Monsieur (empreinte) ; sous verrou biométrique, seul « Alfred » dit par lui (« Alfred, stop »).
+                    // Sinon c'est un bruit, un reste d'écho ou un collègue (ni interruption, ni phrase).
                     barging = false;
-                    if self.speaker.pending_secs() > 0.05 && crate::text::is_stop(&self.full(rec).await) {
-                        self.speaker.flush();
-                        let _ = out.send(Heard::Interrupt);
+                    if self.speaker.pending_secs() > 0.05 {
+                        let stop = if strict { self.kws_hit(&rec).await } else { crate::text::is_stop(&self.full(rec.clone()).await) };
+                        if stop && self.is_monsieur(voice_of(&seg, &rec), seg.steps(), "arrêt", strict).await {
+                            self.speaker.flush();
+                            let _ = out.send(Heard::Interrupt);
+                        }
                     }
                 }
                 Seg::Done(_) if stranger => {
                     stranger = false;
+                    transcript.reset();
                     tracing::info!("phrase d'une autre voix pendant qu'Alfred parlait : ignorée");
                 }
                 Seg::Done(rec) => {
                     barging = false;
                     last_use = std::time::Instant::now();
-                    tracing::info!(parole_s = format!("{:.1}", rec.len() as f32 / RATE as f32), conversation = active, "minutage : fin de parole");
-                    if active || !self.wake_word.load(std::sync::atomic::Ordering::Relaxed) {
-                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = out.send(Heard::Audio { pcm: rec, wake: !active });
-                            continue;
-                        }
-                        let said = self.finish(rec, seg.voice_len(), early.take()).await;
-                        if !said.trim().is_empty() {
-                            let _ = out.send(Heard::Utterance { text: said, wake: !active });
-                        }
-                    } else if let Some(det) = self.kws.clone() {
-                        // détecteur dédié : quelques millisecondes, aucun modèle Whisper réveillé si ce n'est pas « Alfred »
-                        if rec.len() as f32 / RATE as f32 > MAX_SEGMENT {
-                            continue;
-                        }
-                        let pcm = rec.clone();
-                        let threshold = det.voice.threshold;
-                        let score = tokio::task::spawn_blocking(move || det.score(&pcm)).await.unwrap_or(f32::INFINITY);
-                        // le chiffre seul, pour régler le seuil (jamais ce qui a été dit)
-                        tracing::info!(score = format!("{score:.3}"), seuil = format!("{threshold:.3}"), "mot « Alfred »");
-                        if score > threshold || !self.is_monsieur(&rec, "mot").await {
-                            continue;
-                        }
-                        // confirmation par le petit modèle, puis transcription complète
-                        let head = rec[..rec.len().min(RATE as usize * MAX_WAKE_SEGMENT as usize)].to_vec();
-                        if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                            if wake_request(&Self::transcribe(&self.wake, head, WAKE_PROMPT).await).is_none() {
-                                tracing::info!("mot « Alfred » : non confirmé");
-                                continue;
-                            }
-                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
-                            continue;
-                        }
-                        // l'un après l'autre : deux modèles en même temps sur la carte graphique se gênent (lents et faux)
-                        let ready = Self::take_early(early.take(), seg.voice_len(), rec.len() as f32 / RATE as f32).await;
-                        let small = Self::transcribe(&self.wake, head, WAKE_PROMPT).await;
-                        if wake_request(&small).is_none() {
-                            tracing::info!("mot « Alfred » : non confirmé");
-                            continue;
-                        }
-                        let said = match ready {
-                            Some(t) => t,
-                            None => self.full(rec).await,
-                        };
-                        // le noyau cherche « Alfred » dans la phrase : on le remet si la transcription l'a avalé
-                        let text = if wake_request(&said).is_some() { said } else { format!("Alfred, {}", said.trim()) };
-                        let _ = out.send(Heard::Utterance { text, wake: true });
-                    } else if rec.len() as f32 / RATE as f32 <= MAX_WAKE_SEGMENT || *conversation.borrow() {
-                        // « Alfred » : petit modèle d'abord ; le grand seulement si une demande suit le mot d'appel
-                        let heard = Self::transcribe(&self.wake, rec.clone(), WAKE_PROMPT).await;
-                        let Some(rest) = wake_request(&heard) else { continue };
-                        if !self.is_monsieur(&rec, "mot").await {
-                            continue;
-                        }
-                        if rest.split_whitespace().count() >= 2 && self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                            let _ = out.send(Heard::Audio { pcm: rec, wake: true });
-                            continue;
-                        }
-                        let text = if rest.split_whitespace().count() >= 2 { self.full(rec).await } else { heard };
-                        let _ = out.send(Heard::Utterance { text, wake: true });
-                    } else if rec.len() as f32 / RATE as f32 <= MAX_SEGMENT {
-                        // phrase longue : « Alfred, … » suivi d'une vraie demande
-                        let heard = Self::transcribe(&self.wake, rec[..(RATE as usize * MAX_WAKE_SEGMENT as usize).min(rec.len())].to_vec(), WAKE_PROMPT).await;
-                        if wake_request(&heard).is_some() && self.is_monsieur(&rec, "mot").await {
-                            if self.scribe.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = out.send(Heard::Audio { pcm: rec, wake: true });
-                                continue;
-                            }
-                            let text = self.full(rec).await;
-                            let _ = out.send(Heard::Utterance { text, wake: true });
-                        }
+                    let pause = Duration::from_secs_f32(seg.silence().min(rec.len()) as f32 / RATE as f32);
+                    let ended = std::time::Instant::now().checked_sub(pause).unwrap_or_else(std::time::Instant::now);
+                    let secs = rec.len() as f32 / RATE as f32;
+                    tracing::info!(parole_s = format!("{secs:.1}"), conversation = active, "minutage : fin de parole");
+                    if !active && let Some(best) = spotter.as_mut().and_then(|s| s.take_best()) {
+                        // la vraie distance du mot sur cette phrase (pendant une vidéo surtout), jamais ce qui a été dit
+                        tracing::info!(mot = format!("{best:.3}"), mac_joue = echo.cancelling(), "mot « Alfred » : meilleure distance en flux sur la phrase");
                     }
+                    let woke_now = woke.take();
+                    let candidate = alfred.take().filter(|(t, _)| t.elapsed().as_secs_f32() < secs + 1.0).map(|(_, s)| s);
+                    if active || !wake_word {
+                        // chaque phrase, pas seulement le mot « Alfred » : la voix d'un collègue est ignorée en silence
+                        // (la conversation reste ouverte). L'empreinte tourne pendant la fin de la transcription.
+                        let steps = seg.steps().to_vec();
+                        let raw = voice_of(&seg, &rec).to_vec();
+                        if self.scribe.load(Relaxed) {
+                            transcript.reset();
+                            if self.is_monsieur(&raw, &steps, "phrase", false).await {
+                                self.send(&out, Heard::Audio { pcm: rec, wake: !active }, ended, pause);
+                            } else {
+                                shield.stranger(std::time::Instant::now());
+                                tracing::info!("phrase d'une autre voix : ignorée");
+                            }
+                            continue;
+                        }
+                        let (said, mine) = tokio::join!(self.finish(&mut transcript, &rec), self.is_monsieur(&raw, &steps, "phrase", false));
+                        if !mine {
+                            shield.stranger(std::time::Instant::now());
+                            tracing::info!("phrase d'une autre voix : ignorée");
+                            continue;
+                        }
+                        if !said.trim().is_empty() {
+                            self.send(&out, Heard::Utterance { text: said, wake: !active }, ended, pause);
+                        }
+                        continue;
+                    }
+                    if secs > MAX_SEGMENT {
+                        transcript.reset();
+                        continue;
+                    }
+                    // réveil déjà accordé en flux, sinon décision sur la phrase entière (mot, voix, puis Parakeet sur
+                    // sa tâche : la phrase attend son avis sans bloquer le micro)
+                    let why = match woke_now {
+                        Some((_, why)) => Some(why),
+                        // le pic de la phrase est déjà chez Parakeet : la phrase attend son avis
+                        None if lexq.waiting_for(phrase_no) => {
+                            lexq.hold(phrase_no, Held { rec, ended, pause, end: raw_total });
+                            transcript.reset();
+                            continue;
+                        }
+                        // pic gardé mais pas encore envoyé (fenêtre pas complète) : lui, sa voix et sa fenêtre, jamais
+                        // un nouveau calcul sur la fin de la phrase
+                        None if let Some(p) = peak.peak() => {
+                            let i = peak.at_end(crate::fusion::WakeInputs { speech: true, ..p.inputs });
+                            let (window, window_end) = match word_window(&recent_gentle, raw_total, p.end) {
+                                Some(w) => (w, p.end + WORD_MARGIN as u64),
+                                None => (aligned(&recent_gentle, gentle_total, raw_total, raw_total, WORD_SPAN + 2 * WORD_MARGIN), raw_total),
+                            };
+                            let v = crate::fusion::decide(&i);
+                            self.note_wake(&i, v, None);
+                            peak.reset();
+                            match v {
+                                crate::fusion::Verdict::Wake(why) => Some(why),
+                                crate::fusion::Verdict::NeedTranscript => {
+                                    let debug = trace.as_ref().map(|t| debug_clip(t, trace_total, raw_total, window_end, window.len()));
+                                    lexq.submit(phrase_no, i, window, Some(Held { rec, ended, pause, end: raw_total }), self.engine_now(), self.stt_load.clone(), debug);
+                                    transcript.reset();
+                                    continue;
+                                }
+                                crate::fusion::Verdict::Reject => None,
+                            }
+                        }
+                        // Parakeet a refusé le mot, mais la voix et le mot étaient forts, Mac qui joue : seconde écoute
+                        // sur la phrase entière (elle seule peut encore réveiller, si Parakeet entend « Alfred »)
+                        None if let Some(i) = second.take() => {
+                            let heard = gentle_phrase(&recent_gentle, gentle_total, raw_total, raw_total, voice_of(&seg, &rec));
+                            let pcm = heard[..heard.len().min(SECOND_SPAN)].to_vec();
+                            lexq.submit_second(phrase_no, i, pcm, Some(Held { rec, ended, pause, end: raw_total }), self.engine_now(), self.stt_load.clone());
+                            transcript.reset();
+                            continue;
+                        }
+                        // Parakeet a déjà refusé le pic de cette phrase
+                        None if peak.judged => None,
+                        None => {
+                            // le mot sur le son brut de la phrase (après annulation d'écho, avant VoxLock) ; la voix et
+                            // Parakeet sur sa sortie douce. Le tout sur une tâche : la boucle du micro ne l'attend pas
+                            let heard = voice_of(&seg, &rec).to_vec();
+                            let soft = gentle_phrase(&recent_gentle, gentle_total, raw_total, raw_total, &heard);
+                            let dtw_task = match (candidate, self.kws.clone()) {
+                                (Some(s), _) => Err(Some(s)),
+                                (None, Some(det)) => {
+                                    let pcm = heard.clone();
+                                    Ok(tokio::task::spawn_blocking(move || det.score(&pcm)))
+                                }
+                                (None, None) => Err(None),
+                            };
+                            let voice = self.voice_task(&soft, seg.steps(), "mot", false);
+                            let handle = tokio::spawn(async move {
+                                let dtw = match dtw_task {
+                                    Ok(t) => Some(t.await.unwrap_or(f32::INFINITY)),
+                                    Err(s) => s,
+                                };
+                                (dtw, voice.await)
+                            });
+                            let head = soft[..soft.len().min(HEAD)].to_vec();
+                            // début de la phrase : elle finit à `raw_total`
+                            let head_end = raw_total.saturating_sub((soft.len() - head.len()) as u64);
+                            let debug = trace.as_ref().map(|t| debug_clip(t, trace_total, raw_total, head_end, head.len()));
+                            if let Some(old) = end_job.replace(EndJob { handle, phrase: phrase_no, cancelling: echo.cancelling(), head, debug, held: Held { rec, ended, pause, end: raw_total } }) {
+                                old.handle.abort();
+                            }
+                            transcript.reset();
+                            continue;
+                        }
+                    };
+                    let Some(why) = why else {
+                        transcript.reset();
+                        continue;
+                    };
+                    self.deliver(&out, rec, &mut transcript, why, ended, pause).await;
                 }
                 Seg::None => {}
             }
@@ -695,8 +1047,9 @@ impl Ears {
             if barging && seg.current().len() >= confirm && gate.loud() {
                 barging = false;
                 // avec l'empreinte : seule la voix de Monsieur coupe Alfred (pas un collègue)
-                if self.speaker.pending_secs() > 0.05 && !self.is_monsieur(seg.current(), "interruption").await {
+                if self.speaker.pending_secs() > 0.05 && !self.is_monsieur(voice_of(&seg, seg.current()), seg.steps(), "interruption", strict).await {
                     stranger = true;
+                    shield.stranger(std::time::Instant::now());
                 } else if self.speaker.pending_secs() > 0.05 {
                     self.speaker.flush();
                     let _ = out.send(Heard::Interrupt);
@@ -711,27 +1064,24 @@ impl Ears {
 mod barge_tests {
     use super::*;
 
+    /// Reste d'écho d'une vidéo (0,0015 RMS) : jamais de la parole ; la voix de Monsieur après annulation (0,006) :
+    /// oui.
     #[test]
-    fn barge_in_needs_sustained_close_speech() {
-        let block = |amp: f32| vec![amp; 1600]; // 100 ms à 16 kHz
-        let mut g = BargeGate::default();
-        for _ in 0..10 {
-            assert!(!g.feed(&block(0.01), false)); // bruit de fond
-        }
-        // un début de parole ne suffit jamais
-        assert!(!g.feed(&block(0.2), true));
-        for _ in 0..3 {
-            assert!(!g.feed(&block(0.2), true));
-        }
-        assert!(g.feed(&block(0.2), true), "500 ms de voix proche : interruption");
-        // voix lointaine (télé, écho) : à peine au-dessus du fond, jamais d'interruption
-        let mut g = BargeGate::default();
-        for _ in 0..10 {
-            g.feed(&block(0.01), false);
-        }
-        for _ in 0..20 {
-            assert!(!g.feed(&block(0.02), true));
-        }
-        assert!(!g.loud());
+    fn echo_residue_is_never_speech() {
+        let tone = |rms: f32| -> Vec<f32> { (0..RATE as usize).map(|i| (i as f32 * 0.05).sin() * rms * std::f32::consts::SQRT_2).collect() };
+        assert!(!audible(&tone(0.0015)));
+        assert!(!audible(&tone(0.0005)));
+        assert!(audible(&tone(0.006)));
+        assert!(!audible(&[]));
+    }
+
+    #[test]
+    fn voice_score_expires_strictly() {
+        let now = std::time::Instant::now();
+        assert_eq!(cached_bio(Some((now, (7.6, 2.01, true)))), Some((7.6, 2.01, true)));
+        assert_eq!(cached_bio(Some((now, (1.23, 2.01, true)))), Some((1.23, 2.01, true)));
+        let old = now.checked_sub(BIO_REUSE + Duration::from_millis(1)).unwrap();
+        assert_eq!(cached_bio(Some((old, (7.6, 2.01, true)))), None, "expire 250 ms après le calcul");
+        assert_eq!(cached_bio(Some((old, (1.23, 2.01, true)))), None);
     }
 }

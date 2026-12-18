@@ -20,8 +20,9 @@ pub struct Model {
     pub sha256: Option<&'static str>,
 }
 
-/// Détecteur de voix Silero v5 (≈ 0,9 Mo).
-pub const VAD: Model = Model { file: "ggml-silero-v5.1.2.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin", min_bytes: 500_000, sha256: Some("29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf") };
+/// Détecteur de voix Silero v6.2 (≈ 0,9 Mo, licence MIT). Mesuré le 15/12 sur des voix réelles : même tenue que la
+/// v5.1.2 sur la parole (72 % contre 74 % des fenêtres), un peu moins déclenché par une voix lointaine.
+pub const VAD: Model = Model { file: "ggml-silero-v6.2.0.bin", url: "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin", min_bytes: 500_000, sha256: Some("2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987") };
 /// Petit modèle pour le mot « Alfred » (≈ 60 Mo), réveillé seulement quand quelqu'un parle.
 pub const WAKE: Model = Model { file: "ggml-base-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin", min_bytes: 40_000_000, sha256: Some("422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898") };
 /// Reconnaissance des demandes et de la phrase secrète (≈ 550 Mo, quantifié : ~4× moins de mémoire que large-v3).
@@ -29,6 +30,48 @@ pub const STT: Model = Model { file: "ggml-large-v3-turbo-q5_0.bin", url: "https
 
 /// Transcription sur un appareil sans accélération graphique (≈ 190 Mo, 3 à 4 fois plus rapide sur processeur).
 pub const SMALL: Model = Model { file: "ggml-small-q5_1.bin", url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin", min_bytes: 150_000_000, sha256: Some("ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb") };
+
+/// Parakeet TDT 0.6B v3 (NVIDIA, licence CC BY 4.0), version int8 de sherpa-onnx (≈ 640 Mo) : quatre fichiers.
+pub const PARAKEET: [Model; 4] = [
+    Model { file: "parakeet-tdt-0.6b-v3/encoder.int8.onnx", url: parakeet_url::ENCODER, min_bytes: 600_000_000, sha256: Some("269c3819b33395c9a85b68afa6378d76cb52ccb2f38cb9e657285c23e0a1ebe8") },
+    Model { file: "parakeet-tdt-0.6b-v3/decoder.int8.onnx", url: parakeet_url::DECODER, min_bytes: 10_000_000, sha256: Some("0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5") },
+    Model { file: "parakeet-tdt-0.6b-v3/joiner.int8.onnx", url: parakeet_url::JOINER, min_bytes: 5_000_000, sha256: Some("cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98") },
+    Model { file: "parakeet-tdt-0.6b-v3/tokens.txt", url: parakeet_url::TOKENS, min_bytes: 80_000, sha256: Some("d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d") },
+];
+mod parakeet_url {
+    pub const ENCODER: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/encoder.int8.onnx";
+    pub const DECODER: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/decoder.int8.onnx";
+    pub const JOINER: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/joiner.int8.onnx";
+    pub const TOKENS: &str = "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/main/tokens.txt";
+}
+
+/// Dossier de Parakeet, ses quatre fichiers téléchargés si besoin et vérifiés.
+pub async fn ensure_parakeet() -> Result<PathBuf> {
+    let mut dir = None;
+    for m in PARAKEET {
+        dir = ensure(m).await?.parent().map(Path::to_path_buf);
+    }
+    dir.ok_or_else(|| Error::Model("Parakeet : dossier introuvable".into()))
+}
+
+/// VoxLock (Apache-2.0), version int8 convertie par sherpa-onnx : modèle d'enrôlement et modèle en flux (≈ 79 Mo).
+/// Hébergés avec les versions du dépôt d'Alfred (sherpa-onnx ne les publie qu'en archive).
+pub const VOXLOCK: [Model; 2] = [
+    Model { file: "voxlock-int8/enroll.onnx", url: "https://github.com/quent1grs/Alfred/releases/download/modeles-voix-1/voxlock-enroll.onnx", min_bytes: 10_000_000, sha256: Some("5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6") },
+    Model { file: "voxlock-int8/chunk_int8.onnx", url: "https://github.com/quent1grs/Alfred/releases/download/modeles-voix-1/voxlock-chunk_int8.onnx", min_bytes: 60_000_000, sha256: Some("df61a9d0062b0adbcf1182302b1eb8b815f15ac47ea4923e8e164c1aff64121d") },
+];
+
+/// Débruiteur GTCRN (MIT, ≈ 0,5 Mo).
+pub const GTCRN: Model = Model { file: "gtcrn_simple.onnx", url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx", min_bytes: 400_000, sha256: Some("e77603ac0c23dac3227dd2d7135b3a585cbee2679048aecfa886657d3ae1b534") };
+
+/// Dossier de VoxLock, ses deux fichiers téléchargés si besoin et vérifiés.
+pub async fn ensure_voxlock() -> Result<PathBuf> {
+    let mut dir = None;
+    for m in VOXLOCK {
+        dir = ensure(m).await?.parent().map(Path::to_path_buf);
+    }
+    dir.ok_or_else(|| Error::Model("VoxLock : dossier introuvable".into()))
+}
 
 /// Modèle de transcription de l'appareil selon le réglage : `turbo`, `small`, ou `auto` (grand modèle avec Metal,
 /// petit sinon).
@@ -66,17 +109,18 @@ pub const KWS_EMB: Model = Model {
     sha256: Some("70d164290c1d095d1d4ee149bc5e00543250a7316b59f31d056cff7bd3075c1f"),
 };
 
-/// Empreinte du locuteur : WeSpeaker ResNet34 (VoxCeleb, CC BY 4.0, ≈ 26 Mo), révision et empreinte figées.
+/// Empreinte du locuteur : ReDimNet2+ (lab260, licence Apache-2.0, ≈ 51 Mo), exporté en ONNX depuis les poids
+/// publiés (spectre compris), vérifié identique à PyTorch. Hébergé avec les versions du dépôt d'Alfred.
 pub const SPEAKER: Model = Model {
-    file: "wespeaker-resnet34-lm.onnx",
-    url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/f0c48c298fd835726c27956a5d617bad7115627e/voxceleb_resnet34_LM.onnx",
-    min_bytes: 25_000_000,
-    sha256: Some("7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068"),
+    file: "redimnet2-plus-b6.onnx",
+    url: "https://github.com/quent1grs/Alfred/releases/download/modeles-voix-1/redimnet2-plus-b6.onnx",
+    min_bytes: 45_000_000,
+    sha256: Some("f822c513fbc13a426baa8f44b8e984c0c66b555b6ac605432c54d161dc7c3fdc"),
 };
 
 static SPEAKER_LOADED: tokio::sync::OnceCell<std::sync::Arc<crate::speaker::Speaker>> = tokio::sync::OnceCell::const_new();
 
-/// Modèle d'empreinte du locuteur, téléchargé si besoin et chargé une fois (≈ 30 Mo de mémoire).
+/// Modèle d'empreinte du locuteur, téléchargé si besoin et chargé une fois (≈ 60 Mo de mémoire).
 pub async fn speaker() -> Result<std::sync::Arc<crate::speaker::Speaker>> {
     SPEAKER_LOADED
         .get_or_try_init(|| async {
@@ -131,6 +175,9 @@ fn sha256_file(path: &Path) -> Result<String> {
 pub async fn ensure(m: Model) -> Result<PathBuf> {
     let d = dir()?;
     let path = d.join(m.file);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::Model(e.to_string()))?;
+    }
     let sum = d.join(format!("{}.sha256", m.file));
     if path.exists() {
         let expected = m.sha256.map(String::from).unwrap_or_else(|| std::fs::read_to_string(&sum).unwrap_or_default());

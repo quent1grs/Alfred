@@ -1,4 +1,4 @@
-# Feuille de route (04/12/2026, mise à jour le 10/12/2026)
+# Feuille de route (04/12/2026, mise à jour le 12/12/2026)
 
 Tout ce qui reste à faire, dans l'ordre. Elle réunit la vision ([`VISION.md`](VISION.md)), ce qu'on reprend de Nod
 ([`ETUDE-NOD.md`](ETUDE-NOD.md)) et les corrections du 04/12. Historique technique : [`PLAN-RUST.md`](PLAN-RUST.md).
@@ -135,7 +135,39 @@ Détail des lots : [`PLAN-COMPTES-NOYAU.md`](PLAN-COMPTES-NOYAU.md).
 | 10.8 | ✅ Voix : carte dans le HUD quand ElevenLabs refuse la clé ; plus d'erreur `RefCell` au lancement (cadre du HUD) | Alfred parle, HUD sous la barre des menus |
 | 10.9 | Vérification du numéro par code : envoi SMS OVH écrit (inactif sans compte SMS), choix d'un envoi gratuit à faire | numéro prouvé par un code |
 | 10.10 | Avant de distribuer : signature Developer ID et notarisation Apple ; validation Google pour Gmail ; connexion avec Apple ; boucle vidéo de l'accueil | l'app s'ouvre sur un autre Mac sans alerte |
-| 10.11 | Client Linux pour ordinateur de bureau (lot 4 bis), seulement s'il y a des utilisateurs Linux | barre de tâches, micro, liens `alfred://` |
+| 10.11 | ⏸ Réserve : client Linux pour ordinateur de bureau (lot 4 bis), seulement s'il y a des utilisateurs Linux | barre de tâches, micro, liens `alfred://` |
+| 10.12 | ✅ Réglages refaits (11–12/12) : 6 sections plates, sauvegarde automatique ; portée « Mon espace / Serveur Akastan », onglets Actifs / Catalogue / Autorisations Mac, inspecteur latéral de 368 px (pleine largeur avec « ← Retour » sous 1080 px inspecteur ouvert, 860 px fermé) ; Gmail et Google Agenda séparés, plusieurs comptes Google en un clic | essai réel : inspecteur sous 1080 px |
+| 10.13 | ✅ (code ; essai réel à faire) « MCP & API REST » : une API décrite par OpenAPI (JSON ou YAML, 3.x ou Swagger 2) devient un outil par opération ; GET sans validation, écritures avec accord ; jeton Bearer, clé en en-tête ou en paramètre, OAuth 2 (PKCE, application déclarée chez le fournisseur) ; membre : HTTPS public seulement | Petstore ajoutée et appelée depuis les Réglages |
+| 10.14 | ✅ Ménage : champs de réglages jamais lus retirés (`phone.ovh_number`, `hud.display`, `hud.hide_after_secs`) ; `brain.sensitive_policy` gardé (lu par le routeur) | réglages relus sans eux |
+
+## Plan d'action du 12/12
+
+Dans l'ordre ; une étape ne commence qu'une fois la précédente validée par Monsieur.
+
+**Étape 1 — Essais réels (sans code)**
+
+1. API REST Petstore et inspecteur sous 1080 px (10.12, 10.13).
+2. « Annuler » coupe net la voix, puis « Débrief annulé. » (0.5).
+3. Agenda du Mac (`calendar.ajouter`), Scribe en appel, mémoire à la voix (0.8, 2.3).
+4. Lecture d'écran (`ecran_lire`), repérage des factures, mode apprentissage (2.1, 3.4, 6.1).
+5. iMessage avec l'accès complet au disque (7.1).
+
+**Étape 2 — Code (un commit par tâche, tests et clippy propres)**
+
+1. Interrupteurs séparés Vigile et Factures par boîte mail dans le noyau, reliés à l'inspecteur Gmail.
+2. Routeur de modèles (9.2) : tri local, lecture d'écran, apprentissage.
+3. Horaires préférés (4.2) et refus appris (4.3).
+4. Vérification du numéro par code (10.9) : moyen d'envoi à choisir avec Monsieur avant de coder.
+
+**Étape 3 — Avant distribution (10.10)**
+
+1. Signature Developer ID et notarisation Apple (scripts et configuration).
+2. Connexion avec Apple.
+3. Boucle vidéo de l'accueil, branchée dès que la vidéo est fournie.
+4. Liste de contrôle de la validation OAuth Google (sortie du mode Test, fin du « 403 access_denied »).
+
+**Étape 4 — Réserve (pas de code maintenant)** : façade parole à parole (9.1) et choix du modèle vocal (9.3) ;
+client Linux de bureau (10.11).
 
 ## Plus tard
 

@@ -30,6 +30,7 @@ mod widgets;
 mod hub;
 mod medic;
 mod ollama;
+mod personal;
 mod phone;
 mod remote_home;
 mod screen;

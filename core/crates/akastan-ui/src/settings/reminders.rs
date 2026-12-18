@@ -8,7 +8,7 @@ impl SettingsWindow {
         let s = self.draft.clone();
         let now = chrono::Utc::now();
         let status = if !s.alarms.enabled {
-            "Coupées : rien ne sonne ; les rappels sont gardés pour le débrief.".to_string()
+            "Coupées : les rappels attendent le débrief.".to_string()
         } else if let Some(t) = s.alarms.paused(now) {
             format!("En pause jusqu'au {}", t.with_timezone(&chrono::Local).format("%d/%m à %H:%M"))
         } else {
@@ -43,16 +43,16 @@ impl SettingsWindow {
         let mut out = vec![
             group(Some("Alarmes et rappels"), vec![
                 self.toggle_row("alarms-on", "Activés", &status, s.alarms.enabled, |s, v| s.alarms.enabled = v, cx),
-                row("Ne pas déranger", "Rien ne sonne pendant la pause ; les rappels attendent le débrief.", controls),
-            ], Some("À la voix aussi : « Alfred, pas d'alarme demain », « suspends les alarmes jusqu'à 9 h », « reporte de 10 minutes ».")),
+                row("Ne pas déranger", "Pendant la pause, les rappels attendent le débrief.", controls),
+            ], Some("À la voix aussi : « Alfred, pas d'alarme demain ».")),
             group(Some("Sonnerie"), vec![
                 self.stepper_row("snooze", "Report", "Proposé par le bouton « Reporter ».", s.alarms.snooze_min as f64, 1.0, 60.0, 1.0, " min", |s, v| s.alarms.snooze_min = v as u32, cx),
                 self.stepper_row("repeats", "Sonneries", "Une par minute, jusqu'à ce que vous répondiez.", s.alarms.repeats as f64, 1.0, 10.0, 1.0, "", |s, v| s.alarms.repeats = v as u8, cx),
                 self.toggle_row("call-unanswered", "Appeler sans réponse", "Après la dernière sonnerie, Alfred vous appelle.", s.alarms.call_if_unanswered, |s, v| s.alarms.call_if_unanswered = v, cx),
             ], None),
             group(Some("Rappels d'Apple"), vec![
-                self.toggle_row("apple-reminders", "Copier dans Rappels", "Chaque rappel d'Alfred arrive aussi dans l'app Rappels, donc sur votre iPhone et votre montre, même Alfred éteint.", s.alarms.apple_reminders, |s, v| s.alarms.apple_reminders = v, cx),
-            ], Some("Noyau sur un Mac seulement. macOS demande l'autorisation au premier rappel ; c'est iCloud qui synchronise. Les alarmes quotidiennes restent chez Alfred.")),
+                self.toggle_row("apple-reminders", "Copier dans Rappels", "Copie dans l'app Rappels : iPhone et montre.", s.alarms.apple_reminders, |s, v| s.alarms.apple_reminders = v, cx),
+            ], Some("Noyau sur Mac seulement ; synchronisé par iCloud.")),
         ];
         let Some(items) = self.reminders_cache.clone() else {
             self.fetch(Request::Reminders);
@@ -106,7 +106,7 @@ impl SettingsWindow {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun rappel. Dites « Alfred, mets une alarme à 7 h 30 » ou « rappelle-moi dans 10 minutes de… ».").into_any_element());
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun rappel. Dites « Alfred, mets une alarme à 7 h 30 ».").into_any_element());
         }
         out.push(group(Some("À venir"), rows, None));
         // veilles : consignes qu'Alfred exécute seul
@@ -155,9 +155,9 @@ impl SettingsWindow {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucune veille. Dites « Alfred, préviens-moi si… » ou « chaque lundi à 8 h, dis-moi… ».").into_any_element());
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucune veille. Dites « Alfred, préviens-moi si… ».").into_any_element());
         }
-        out.push(group(Some("Veilles"), rows, Some("Alfred les exécute seul, en lecture seule, et ne vous prévient que si c'est nouveau. Chaque passage est un tour du cerveau : 30 minutes au moins entre deux, 48 passages par jour au plus.")));
+        out.push(group(Some("Veilles"), rows, Some("En lecture seule ; prévenu seulement si c'est nouveau.")));
         out
     }
 }

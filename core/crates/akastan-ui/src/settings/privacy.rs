@@ -16,15 +16,15 @@ impl SettingsWindow {
         // la conversation part-elle vers un modèle cloud ? (cerveau de la maison ou du téléphone)
         let cloud = s.conversation_in_cloud();
         let (state, caption) = if cloud {
-            ("Active", "Votre cerveau de conversation est dans le cloud : mails, banque, agenda et serveurs MCP sensibles y partent pseudonymisés.")
+            ("Active", "Cerveau en ligne : les données sensibles partent masquées.")
         } else {
-            ("Inutile", "Votre cerveau de conversation est local : rien ne quitte la maison.")
+            ("Inutile", "Cerveau local : rien ne quitte la maison.")
         };
         vec![
             group(Some("Données sensibles vers le cloud"), vec![
                 row("Pseudonymisation", caption, div().text_size(px(13.0)).text_color(c_muted()).child(state)),
-            ], Some("Noms, adresses, courriels, téléphones et IBAN sont remplacés en local (« [PERSON_1] ») avant l'envoi, puis remis dans les phrases d'Alfred. Les noms demandent le modèle local (Ollama) ; sans lui, seuls courriels, téléphones, IBAN et cartes sont masqués.")),
-            group(Some("Identifiants de sites"), sites, Some("Pour le navigateur d'Alfred : le noyau les remplit lui-même sur ce site seulement ; le modèle ne les voit jamais. ⚠️ Pas de carte bancaire.")),
+            ], Some("Noms, adresses, IBAN… masqués en local avant l'envoi.")),
+            group(Some("Identifiants de sites"), sites, Some("Remplis par le noyau, jamais vus du modèle. Pas de carte.")),
             div()
                 .id("to-map")
                 .flex()
@@ -53,7 +53,7 @@ impl SettingsWindow {
         }
         nodes.push(("Vigile".into(), s.brain.vigile_model.clone(), false, Page::Brain));
         nodes.push(("Voix".into(), "ElevenLabs".into(), true, Page::Voice));
-        nodes.push(("Écoute".into(), format!("Whisper {} · {}", s.voice.stt_device, if s.voice.endpoint == "smart_turn" { "Smart Turn" } else { "silence" }), false, Page::Models));
+        nodes.push(("Écoute".into(), format!("{} · {}", match s.voice.stt_device.as_str() { "auto" | "parakeet" => "Parakeet", "turbo" => "Whisper turbo", "small" => "Whisper petit", _ => "Scribe" }, if s.voice.endpoint == "smart_turn" { "Smart Turn" } else { "silence" }), false, Page::Models));
         if !s.mail.gmail_address.is_empty() {
             nodes.push(("Gmail".into(), s.mail.gmail_address.clone(), true, Page::Connectors));
         }
@@ -70,7 +70,7 @@ impl SettingsWindow {
             nodes.push(("Marchés".into(), format!("{} valeur(s)", s.markets.watchlist.len()), true, Page::Connectors));
         }
         for m in &s.mcp {
-            nodes.push((format!("MCP {}", m.name), if m.enabled { "activé".into() } else { "désactivé".into() }, matches!(m.transport, McpTransport::Http { .. }), Page::Mcp));
+            nodes.push((format!("MCP {}", m.name), if m.enabled { "activé".into() } else { "désactivé".into() }, matches!(m.transport, McpTransport::Http { .. } | McpTransport::Rest { .. }), Page::Mcp));
         }
         if !s.phone.linphone_to.is_empty() {
             nodes.push(("Linphone".into(), s.phone.linphone_to.clone(), true, Page::Phone));
@@ -146,7 +146,93 @@ impl SettingsWindow {
         }
         vec![
             board.into_any_element(),
-            div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Vert : local (rien ne sort de chez vous). Orange : service en ligne. Un clic ouvre le réglage ; l'état et les latences sont dans Alfred Medic.").into_any_element(),
+            div().px(px(4.0)).text_size(px(11.0)).text_color(c_muted()).child("Vert : local. Orange : en ligne. Un clic ouvre le réglage.").into_any_element(),
         ]
+    }
+}
+
+/// Autorisations macOS de l'app Alfred sur ce Mac : micro, enregistrement de l'écran, accessibilité.
+#[cfg(target_os = "macos")]
+mod tcc {
+    use objc2::runtime::AnyClass;
+    use objc2::msg_send;
+    use objc2_foundation::NSString;
+
+    #[link(name = "AVFoundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> bool;
+    }
+
+    /// Micro : `Some(true)` autorisé, `Some(false)` refusé, `None` pas encore demandé.
+    pub fn microphone() -> Option<bool> {
+        let class = AnyClass::get(c"AVCaptureDevice")?;
+        let media = NSString::from_str("soun"); // AVMediaTypeAudio
+        let status: isize = unsafe { msg_send![class, authorizationStatusForMediaType: &*media] };
+        match status {
+            3 => Some(true),
+            0 => None,
+            _ => Some(false),
+        }
+    }
+
+    pub fn screen() -> bool {
+        objc2_core_graphics::CGPreflightScreenCaptureAccess()
+    }
+
+    pub fn accessibility() -> bool {
+        unsafe { AXIsProcessTrusted() }
+    }
+}
+
+impl SettingsWindow {
+    /// Tableau des autorisations : celles d'Alfred sur ce Mac et celles du noyau (agenda, rappels, disque).
+    pub(super) fn permissions_group(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.caps.is_none() {
+            self.fetch(Request::Capabilities);
+        }
+        let caps = self.caps.clone();
+        #[cfg(target_os = "macos")]
+        let (mic, screen, ax) = (tcc::microphone(), Some(tcc::screen()), Some(tcc::accessibility()));
+        #[cfg(not(target_os = "macos"))]
+        let (mic, screen, ax): (Option<bool>, Option<bool>, Option<bool>) = (None, None, None);
+        let local = cfg!(target_os = "macos");
+        let core = |f: fn(&akastan_link::proto::Capabilities) -> Option<bool>| caps.as_ref().and_then(f);
+        let mac_core = caps.as_ref().map(|c| c.os == "macos");
+        // (clé, nom, rôle, état, disponible, volet des Réglages Système)
+        type Perm = (&'static str, &'static str, &'static str, Option<bool>, bool, &'static str);
+        let list: [Perm; 6] = [
+            ("mic", "Micro", "Alfred vous entend", mic, local, "Privacy_Microphone"),
+            ("screen", "Écran", "Lecture de ce que vous regardez", screen, local, "Privacy_ScreenCapture"),
+            ("ax", "Accessibilité", "Apprentissage et gestes dans les apps", ax, local, "Privacy_Accessibility"),
+            ("cal", "Calendrier", "Agenda du Mac du noyau", core(|c| c.calendar_access), mac_core != Some(false), "Privacy_Calendars"),
+            ("rem", "Rappels", "Rappels du Mac du noyau", core(|c| c.reminders_access), mac_core != Some(false), "Privacy_Reminders"),
+            ("disk", "Accès complet au disque", "iMessage, pour le noyau (akastand)", core(|c| c.full_disk_access), mac_core != Some(false), "Privacy_AllFiles"),
+        ];
+        let rows = list
+            .into_iter()
+            .map(|(key, name, role, state, available, pane)| {
+                let open = small_button(SharedString::from(format!("perm-{key}")), "Ouvrir les réglages", false).on_click(move |_: &ClickEvent, _, _| {
+                    let _ = std::process::Command::new("open").arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}")).spawn();
+                });
+                let right = if !available {
+                    unavailable()
+                } else {
+                    match state {
+                        Some(true) => status_text("Autorisé", c_success()),
+                        Some(false) => div().flex().items_center().gap(px(12.0)).child(status_text("Refusé", c_danger())).child(open).into_any_element(),
+                        None => div().flex().items_center().gap(px(12.0)).child(status_text("Pas encore demandé", rgb(0x8e8e93))).child(open).into_any_element(),
+                    }
+                };
+                line("", name, role, right).into_any_element()
+            })
+            .collect();
+        let refresh = small_button("perm-refresh", "Actualiser", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.caps = None;
+            this.failed.remove("caps");
+            cx.notify();
+        }));
+        group_action("Autorisations macOS", refresh, rows, None)
     }
 }

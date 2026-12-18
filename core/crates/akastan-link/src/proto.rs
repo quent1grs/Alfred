@@ -126,6 +126,10 @@ pub enum Request {
     Devices,
     RevokeDevice { id: String },
     Medic,
+    /// Ce que le noyau sait faire sur sa machine (agenda du Mac, iMessage, son, navigateur).
+    Capabilities,
+    /// Voix ElevenLabs du compte du serveur (nom et identifiant), pour les choisir par leur nom.
+    Voices,
     /// Essai d'un besoin (conversation, voix…) : bout de phrase, latence.
     Try { need: String },
     /// Fin de l'assistant de démarrage.
@@ -175,6 +179,12 @@ pub enum Request {
     McpSignOut { name: String },
     /// Outils d'un serveur MCP (pour choisir ceux qui marchent sans validation).
     McpTools { name: String },
+    /// API REST : lit la description OpenAPI (opérations, authentification annoncée).
+    RestDetect { name: String, spec: String },
+    /// Clé d'une API REST, gardée telle quelle dans le coffre (l'en-tête ou le paramètre vient de la description).
+    RestSetKey { name: String, key: String },
+    /// Connexion OAuth 2 d'une API REST enregistrée (application déclarée chez le fournisseur).
+    RestOauthStart { name: String, port: u16 },
 }
 
 /// Noyau → client.
@@ -253,6 +263,9 @@ pub enum Response {
     PairCode { code: String, #[serde(default)] invitation: String, expires_in_secs: u32 },
     Devices { devices: Vec<DeviceInfo> },
     Medic { report: MedicReport },
+    Capabilities { caps: Capabilities },
+    /// (identifiant, nom)
+    Voices { voices: Vec<(String, String)> },
     Tried { ok: bool, latency_ms: u32, detail: String },
     Reminders { items: Vec<ReminderInfo> },
     BankLinks { items: Vec<BankLinkInfo> },
@@ -263,6 +276,8 @@ pub enum Response {
     McpAuthSet { name: String, auth: akastan_core::settings::McpAuth },
     McpOauthUrl { name: String, url: String },
     McpTools { name: String, tools: Vec<McpToolInfo> },
+    /// Description OpenAPI lue : authentification à utiliser, résumé (opérations, mode).
+    RestDetected { name: String, auth: akastan_core::settings::McpAuth, detail: String },
 }
 
 /// Un outil d'un serveur MCP, pour les réglages.
@@ -406,4 +421,24 @@ impl std::fmt::Debug for Password {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Password(***)")
     }
+}
+
+/// Capacités du noyau, selon le système qui l'héberge : ce qui manque s'affiche « Indisponible sur ce serveur ».
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Capabilities {
+    /// « macos », « linux »…
+    pub os: String,
+    /// Agenda et rappels du Mac (EventKit).
+    pub eventkit: bool,
+    /// Messages du Mac (iMessage, SMS relayés par l'iPhone).
+    pub imessage: bool,
+    /// Micro et haut-parleur sur la machine du noyau.
+    pub audio: bool,
+    /// Navigateur intégré (Chromium).
+    pub browser: bool,
+    /// Autorisations macOS du noyau (absentes hors Mac) : agenda, rappels, accès complet au disque (iMessage).
+    pub calendar_access: Option<bool>,
+    pub reminders_access: Option<bool>,
+    pub full_disk_access: Option<bool>,
 }

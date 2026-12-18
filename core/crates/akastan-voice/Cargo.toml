@@ -29,6 +29,9 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-native-certs = "0.8.5"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+sherpa-onnx = "2.0.4"
+# annulation d'écho WebRTC AEC3 en Rust pur (BSD-3), sur le son du système
+sonora = "0.3.0"
 sha2 = "0.11.2"
 strsim = "0.11.1"
 thiserror = "2.0.21"
@@ -45,6 +48,16 @@ whisper-rs = { version = "0.16.0", features = ["metal"] }
 # annulation d'écho du système (déjà présents par cpal)
 coreaudio-rs = { version = "0.14.2", default-features = false, features = ["audio_toolbox", "core_audio"] }
 objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["std", "AudioUnitProperties"] }
+# son du système (référence de l'annulation d'écho au repos) : tap Core Audio (macOS 14.2+, autorisation « audio du
+# système uniquement ») ; ScreenCaptureKit en repli avant 14.2 (autorisation « Enregistrement de l'écran »)
+screencapturekit = "12.0.2"
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-core-audio = "0.3.2"
+objc2-core-audio-types = "0.3.2"
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFDictionary"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSString", "NSValue", "NSUUID", "NSObject"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 whisper-rs = "0.16.0"

@@ -76,7 +76,7 @@ impl Core {
     /// Le profil en marche (démarré à la première demande).
     pub async fn hub(&self, profile: &str) -> anyhow::Result<Arc<Hub>> {
         let mut hubs = self.hubs.lock().await;
-        if let Some(h) = hubs.get(profile) {
+        if let Some(h) = hubs.get(profile).filter(|h| !h.is_stale()) {
             return Ok(h.clone());
         }
         let h = Hub::start(&self.layout, profile).await?;
@@ -278,7 +278,14 @@ impl Core {
                 }
                 ToCore::Playback { .. } => {}
                 ToCore::Screen { id, context } => crate::screen::screen_reply(id, context),
-                ToCore::Learned { steps } => crate::learn::received(steps),
+                ToCore::Learned { steps } => {
+                    // apps exclues : leurs gestes sont jetés dès l'arrivée, ni gardés ni analysés
+                    let engine = hub.engine.clone();
+                    tokio::spawn(async move {
+                        let l = engine.settings.read().await.learning.clone();
+                        crate::learn::received(steps.into_iter().filter(|s| !l.excluded(s["app"].as_str().unwrap_or_default())).collect());
+                    });
+                }
                 ToCore::Acted { id, result } => crate::screen::screen_reply(id, result),
                 ToCore::Request { id, req } => {
                     let (me, hub, device, tx, conn) = (self.clone(), hub.clone(), device.clone(), tx.clone(), conn.clone());
@@ -348,14 +355,6 @@ impl Core {
         }
     }
 
-    fn restart_soon(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let n = self.restart.clone();
-        async move {
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            n.notify_one();
-        }
-    }
-
     fn new_profile(&self, nickname: &str) -> Result<String, String> {
         let nick: String = nickname.trim().chars().take(40).collect();
         let id = self.layout.create(if nick.is_empty() { "Membre" } else { &nick }).map(|p| p.id).map_err(|e| e.to_string())?;
@@ -387,13 +386,14 @@ impl Core {
                 let r = (|| {
                     let c = self.accounts.sso();
                     let client = c.client(&provider).ok_or("Connexion non réglée sur le noyau : l'administrateur doit l'ouvrir (Administration → Connexion).")?;
-                    let (purpose, hint) = if purpose == "mail" {
+                    // « mail_add » : un compte Google de plus, choisi dans la fenêtre de Google (sans suggestion)
+                    let (purpose, hint) = if purpose == "mail" || purpose == "mail_add" {
                         let a = self.accounts.get(&device.account).filter(|a| a.status == ACTIVE);
                         // noyau sans comptes : l'appareil relie la boîte de son profil
                         if a.is_none() && self.accounts.any() {
                             return Err("Connectez-vous d'abord à votre compte.".to_string());
                         }
-                        (crate::sso::Purpose::Mail, a.filter(|a| a.provider == "google").map(|a| a.email).unwrap_or_default())
+                        (crate::sso::Purpose::Mail, a.filter(|a| a.provider == "google" && purpose == "mail").map(|a| a.email).unwrap_or_default())
                     } else {
                         (crate::sso::Purpose::SignIn, String::new())
                     };
@@ -491,12 +491,17 @@ impl Core {
             }
             let hub = self.hub(&device.profile).await.map_err(|e| e.to_string())?;
             let e = &hub.engine;
-            e.vault.set(akastan_core::secrets::names::GOOGLE_OAUTH, &serde_json::to_string(&tk).map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
-            e.edit_settings(|s| s.mail.gmail_address = tk.email.clone()).await?;
-            tracing::info!(profil = %device.profile, "Gmail et agenda reliés par Google : redémarrage du noyau");
-            // les services se construisent au démarrage : redémarrage, la réponse partie (l'appareil se reconnecte)
-            let me = self.restart_soon();
-            tokio::spawn(me);
+            e.vault.set(&akastan_core::secrets::google_key(&tk.email), &serde_json::to_string(&tk).map_err(|x| x.to_string())?).map_err(|x| x.to_string())?;
+            let email = tk.email.trim().to_lowercase();
+            e.edit_settings(|s| {
+                if !s.mail.google_accounts.iter().any(|a| a.email == email) {
+                    s.mail.google_accounts.push(akastan_core::settings::GoogleAccount { email: email.clone(), ..Default::default() });
+                }
+            })
+            .await?;
+            tracing::info!(profil = %device.profile, "compte Google relié (mails et agenda) : profil reconstruit");
+            // les services se construisent au démarrage du profil : reconstruit, la réponse partie
+            hub.reload_soon();
             return Ok((Response::MailLinked { email: tk.email }, false));
         }
         let outcome = self.accounts.sign_in(&who, |n| self.new_profile(n))?;
@@ -612,6 +617,13 @@ impl Core {
                     !settings.same_server(&cur)
                 };
                 settings.validate().map_err(|x| err(&x))?;
+                // comptes Google : un compte retiré perd ses jetons ; tout changement reconstruit le profil
+                let google_before = e.settings.read().await.mail.google_accounts.clone();
+                let google_changed = google_before != settings.mail.google_accounts;
+                for a in google_before.iter().filter(|a| !settings.mail.google_accounts.iter().any(|b| b.email == a.email)) {
+                    let _ = e.vault.delete(&akastan_core::secrets::google_key(&a.email));
+                    tracing::info!(profil = %e.profile, "compte Google déconnecté");
+                }
                 // un serveur MCP renommé (même adresse) garde sa clé et ses jetons
                 let old = e.settings.read().await.mcp.clone();
                 for (from_name, to_name) in mcp_renames(&old, &settings.mcp) {
@@ -632,6 +644,9 @@ impl Core {
                 e.handle(HudEvent::SettingsSaved).await;
                 if server_changed && admin {
                     self.sync_server(&e.profile).await;
+                }
+                if google_changed {
+                    hub.reload_soon();
                 }
                 Response::Done
             }
@@ -721,6 +736,39 @@ impl Core {
                 Response::Done
             }
             Request::Medic => Response::Medic { report: crate::medic::report(hub, device).await },
+            Request::Capabilities => {
+                let mac = cfg!(target_os = "macos");
+                // accès complet au disque : la base de Messages se lit
+                let disk = || std::env::var_os("HOME").map(std::path::PathBuf::from).is_some_and(|h| std::fs::File::open(h.join("Library/Messages/chat.db")).is_ok());
+                Response::Capabilities {
+                    caps: akastan_link::proto::Capabilities {
+                        os: std::env::consts::OS.into(),
+                        eventkit: mac,
+                        imessage: mac,
+                        audio: mac,
+                        browser: crate::browser::available(),
+                        calendar_access: mac.then(akastan_connectors::calendar_mac::authorized),
+                        reminders_access: mac.then(akastan_connectors::reminders_mac::authorized),
+                        full_disk_access: mac.then(disk),
+                    },
+                }
+            }
+            Request::Voices => {
+                let key = e.vault.get(akastan_core::secrets::names::ELEVENLABS_API_KEY).ok_or("Clé ElevenLabs absente du serveur.")?;
+                let r = akastan_connectors::http_client()
+                    .get("https://api.elevenlabs.io/v2/voices")
+                    .query(&[("page_size", "100")])
+                    .header("xi-api-key", key.expose())
+                    .send()
+                    .await
+                    .map_err(|x| err(&x))?;
+                if !r.status().is_success() {
+                    return Err(format!("ElevenLabs refuse la liste des voix ({}).", r.status().as_u16()));
+                }
+                let v: serde_json::Value = r.json().await.map_err(|x| err(&x))?;
+                let voices = v["voices"].as_array().into_iter().flatten().filter_map(|x| Some((x["voice_id"].as_str()?.to_string(), x["name"].as_str()?.to_string()))).collect();
+                Response::Voices { voices }
+            }
             Request::McpDetect { name, url } => {
                 use akastan_brain::mcp_auth::{Detected, detect};
                 let (d, detail) = detect(&url, akastan_core::settings::is_personal_mcp(&name)).await.map_err(|x| err(&x))?;
@@ -777,6 +825,55 @@ impl Core {
                 }
                 e.mcp.forget(&name).await;
                 Response::Done
+            }
+            Request::RestDetect { name, spec } => {
+                use akastan_brain::rest::{Security, fetch, parse, security};
+                use akastan_core::settings::McpAuth;
+                let guarded = akastan_core::settings::is_personal_mcp(&name);
+                let doc = fetch(&spec, guarded).await.map_err(|x| err(&x))?;
+                let base = e.settings.read().await.mcp.iter().find_map(|m| match &m.transport {
+                    akastan_core::settings::McpTransport::Rest { base_url, .. } if m.name == name => Some(base_url.clone()),
+                    _ => None,
+                });
+                let api = parse(&doc, &spec, base.as_deref().unwrap_or_default()).map_err(|x| err(&x))?;
+                let (auth, how) = match security(&doc) {
+                    Security::None => (McpAuth::None, "sans authentification".to_string()),
+                    Security::Bearer => (McpAuth::Key { header: "Authorization".into(), prefix: "Bearer ".into() }, "jeton Bearer".into()),
+                    Security::Header(h) => (McpAuth::Key { header: h.clone(), prefix: String::new() }, format!("clé en en-tête {h}")),
+                    Security::Query(p) => (McpAuth::Query { param: p.clone() }, format!("clé en paramètre {p}")),
+                    Security::Oauth { .. } => (McpAuth::Oauth, "OAuth 2".into()),
+                };
+                let more = if api.dropped > 0 { format!(" (+{} écartées)", api.dropped) } else { String::new() };
+                Response::RestDetected { name, auth, detail: format!("{} opérations{more} · {how}", api.ops.len()) }
+            }
+            Request::RestSetKey { name, key } => {
+                let k = akastan_brain::mcp_auth::key_name(&name);
+                validate_secret_name(&k)?;
+                let key = key.trim();
+                if key.is_empty() || key.chars().any(|c| c.is_control()) {
+                    return Err("clé vide ou invalide".into());
+                }
+                e.vault.set(&k, key).map_err(|x| err(&x))?;
+                let auth = e.settings.read().await.mcp.iter().find(|m| m.name == name).map(|m| m.auth.clone()).unwrap_or_default();
+                if admin && !akastan_core::settings::is_personal_mcp(&name) {
+                    self.sync_server(&e.profile).await;
+                }
+                e.mcp.forget(&name).await;
+                let en = e.clone();
+                tokio::spawn(async move { en.mcp_changed().await });
+                Response::McpAuthSet { name, auth }
+            }
+            Request::RestOauthStart { name, port } => {
+                use akastan_brain::rest::{Security, fetch, security};
+                validate_secret_name(&akastan_brain::mcp_auth::oauth_name(&name))?;
+                let server = e.settings.read().await.mcp.iter().find(|m| m.name == name).cloned().ok_or("API inconnue (enregistrez d'abord)")?;
+                let akastan_core::settings::McpTransport::Rest { spec, client_id, .. } = &server.transport else { return Err("ce n'est pas une API REST".into()) };
+                let doc = fetch(spec, akastan_core::settings::is_personal_mcp(&name)).await.map_err(|x| err(&x))?;
+                let Security::Oauth { auth_url, token_url, scopes } = security(&doc) else { return Err("cette API n'annonce pas de connexion OAuth 2".into()) };
+                let secret = e.vault.get(&akastan_brain::mcp_auth::client_secret_name(&name)).map(|s| s.expose().to_string());
+                let (flow, url) = akastan_brain::mcp_auth::start_manual(&name, &auth_url, &token_url, &scopes, client_id, secret, port).await.map_err(|x| err(&x))?;
+                e.mcp.add_flow(flow).await;
+                Response::McpOauthUrl { name, url }
             }
             Request::Try { need } => crate::medic::try_need(hub, &need).await?,
             Request::RestartCore => {
@@ -1009,7 +1106,7 @@ fn server_only(req: &Request) -> bool {
     match req {
         Request::MapKey | Request::ProviderModels { .. } | Request::RestartCore => true,
         // MCP : un membre règle seulement les siens (« moi-… », HTTPS public, voir akastan_brain::guard)
-        Request::McpDetect { name, .. } | Request::McpSetKey { name, .. } | Request::McpOauthStart { name, .. } | Request::McpOauthFinish { name, .. } | Request::McpTools { name } | Request::McpSignOut { name } => !akastan_core::settings::is_personal_mcp(name),
+        Request::McpDetect { name, .. } | Request::McpSetKey { name, .. } | Request::McpOauthStart { name, .. } | Request::McpOauthFinish { name, .. } | Request::McpTools { name } | Request::McpSignOut { name } | Request::RestDetect { name, .. } | Request::RestSetKey { name, .. } | Request::RestOauthStart { name, .. } => !akastan_core::settings::is_personal_mcp(name),
         Request::DeleteSecretPrefix { prefix } => !prefix.starts_with(&format!("mcp:{}", akastan_core::settings::PERSONAL_MCP)),
         Request::SetSecret { name, .. } | Request::DeleteSecret { name } => is_server(name),
         _ => false,

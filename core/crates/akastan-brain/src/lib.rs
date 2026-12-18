@@ -9,6 +9,7 @@ pub mod claude;
 pub mod guard;
 pub mod mcp;
 pub mod mcp_auth;
+pub mod rest;
 pub mod anthropic;
 mod openai;
 pub mod persona;

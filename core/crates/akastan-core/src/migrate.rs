@@ -123,7 +123,6 @@ pub fn apply_env(env: &BTreeMap<String, Zeroizing<String>>, s: &mut Settings, va
             "OVH_SIP_LOGIN" => s.phone.ovh_login = v.into(),
             "OVH_SIP_DOMAIN" => s.phone.ovh_domain = v.into(),
             "OVH_SIP_PROXY" => s.phone.ovh_proxy = v.into(),
-            "OVH_NUMBER" => s.phone.ovh_number = v.into(),
             "OVH_SIP_PASSWORD" => secret(names::OVH_SIP_PASSWORD, key, v, &mut r)?,
             "PHONE_TO" => s.phone.mobile_to = v.into(),
             "GMAIL_ADDRESS" => s.mail.gmail_address = v.into(),

@@ -199,28 +199,6 @@ pub fn background_toolbox(actions: ActionService, weather: Option<Arc<Weather>>)
     tb
 }
 
-/// Applique un réglage courant dit à la voix ; la phrase à dire en retour.
-fn change_setting(s: &mut Settings, v: &Value) -> Result<String, String> {
-    let hour = |k: &str| v[k].as_u64().filter(|h| *h <= 23).map(|h| h as u8).ok_or(format!("{k} : une heure de 0 à 23"));
-    match v["reglage"].as_str() {
-        Some("heures_calmes") => {
-            let (a, b) = (hour("debut")?, hour("fin")?);
-            if a == b {
-                return Err("début et fin identiques".into());
-            }
-            s.general.quiet_start = a;
-            s.general.quiet_end = b;
-            Ok(format!("Heures calmes de {a} h à {b} h."))
-        }
-        Some("absence_apres") => {
-            let m = v["minutes"].as_u64().filter(|m| (1..=240).contains(m)).ok_or("minutes : de 1 à 240")? as u32;
-            s.general.away_after_min = m;
-            Ok(format!("Absent après {m} minutes."))
-        }
-        _ => Err("réglage inconnu".into()),
-    }
-}
-
 pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather: Option<Arc<Weather>>, mcp: crate::code_mode::McpView, settings: Option<(Arc<tokio::sync::RwLock<Settings>>, std::path::PathBuf)>) -> ToolBox {
     let mut tools = Vec::new();
     // partout : relevé de ce qu'Alfred ne sait pas encore faire (lu par Alfred Medic)
@@ -321,33 +299,6 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             }
         },
     ));
-    if let Some((st, path)) = settings.clone() {
-        tools.push(Tool::new(
-            "reglage_changer",
-            "Change un réglage courant à la demande de Monsieur : heures calmes (aucun appel ni carte spontanée entre debut et fin, heures de 0 à 23) ou délai après lequel il est considéré absent du Mac (minutes). Les autres réglages : reglages_ouvrir.",
-            json!({"type": "object", "required": ["reglage"], "properties": {
-                "reglage": {"type": "string", "enum": ["heures_calmes", "absence_apres"]},
-                "debut": {"type": "integer", "minimum": 0, "maximum": 23},
-                "fin": {"type": "integer", "minimum": 0, "maximum": 23},
-                "minutes": {"type": "integer", "minimum": 1, "maximum": 240}
-            }}),
-            move |v, _| {
-                let (st, path) = (st.clone(), path.clone());
-                async move {
-                    let mut s = st.read().await.clone();
-                    let said = match change_setting(&mut s, &v) {
-                        Ok(said) => said,
-                        Err(e) => return json!({"erreur": e}),
-                    };
-                    if let Err(e) = s.validate().and_then(|_| s.save(&path)) {
-                        return json!({"erreur": e.to_string()});
-                    }
-                    *st.write().await = s;
-                    json!({"ok": true, "a_dire": said})
-                }
-            },
-        ));
-    }
     if let Some((st, path)) = settings.clone() {
         tools.push(Tool::new(
             "apprentissage_periode",
@@ -650,53 +601,5 @@ mod missing_tests {
         }
         assert_eq!(l.len(), 40);
         assert_eq!(l[39]["demande"], "d49");
-    }
-}
-
-#[cfg(test)]
-mod setting_tests {
-    use super::*;
-
-    #[test]
-    fn quiet_hours_and_away_delay() {
-        let mut s = Settings::default();
-        assert_eq!(change_setting(&mut s, &json!({"reglage": "heures_calmes", "debut": 22, "fin": 8})).unwrap(), "Heures calmes de 22 h à 8 h.");
-        assert_eq!((s.general.quiet_start, s.general.quiet_end), (22, 8));
-        assert!(change_setting(&mut s, &json!({"reglage": "heures_calmes", "debut": 25, "fin": 8})).is_err());
-        assert!(change_setting(&mut s, &json!({"reglage": "heures_calmes", "debut": 8, "fin": 8})).is_err());
-        change_setting(&mut s, &json!({"reglage": "absence_apres", "minutes": 20})).unwrap();
-        assert_eq!(s.general.away_after_min, 20);
-        assert!(change_setting(&mut s, &json!({"reglage": "absence_apres", "minutes": 0})).is_err());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compose_reports_problems() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let r = compose(&tx, &json!({"messages": [
-            {"version": "1.0", "createSurface": {"surfaceId": "plan", "components": [
-                {"id": "root", "component": "Column", "children": ["t", "c"]},
-                {"id": "t", "component": "Text", "text": "Trajet", "variant": "h2"},
-                {"id": "c", "component": "Canvas", "animate": true, "shapes": [{"type": "arrow", "from": [10, 50], "to": [90, 50]}]},
-                {"id": "x", "component": "Text"}
-            ], "hud": {"zone": "centre"}}},
-            {"bogus": {}}
-        ]}));
-        assert_eq!(r["surfaces"], json!(["plan"]));
-        assert_eq!(r["problemes"].as_array().unwrap().len(), 2, "{r}");
-        assert!(matches!(rx.try_recv(), Ok(HudCommand::Ui(UiMessage::Create { .. }))));
-    }
-
-    #[test]
-    fn card_parsing() {
-        let c = card_from(&json!({"id": "meteo", "type": "weather", "titre": "Lyon", "chiffre": {"valeur": 14, "unite": "°C"}, "lignes": ["Pluie vers 18 h", {"libelle": "Vent", "texte": "20 km/h"}]}));
-        assert_eq!(c.kind, CardKind::Weather);
-        assert_eq!(c.body[0], Body::Metric { value: "14".into(), unit: "°C".into(), caption: String::new() });
-        let Body::Rows { rows } = &c.body[1] else { panic!() };
-        assert_eq!(rows[1].label, "Vent");
     }
 }

@@ -8,43 +8,25 @@ impl SettingsWindow {
             self.fetch(Request::Memory);
             return vec![loading("Lecture de la mémoire sur le noyau…")];
         };
-        // mémoire de travail : les blocs qu'Alfred tient lui-même
-        let block_rows: Vec<AnyElement> = self
-            .blocks_cache
-            .clone()
-            .into_iter()
-            .map(|b| {
-                let name = b.name.clone();
-                let empty = b.content.is_empty();
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(12.0))
-                    .px(px(14.0))
-                    .py(px(9.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(div().text_size(px(12.0)).font_weight(FontWeight::SEMIBOLD).text_color(c_muted()).child(b.title.clone()))
-                            .child(div().text_size(px(13.0)).text_color(if empty { c_muted() } else { rgb(0xf5f5f7) }).child(if empty { "Rien encore.".to_string() } else { b.content.clone() }))
-                            .when(!empty, |d| d.child(div().text_size(px(11.0)).text_color(c_muted()).child(format!("Rangé le {}", akastan_core::store::from_ms(b.updated_at).format("%d/%m/%Y à %H:%M"))))),
-                    )
-                    .when(!empty, |d| {
-                        d.child(small_button(SharedString::from(format!("block-{}", b.name)), "Vider", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.send(Request::ClearBlock { name: Some(name.clone()) });
-                            if let Some(x) = this.blocks_cache.iter_mut().find(|x| x.name == name) {
-                                x.content.clear();
-                            }
-                            cx.notify();
-                        })))
-                    })
-                    .into_any_element()
-            })
-            .collect();
+        // mémoire de travail : une ligne repliée par catégorie (Monsieur, Ses préférences…)
+        let mut folds: Vec<AnyElement> = Vec::new();
+        for b in self.blocks_cache.clone() {
+            let name = b.name.clone();
+            let empty = b.content.is_empty();
+            let sub = if empty { "Vide".to_string() } else { format!("{} caractères · rangé le {}", b.content.chars().count(), akastan_core::store::from_ms(b.updated_at).format("%d/%m/%Y")) };
+            let clear = (!empty).then(|| {
+                small_button(SharedString::from(format!("block-{}", b.name)), "Vider", false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(Request::ClearBlock { name: Some(name.clone()) });
+                    if let Some(x) = this.blocks_cache.iter_mut().find(|x| x.name == name) {
+                        x.content.clear();
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+            });
+            let body = if empty { vec![] } else { vec![div().pb(px(12.0)).text_size(px(ds::CAPTION.size)).line_height(px(18.0)).text_color(c_text()).child(b.content.clone()).into_any_element()] };
+            folds.push(self.fold(&format!("mem:{}", b.name), &b.title, &sub, clear, body, cx));
+        }
         let mut rows: Vec<AnyElement> = notes
             .iter()
             .map(|n| {
@@ -79,13 +61,9 @@ impl SettingsWindow {
             })
             .collect();
         if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… », ou laissez-le noter ce que vous lui confiez.").into_any_element());
+            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Rien encore. Dites « Alfred, retiens que… ».").into_any_element());
         }
         let count = notes.len();
-        let mut out = vec![];
-        if !block_rows.is_empty() {
-            out.push(group(Some("Sa mémoire de travail"), block_rows, Some("Ce qu'Alfred garde toujours en tête : il l'organise lui-même au fil des conversations, et le modèle local le range chaque nuit à partir de ses notes.")));
-        }
         // personnes : déduites des échanges, jamais saisies
         let people_rows: Vec<AnyElement> = self
             .people_cache
@@ -110,9 +88,8 @@ impl SettingsWindow {
                     .into_any_element()
             })
             .collect();
-        if !people_rows.is_empty() {
-            out.push(group(Some("Les personnes"), people_rows, Some("Déduites chaque nuit de vos échanges (en-têtes des mails des 30 derniers jours, invités de l'agenda ; jamais le texte). Les contacts clés pèsent un peu plus quand ils vous écrivent. Une personne oubliée n'est jamais réapprise.")));
-        }
+        let people_n = people_rows.len();
+        folds.push(self.fold("mem:people", "Les personnes", &format!("{people_n} · déduites de vos échanges, jamais du texte"), None, people_rows, cx));
         let rule_rows: Vec<AnyElement> = self
             .rules_cache
             .clone()
@@ -158,31 +135,26 @@ impl SettingsWindow {
                     .into_any_element()
             })
             .collect();
-        if !auto_rows.is_empty() {
-            out.push(group(Some("Ce qu'Alfred fait seul"), auto_rows, Some("Accordé par vous, après quatre validations de suite sans retouche. Jamais un paiement, une suppression, un premier message à un inconnu ni un rendez-vous avec des invités extérieurs. Retirer : il redemandera votre accord.")));
-        }
-        if !rule_rows.is_empty() {
-            out.push(group(Some("Quand ne pas vous déranger"), rule_rows, Some("Règles apprises de vos « Pas pertinent » et de « ne me dérange plus pour ça ».")));
-        }
-        out.push(group(Some("Ses notes datées"), rows, Some("Gardé chiffré sur le noyau et confié au cerveau à chaque conversation (au téléphone, seulement après la phrase secrète). Jamais de mot de passe ni de code. Chaque nuit, le modèle local fusionne les doublons et oublie les faits dépassés ; les contradictions vous sont posées en question.")));
-        if count > 0 {
-            out.push(
-                div()
-                    .flex()
-                    .justify_end()
-                    .child(small_button("forget-all", "Tout oublier", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        this.send(Request::ClearNotes);
-                        this.toast = Some((format!("{count} note(s) oubliée(s)"), false));
-                        if let Some((n, _)) = this.notes_cache.as_mut() {
-                            n.clear();
-                        }
-                        cx.notify();
-                    })))
-                    .into_any_element(),
-            );
-        }
+        let auto_n = auto_rows.len();
+        folds.push(self.fold("mem:auto", "Ce qu'Alfred fait seul", &format!("{auto_n} accord(s)"), None, auto_rows, cx));
+        let rule_n = rule_rows.len();
+        folds.push(self.fold("mem:rules", "Quand ne pas vous déranger", &format!("{rule_n} règle(s)"), None, rule_rows, cx));
+        let forget_all = (count > 0).then(|| {
+            small_button("forget-all", "Tout oublier", false)
+                .text_color(c_danger())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.send(Request::ClearNotes);
+                    this.toast = Some((format!("{count} note(s) oubliée(s)"), false));
+                    if let Some((n, _)) = this.notes_cache.as_mut() {
+                        n.clear();
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        });
+        folds.push(self.fold("mem:notes", "Notes datées", &format!("{count} note(s)"), forget_all, rows, cx));
         // conversations passées
-        let mut rows: Vec<AnyElement> = episodes
+        let rows: Vec<AnyElement> = episodes
             .iter()
             .rev()
             .map(|e| {
@@ -212,24 +184,42 @@ impl SettingsWindow {
                     .into_any_element()
             })
             .collect();
-        if rows.is_empty() {
-            rows.push(div().px(px(14.0)).py(px(18.0)).text_size(px(13.0)).text_color(c_muted()).child("Aucun résumé encore : chacun est écrit sur le noyau 30 secondes après la fin d'une conversation.").into_any_element());
-        }
-        out.push(group(Some("Vos conversations"), rows, Some("30 secondes après chaque conversation, le modèle local du noyau la résume et efface sa transcription (24 h au plus sinon). Résumés gardés 30 jours ; Alfred relit d'office les plus récents des 7 derniers jours (3 800 caractères au plus) et retrouve les autres en cherchant dans sa mémoire. La phrase secrète n'est jamais enregistrée.")));
-        out.push(
-            div()
-                .flex()
-                .justify_end()
-                .child(small_button("forget-history", "Effacer l'historique", false).text_color(c_danger()).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        let ep_n = episodes.len();
+        let clear_history = (ep_n > 0).then(|| {
+            small_button("forget-history", "Effacer", false)
+                .text_color(c_danger())
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     this.send(Request::ClearHistory);
                     this.toast = Some(("Historique effacé".into(), false));
                     if let Some((_, ep)) = this.notes_cache.as_mut() {
                         ep.clear();
                     }
                     cx.notify();
-                })))
-                .into_any_element(),
-        );
-        out
+                }))
+                .into_any_element()
+        });
+        folds.push(self.fold("mem:episodes", "Conversations", &format!("{ep_n} résumé(s) · gardés 30 jours"), clear_history, rows, cx));
+        vec![group(Some("Mémoire d'Alfred"), folds, Some("Chiffrée sur le noyau, rangée chaque nuit en local."))]
+    }
+
+    /// Ligne repliée : titre, résumé, « Afficher » et une action ; le contenu se déplie dessous.
+    fn fold(&mut self, key: &str, title: &str, sub: &str, action: Option<AnyElement>, body: Vec<AnyElement>, cx: &mut Context<Self>) -> AnyElement {
+        let opened = self.open.contains(key);
+        let has = !body.is_empty();
+        let k = key.to_string();
+        let show = has.then(|| {
+            small_button(SharedString::from(format!("show-{key}")), if opened { "Masquer" } else { "Afficher" }, false).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if !this.open.remove(&k) {
+                    this.open.insert(k.clone());
+                }
+                cx.notify();
+            }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .child(line("", title, sub, div().flex().items_center().gap(px(8.0)).children(show).children(action)))
+            .when(opened && has, |d| d.child(div().pl(px(30.0)).flex().flex_col().children(body)))
+            .into_any_element()
     }
 }

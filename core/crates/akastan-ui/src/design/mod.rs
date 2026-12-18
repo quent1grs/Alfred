@@ -261,7 +261,7 @@ impl Palette {
 }
 
 /// `rgba` utilisable dans une constante.
-const fn rgba_const(hex: u32) -> Rgba {
+pub(crate) const fn rgba_const(hex: u32) -> Rgba {
     Rgba {
         r: ((hex >> 24) & 0xff) as f32 / 255.0,
         g: ((hex >> 16) & 0xff) as f32 / 255.0,
