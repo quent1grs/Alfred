@@ -72,14 +72,20 @@ impl PassphraseCheck {
     }
 }
 
+/// Graphies d'« Alfred » admises, après [`normalize`] (minuscules, sans accents ni ponctuation) : le mot entier
+/// et quelques quasi-homophones que Parakeet produit vraiment. Jamais de distance d'édition : elle acceptait des
+/// mots courants (« frais », « frère », « après »…) et réveillait Alfred en pleine conversation (16/12, 09:16–09:33).
+const WAKE_WORDS: [&str; 3] = ["alfred", "alfrede", "elfrid"];
+// « Al Frente » : Parakeet (multilingue) sur une voix hachée par l'annulation d'écho (17/12, 17:18:36) ; jamais
+// dit en français courant
+const WAKE_PAIRS: [(&str, &str); 5] = [("al", "fred"), ("all", "fred"), ("el", "fred"), ("hal", "fred"), ("al", "frente")];
+
 /// `None` si « Alfred » n'a pas été dit ; sinon la suite de la phrase (éventuellement vide).
 pub fn wake_request(transcript: &str) -> Option<String> {
-    static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(al ?fr[eé]d\w*|alfrede?)\b[\s,.!?…:-]*").unwrap());
+    static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(alfr[eéèê]de?|elfrid|(?:all?|el|hal)[\s-]+fr[eéèê]d|al[\s-]+frente)\b[\s,.!?…:-]*").unwrap());
     let n = normalize(transcript);
-    let words: Vec<&str> = n.split(' ').collect();
-    let hit = words.iter().enumerate().any(|(i, w)| {
-        *w == "alfred" || strsim::normalized_levenshtein(w, "alfred") >= 0.8 || (*w == "al" && words.get(i + 1).is_some_and(|x| x.starts_with("fred")))
-    });
+    let words: Vec<&str> = n.split(' ').filter(|w| !w.is_empty()).collect();
+    let hit = words.iter().any(|w| WAKE_WORDS.contains(w)) || words.windows(2).any(|p| WAKE_PAIRS.contains(&(p[0], p[1])));
     if !hit {
         return None;
     }
@@ -333,6 +339,22 @@ mod spoken_tests {
 #[cfg(test)]
 mod stop_tests {
     use super::is_stop;
+
+    /// Seul « Alfred » (et ses rares graphies admises) réveille : jamais un mot courant, même proche à l'oreille.
+    #[test]
+    fn only_alfred_wakes() {
+        use super::wake_request;
+        assert_eq!(wake_request("Al Frente, la météo").as_deref(), Some("la météo"));
+        for yes in ["Alfred", "alfred.", "ALFRED, la météo", "Alfrède", "alfrede", "Alfréd", "All Fred", "al fred", "El Fred", "Hal Fred", "Elfrid", "Pas maintenant, Alfred", "Al Frente.", "al frente, la météo"] {
+            assert!(wake_request(yes).is_some(), "{yes}");
+        }
+        for no in [
+            "En fait, le but, c'est que tu dois faire une demande", "après", "Ça marche ?", "C'est frais", "prêt", "un frère", "offert", "c'est vrai",
+            "Fred, la météo", "elle fred", "à fred", "alfrè", "alfredo", "Wilfried", "Alfa Romeo", "bonjour à tous", "", "Maxime. Max", "Ben non.", "Spur des axes.", "frente", "en frente", "Elle fait... elle",
+        ] {
+            assert!(wake_request(no).is_none(), "{no}");
+        }
+    }
 
     #[test]
     fn short_stop_words() {

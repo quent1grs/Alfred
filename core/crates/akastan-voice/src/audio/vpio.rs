@@ -6,7 +6,8 @@
 //!
 //! Cycle de vie : au repos (écoute du mot « Alfred »), aucune unité de traitement de la voix n'existe ; le micro
 //! ordinaire (AUHAL en entrée seule, par cpal) écoute sans toucher au son du Mac. L'unité est créée au début d'une
-//! conversation et détruite 3 s après sa fin (`Drop` : arrêt, désinitialisation, libération). Avec un casque, il n'y
+//! conversation et détruite dès la fin du son discret du départ (≈ 0,2 s ; 3 s après une annonce hors conversation)
+//! (`Drop` : arrêt, désinitialisation, libération). Avec un casque, il n'y
 //! a pas d'écho à retirer : la voix d'Alfred passe par une simple sortie par défaut, sans baisse du son des autres
 //! apps et sans ouvrir le micro du casque (un casque Bluetooth resterait sinon en profil d'appel).
 
@@ -37,6 +38,13 @@ static SINCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Après le dernier besoin, l'unité tourne encore un peu (pauses entre deux phrases d'Alfred).
 const HOLD: std::time::Duration = std::time::Duration::from_secs(3);
+/// Fin de conversation : maintien court, le temps que le son discret du départ finisse de sortir. Avec le maintien
+/// de 3 s, le son de la vidéo restait baissé ≈ 3,2 s après le départ d'Alfred (17/12).
+const QUICK_HOLD: std::time::Duration = std::time::Duration::from_millis(200);
+/// Jusqu'à quand le maintien court vaut (ms depuis 1970 ; 0 = jamais) : 2 s après la fin de la conversation, puis
+/// le maintien habituel revient (pauses d'une annonce d'Alfred hors conversation).
+static QUICK_UNTIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const QUICK_WINDOW_MS: u64 = 2_000;
 
 /// L'unité tourne (micro et haut-parleur passent par elle).
 pub fn running() -> bool {
@@ -50,6 +58,17 @@ fn now_ms() -> u64 {
 /// Demande (ou non) le traitement de la voix.
 pub fn want(on: bool) {
     WANT.store(on, Ordering::Relaxed);
+}
+
+/// Fin de conversation (`true`) : l'unité s'arrête dès qu'Alfred se tait (voir [`QUICK_HOLD`]) ; `false` au
+/// début d'une conversation.
+pub fn release(on: bool) {
+    QUICK_UNTIL.store(if on { now_ms() + QUICK_WINDOW_MS } else { 0 }, Ordering::Relaxed);
+}
+
+/// Maintien après le dernier besoin, selon l'instant `now` (ms) : court juste après une fin de conversation.
+fn hold_at(now: u64) -> std::time::Duration {
+    if now < QUICK_UNTIL.load(Ordering::Relaxed) { QUICK_HOLD } else { HOLD }
 }
 
 /// L'écho est réellement retiré : traitement actif depuis au moins une seconde (le temps qu'il s'adapte).
@@ -120,13 +139,18 @@ fn build(buf: Buffer) -> std::result::Result<AudioUnit, coreaudio::Error> {
     let _ = unit.set_property(kAUVoiceIOProperty_OtherAudioDuckingConfiguration, Scope::Global, Element::Output, Some(&duck));
     unit.initialize()?;
     type Args = render_callback::Args<data::NonInterleaved<f32>>;
-    // fil temps réel de CoreAudio : jamais d'attente sur un verrou (un bloc perdu vaut mieux qu'une coupure)
+    // fil temps réel de CoreAudio : jamais d'attente sur un verrou (un bloc perdu vaut mieux qu'une coupure).
+    // Rééchantillonnage en flux : `resample` bloc par bloc perdait 2 échantillons sur 512 (3 906 ppm)
+    let mut resampler = super::StreamResampler::new(UNIT_RATE, RATE);
     unit.set_input_callback(move |args: Args| {
-        if let Some(ch) = args.data.channels().next()
-            && let Ok(mic) = MIC.try_lock()
-            && let Some(tx) = mic.as_ref()
-        {
-            let _ = tx.send(super::resample(ch, UNIT_RATE, RATE));
+        if let Some(ch) = args.data.channels().next() {
+            let pcm = resampler.process(ch);
+            if let Ok(mic) = MIC.try_lock()
+                && let Some(tx) = mic.as_ref()
+                && !pcm.is_empty()
+            {
+                let _ = tx.send(pcm);
+            }
         }
         Ok(())
     })?;
@@ -159,9 +183,15 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                 if WANT.load(Ordering::Relaxed) {
                     last_need = std::time::Instant::now();
                 }
-                let run = last_need.elapsed() < HOLD;
+                let now = now_ms();
+                let hold = hold_at(now);
+                let run = last_need.elapsed() < hold;
+                // juste après une fin de conversation (unité de traitement déjà arrêtée), un son court (reste du son
+                // de départ, accusé) passe par la sortie simple : jamais de nouvelle baisse du son des autres apps
+                let quick = now < QUICK_UNTIL.load(Ordering::Relaxed);
+                let processing = matches!(unit, Some((_, true)));
                 // casque : pas d'écho à retirer
-                let voice = voice_ok && !crate::headset::on();
+                let voice = voice_ok && !crate::headset::on() && !(quick && !processing);
                 let wanted = run.then_some(voice);
                 if unit.as_ref().map(|(_, v)| *v) != wanted {
                     if let Some((u, v)) = unit.take() {
@@ -170,7 +200,7 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                         // `Drop` : AudioOutputUnitStop, AudioUnitUninitialize, AudioComponentInstanceDispose ; le son
                         // des autres apps revient
                         drop(u);
-                        tracing::debug!(traitement = v, "sortie de la voix : arrêtée");
+                        tracing::info!(traitement = v, maintien_ms = hold.as_millis() as u64, voulu = WANT.load(Ordering::Relaxed), "sortie de la voix : arrêtée (AudioOutputUnitStop)");
                     }
                     match wanted {
                         Some(true) => match build(buf.clone()).and_then(|mut u| {
@@ -182,7 +212,7 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                                 unit = Some((u, true));
                                 RUNNING.store(true, Ordering::Relaxed);
                                 SINCE.store(now_ms(), Ordering::Relaxed);
-                                tracing::debug!("traitement de la voix : en service");
+                                tracing::info!(maintien_ms = hold.as_millis() as u64, "traitement de la voix : en service (AudioOutputUnitStart)");
                             }
                             Err(e) => {
                                 // l'unité n'existe pas sur ce Mac : sortie simple désormais
@@ -194,7 +224,7 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                         Some(false) if retry_at <= std::time::Instant::now() => match build_plain(buf.clone()) {
                             Ok(u) => {
                                 unit = Some((u, false));
-                                tracing::debug!("sortie simple de la voix (casque)");
+                                tracing::info!(apres_conversation = quick, "sortie simple de la voix (AudioOutputUnitStart, sans traitement)");
                             }
                             Err(e) => {
                                 tracing::warn!(erreur = %e, "sortie audio");
@@ -204,7 +234,7 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                         _ => {}
                     }
                 }
-                std::thread::park_timeout(std::time::Duration::from_millis(50));
+                std::thread::park_timeout(std::time::Duration::from_millis(20));
             }
             RUNNING.store(false, Ordering::Relaxed);
             ACTIVE.store(false, Ordering::Relaxed);
@@ -213,4 +243,21 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
         .map_err(|e| Error::Audio(e.to_string()))?;
     ready_rx.recv().map_err(|_| Error::Audio("annulation d'écho".into()))??;
     Ok((thread, UNIT_RATE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fin de conversation : maintien court pendant 2 s, puis le maintien habituel ; une nouvelle conversation
+    /// l'annule.
+    #[test]
+    fn conversation_end_releases_the_unit_quickly() {
+        release(true);
+        let now = now_ms();
+        assert_eq!(hold_at(now), QUICK_HOLD);
+        assert_eq!(hold_at(now + QUICK_WINDOW_MS + 10), HOLD, "annonce plus tard : pauses entre phrases gardées");
+        release(false);
+        assert_eq!(hold_at(now), HOLD);
+    }
 }

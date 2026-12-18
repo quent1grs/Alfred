@@ -2296,6 +2296,11 @@ impl Engine {
 
     /// Action dont la carte de confirmation est à l'écran depuis au moins 0,9 s : seule cible possible d'un « oui »,
     /// d'un « non » ou d'un « plus tard » à voix haute à la maison. Aucune carte visible : la voix ne valide rien.
+    /// Une carte de confirmation est-elle à l'écran (même depuis moins de 0,9 s) ?
+    pub fn confirm_visible(&self) -> bool {
+        self.confirm_seen.lock().unwrap().is_some()
+    }
+
     pub fn armed_confirm(&self) -> Option<String> {
         match &*self.confirm_seen.lock().unwrap() {
             Some((id, since)) if since.elapsed() >= CONFIRM_ARM => Some(id.clone()),

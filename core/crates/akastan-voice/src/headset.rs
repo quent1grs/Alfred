@@ -164,8 +164,14 @@ mod mac {
         LID_READ_MS.store(now, Ordering::Relaxed);
         let closed = lid_closed();
         if LID_CLOSED.swap(closed, Ordering::Relaxed) != closed {
-            tracing::info!(ferme = closed, "capot du Mac");
-            super::GENERATION.fetch_add(1, Ordering::Relaxed);
+            // le capot ne compte que pour le micro du Mac pris à la place d'un casque Bluetooth ; sinon le micro par
+            // défaut ne change pas, et le rouvrir pendant que le tap relance son agrégat bloquait `AudioOutputUnitStart`
+            // pour de bon dans Core Audio (micro muet après fermeture puis réouverture du capot, 18/12)
+            let reopen = super::bluetooth_output();
+            tracing::info!(ferme = closed, micro_rouvert = reopen, "capot du Mac");
+            if reopen {
+                super::GENERATION.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -231,9 +237,22 @@ mod mac {
         let _ = unsafe { AudioObjectAddPropertyListener(id, &a, changed, std::ptr::null_mut()) };
     }
 
+    /// Dernier routage vu : sortie par défaut, entrée par défaut, source de la sortie (prise casque).
+    static ROUTE: Mutex<Option<(u32, u32, u32)>> = Mutex::new(None);
+
+    /// Le routage a-t-il vraiment changé ? Un périphérique ajouté ou retiré sans toucher l'entrée ni la sortie par
+    /// défaut (l'agrégat privé du tap du son du système, par exemple) ne rouvre pas le micro : le rouvrir pendant
+    /// que l'agrégat démarre bloque `AudioOutputUnitStart` dans Core Audio.
+    pub(super) fn route_changed(route: (u32, u32, u32)) -> bool {
+        ROUTE.lock().unwrap().replace(route) != Some(route)
+    }
+
     fn refresh() {
-        super::GENERATION.fetch_add(1, Ordering::Relaxed);
         let Some(dev) = u32_prop(SYSTEM, DEFAULT_OUTPUT, GLOBAL) else { return };
+        let input = u32_prop(SYSTEM, DEFAULT_INPUT, GLOBAL).unwrap_or(0);
+        if route_changed((dev, input, u32_prop(dev, DATA_SOURCE, OUTPUT).unwrap_or(0))) {
+            super::GENERATION.fetch_add(1, Ordering::Relaxed);
+        }
         let transport = u32_prop(dev, TRANSPORT, GLOBAL).unwrap_or(0);
         let bt = super::is_bluetooth(transport);
         if super::BLUETOOTH.swap(bt, Ordering::Relaxed) != bt {
@@ -273,6 +292,16 @@ mod tests {
         assert!(!is_headset(c(b"bltn"), Some(c(b"ispk"))), "haut-parleurs du Mac");
         assert!(!is_headset(c(b"hdmi"), None));
         assert!(!is_headset(c(b"airp"), None));
+    }
+
+    /// Un agrégat privé ajouté (liste des périphériques changée, routage identique) ne rouvre pas le micro.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_real_route_change_reopens_the_mic() {
+        assert!(super::mac::route_changed((41, 82, 0)), "premier routage vu");
+        assert!(!super::mac::route_changed((41, 82, 0)), "même entrée, même sortie : rien à rouvrir");
+        assert!(super::mac::route_changed((96, 82, 0)), "casque branché : sortie changée");
+        assert!(super::mac::route_changed((96, 82, 1)), "source de la sortie changée (prise casque)");
     }
 
     #[test]

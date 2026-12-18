@@ -23,6 +23,11 @@ pub trait StreamingAsrEngine: Send + Sync {
     fn transcribe(&self, audio: &[f32], prompt: &str) -> Result<String>;
     /// Le moteur tourne-t-il sur la carte graphique (un seul passage à la fois) ?
     fn gpu(&self) -> bool;
+    /// Texte d'un **morceau** de phrase (voir [`crate::transcript`]) : sans le filtre des mots seuls (« merci »,
+    /// « fin »…), appliqué ensuite à la phrase entière.
+    fn transcribe_part(&self, audio: &[f32]) -> Result<String> {
+        self.transcribe(audio, "")
+    }
 }
 
 impl StreamingAsrEngine for Whisper {
@@ -84,6 +89,17 @@ impl StreamingAsrEngine for Parakeet {
 
     fn gpu(&self) -> bool {
         false
+    }
+
+    fn transcribe_part(&self, audio: &[f32]) -> Result<String> {
+        if audio.len() < crate::audio::RATE as usize / 4 {
+            return Ok(String::new());
+        }
+        let rec = self.rec.lock().map_err(|_| Error::Stt("verrou".into()))?;
+        let stream = rec.create_stream();
+        stream.accept_waveform(crate::audio::RATE as i32, audio);
+        rec.decode(&stream);
+        Ok(stream.get_result().map(|r| r.text.trim().to_string()).unwrap_or_default())
     }
 }
 

@@ -26,6 +26,8 @@ pub const RATE: u32 = 16_000;
 
 #[cfg(target_os = "macos")]
 mod vpio;
+pub mod ring;
+pub mod tap;
 
 /// Annulation d'écho du système en service et adaptée : Alfred ne s'entend pas, Monsieur peut lui couper la parole.
 pub fn echo_cancelled() -> bool {
@@ -47,6 +49,15 @@ pub fn echo_available() -> bool {
 pub fn echo_processing(on: bool) {
     #[cfg(target_os = "macos")]
     vpio::want(on);
+    #[cfg(not(target_os = "macos"))]
+    let _ = on;
+}
+
+/// Fin de conversation (`true`) : l'unité de traitement de la voix s'arrête dès qu'Alfred se tait, sans le maintien
+/// de 3 s ; le son des autres apps revient aussitôt. `false` au début d'une conversation.
+pub fn echo_release(on: bool) {
+    #[cfg(target_os = "macos")]
+    vpio::release(on);
     #[cfg(not(target_os = "macos"))]
     let _ = on;
 }
@@ -82,6 +93,52 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         }
     }
     out
+}
+
+/// Rééchantillonnage en flux (blocs de taille quelconque, aucun échantillon perdu ni compté deux fois entre deux
+/// blocs) : moyenne sur la fenêtre en réduction, interpolation linéaire en hausse.
+#[derive(Debug, Clone)]
+pub struct StreamResampler {
+    ratio: f64,
+    /// Position de la prochaine sortie dans `carry`.
+    pos: f64,
+    carry: Vec<f32>,
+}
+
+impl StreamResampler {
+    pub fn new(from: u32, to: u32) -> Self {
+        Self { ratio: from as f64 / to.max(1) as f64, pos: 0.0, carry: Vec::new() }
+    }
+
+    pub fn process(&mut self, input: &[f32]) -> Vec<f32> {
+        if (self.ratio - 1.0).abs() < 1e-9 {
+            return input.to_vec();
+        }
+        self.carry.extend_from_slice(input);
+        let mut out = Vec::with_capacity((self.carry.len() as f64 / self.ratio) as usize + 1);
+        loop {
+            let a = self.pos.floor() as usize;
+            if self.ratio > 1.0 {
+                let b = (self.pos + self.ratio).floor() as usize;
+                if b > self.carry.len() {
+                    break;
+                }
+                let s = &self.carry[a..b.max(a + 1)];
+                out.push(s.iter().sum::<f32>() / s.len() as f32);
+            } else {
+                if a + 1 >= self.carry.len() {
+                    break;
+                }
+                let t = (self.pos - a as f64) as f32;
+                out.push(self.carry[a] + (self.carry[a + 1] - self.carry[a]) * t);
+            }
+            self.pos += self.ratio;
+        }
+        let used = (self.pos.floor() as usize).min(self.carry.len());
+        self.carry.drain(..used);
+        self.pos -= used as f64;
+        out
+    }
 }
 
 #[cfg(feature = "device-audio")]
@@ -131,6 +188,40 @@ impl Drop for Mic {
     }
 }
 
+/// Le micro ordinaire vers 16 kHz : rééchantillonnage en flux ([`StreamResampler`]), remis à neuf quand le micro
+/// se tait (l'unité d'annulation d'écho prend le relais) pour ne pas mêler de vieux restes au son suivant.
+struct MicFeed {
+    rate: u32,
+    resampler: StreamResampler,
+    quiet: bool,
+    tx: mpsc::UnboundedSender<Vec<f32>>,
+}
+
+impl MicFeed {
+    fn new(rate: u32, tx: mpsc::UnboundedSender<Vec<f32>>) -> Self {
+        Self { rate, resampler: StreamResampler::new(rate, RATE), quiet: false, tx }
+    }
+
+    /// Le bloc rééchantillonné, prêt à envoyer (`None` : micro tu, ou rien de complet encore).
+    fn convert(&mut self, quiet: bool, block: &[f32]) -> Option<Vec<f32>> {
+        if quiet {
+            if !self.quiet {
+                self.resampler = StreamResampler::new(self.rate, RATE);
+            }
+            self.quiet = true;
+            return None;
+        }
+        self.quiet = false;
+        Some(self.resampler.process(block)).filter(|b| !b.is_empty())
+    }
+
+    fn push(&mut self, quiet: bool, block: &[f32]) {
+        if let Some(b) = self.convert(quiet, block) {
+            let _ = self.tx.send(b);
+        }
+    }
+}
+
 impl Mic {
     /// Ouvre le micro par défaut ; les blocs (≈ 20 ms) arrivent dans le canal renvoyé.
     pub fn open() -> Result<(Self, mpsc::UnboundedReceiver<Vec<f32>>)> {
@@ -172,9 +263,14 @@ impl Mic {
                     let config: StreamConfig = cfg.into();
                     let (rate, ch) = (config.sample_rate, config.channels as usize);
                     let err = |e| tracing::warn!(erreur = %e, "micro");
+                    // rééchantillonnage en flux, un par flux d'entrée : `resample` sans état jetait 2 échantillons
+                    // sur chaque bloc de 512 à 48 kHz (512 / 3 = 170,67 → 170), soit 3 906 ppm de « dérive »
+                    // apparente face au tap et 94 discontinuités par seconde dans le micro (16/12)
+                    let mut feed = MicFeed::new(rate, tx.clone());
+                    let mut feed16 = MicFeed::new(rate, tx.clone());
                     let stream = match format {
-                        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(config, move |d, _| { if !quiet() { let _ = tx.send(resample(&mono(d, ch, |x| x), rate, RATE)); } }, err, None),
-                        SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(config, move |d, _| { if !quiet() { let _ = tx.send(resample(&mono(d, ch, |x| x as f32 / 32768.0), rate, RATE)); } }, err, None),
+                        SampleFormat::F32 => dev.build_input_stream::<f32, _, _>(config, move |d, _| feed.push(quiet(), &mono(d, ch, |x| x)), err, None),
+                        SampleFormat::I16 => dev.build_input_stream::<i16, _, _>(config, move |d, _| feed16.push(quiet(), &mono(d, ch, |x| x as f32 / 32768.0)), err, None),
                         f => return Err(Error::Audio(format!("format de micro non pris en charge : {f:?}"))),
                     }
                     .map_err(|e| Error::Audio(e.to_string()))?;
@@ -359,6 +455,60 @@ mod tests {
         assert_eq!(resample(&x, 48_000, 16_000).len(), 16_000);
         assert_eq!(resample(&x[..24_000], 24_000, 48_000).len(), 48_000);
         assert_eq!(mono(&[1.0f32, 0.0, 1.0, 0.0], 2, |v| v), vec![0.5, 0.5]);
+    }
+
+    /// Blocs Core Audio de 512 trames à 48 kHz : `resample` bloc par bloc perdait 2 échantillons sur 512
+    /// (3 906 ppm, la fausse dérive mesurée face au tap) ; le flux du micro rend exactement 16 000 échantillons
+    /// par seconde, identiques au son rééchantillonné d'un seul tenant.
+    #[test]
+    fn mic_blocks_of_512_lose_nothing() {
+        let x: Vec<f32> = (0..48_000 * 4).map(|i| (i as f32 * 0.003).sin()).collect();
+        let lossy: usize = x.chunks(512).map(|b| resample(b, 48_000, 16_000).len()).sum();
+        assert_eq!(lossy, 375 * 170, "l'ancien chemin : 170 au lieu de 170,67 par bloc");
+        assert_eq!(4 * 16_000 - lossy, 250, "62,5 échantillons perdus par seconde : 3 906 ppm");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut feed = MicFeed::new(48_000, tx);
+        for b in x.chunks(512) {
+            feed.push(false, b);
+        }
+        let mut out = Vec::new();
+        while let Ok(b) = rx.try_recv() {
+            out.extend(b);
+        }
+        assert_eq!(out.len(), 4 * 16_000, "aucun échantillon perdu");
+        assert_eq!(out, resample(&x, 48_000, 16_000), "même son qu'en un seul bloc");
+        // micro tu puis repris : on repart de zéro, sans reste du son d'avant
+        feed.push(false, &[1.0; 4]);
+        feed.push(true, &[0.0; 512]);
+        assert!(rx.try_recv().unwrap().len() == 1 && rx.try_recv().is_err());
+        feed.push(false, &[3.0; 3]);
+        assert_eq!(rx.try_recv().unwrap(), vec![3.0]);
+    }
+
+    #[test]
+    fn stream_resampler_keeps_time_across_blocks() {
+        for (from, to) in [(48_000, 16_000), (44_100, 16_000), (16_000, 24_000)] {
+            let x: Vec<f32> = (0..from as usize).map(|i| (i as f32 * 0.01).sin()).collect();
+            let mut r = StreamResampler::new(from, to);
+            let mut out = Vec::new();
+            // blocs de tailles irrégulières, comme ceux du tap
+            let mut at = 0;
+            for k in 0.. {
+                let n = [471, 512, 37, 1024, 9][k % 5];
+                if at >= x.len() {
+                    break;
+                }
+                let end = (at + n).min(x.len());
+                out.extend(r.process(&x[at..end]));
+                at = end;
+            }
+            assert!((out.len() as i64 - to as i64).abs() <= 2, "{from} → {to} : {} échantillons pour 1 s", out.len());
+        }
+        // 48 → 16 kHz : chaque sortie est la moyenne de trois entrées, même à cheval sur deux blocs
+        let mut r = StreamResampler::new(48_000, 16_000);
+        let mut out = r.process(&[1.0, 2.0]);
+        out.extend(r.process(&[3.0, 4.0, 5.0, 6.0]));
+        assert_eq!(out, vec![2.0, 5.0]);
     }
 }
 

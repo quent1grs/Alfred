@@ -137,6 +137,22 @@ pub const MAX_REFS: usize = 5;
 const NORM_MARGIN: f32 = 0.5;
 const NORM_MIN: f32 = 1.5;
 const NORM_MAX: f32 = 4.0;
+/// Plancher AS-Norm du **réveil** (fenêtre de 1,4 s autour d'« Alfred ») : le seuil de l'enrôlement est le pire
+/// extrait de 1,5 s d'une phrase lue, moins une marge (2,01 pour Monsieur), ce qui laisse passer les voix
+/// masculines proches d'une vidéo (3,8 le 15/12 à 21:29, 4,7 le 16/12). La voix de Monsieur au réveil fait 7 à
+/// 13 : le plancher à 4,5 rejette nettement ces voix et garde une large marge sous la sienne.
+pub const WAKE_FLOOR: f32 = 4.5;
+/// Plancher du réveil quand le Mac joue du son, pour **consulter** Parakeet seulement (il doit toujours entendre
+/// « Alfred ») : en double-talk, le suppresseur non linéaire d'AEC3 tire la voix de Monsieur vers 3 à 4 (3,677 le
+/// 16/12 à 14:23:47, annulation à 38 dB). Au calme et en conversation, [`WAKE_FLOOR`] reste.
+pub const WAKE_FLOOR_AEC: f32 = 3.0;
+/// Voix nettement reconnue au réveil (AS-Norm).
+pub const WAKE_CONFIDENT: f32 = 6.5;
+
+/// Plancher AS-Norm du réveil selon que le Mac joue du son ([`WAKE_FLOOR_AEC`]) ou non ([`WAKE_FLOOR`]).
+pub fn wake_floor(playing: bool) -> f32 {
+    if playing { WAKE_FLOOR_AEC } else { WAKE_FLOOR }
+}
 
 /// Moyenne et écart des `TOP_K` scores les plus hauts de la cohorte contre `e`.
 fn cohort_stats(e: &[f32]) -> (f32, f32) {
@@ -227,6 +243,12 @@ impl VoiceId {
         Ok(Self { mean: avg, threshold, refs, sample: String::new() })
     }
 
+    /// Banc d'essai : une empreinte faite d'une seule prise de la voix de Monsieur (score AS-Norm contre elle).
+    #[cfg(test)]
+    pub(crate) fn single(e: &[f32; DIM]) -> Self {
+        Self { mean: e.to_vec(), threshold: 0.0, refs: vec![Reference::new(e)], sample: String::new() }
+    }
+
     /// Garde l'échantillon de voix (16 kHz, de -1 à 1) pour l'extraction de voix.
     pub fn set_sample(&mut self, pcm: &[f32]) {
         use base64::Engine as _;
@@ -255,14 +277,23 @@ impl VoiceId {
         self.refs.iter().map(|r| r.score(e, t)).fold(f32::MIN, f32::max)
     }
 
-    /// Seuil décalé de `cos` (en unités de cosinus brut : +0,06 plus strict, -0,05 au casque), converti en unités
-    /// AS-Norm par l'écart moyen de la cohorte autour des références.
+    /// Seuil décalé de `cos` (en unités de cosinus brut : +0,06 plus strict, -0,05 au casque). En AS-Norm, le
+    /// décalage est converti par l'écart moyen de la cohorte, puis borné à ± [`NORM_MARGIN`] : l'écart de la
+    /// cohorte (≈ 0,046) faisait d'un décalage de 0,05 plus d'une unité entière (2,01 enregistré devenait 0,92 au
+    /// casque et 3,1 en verrou strict), bien plus que la marge prise à l'enrôlement.
     pub fn threshold_with(&self, cos: f32) -> f32 {
         if self.refs.is_empty() {
             return self.threshold + cos;
         }
         let sd = self.refs.iter().map(|r| r.sd).sum::<f32>() / self.refs.len() as f32;
-        self.threshold + cos / sd.max(0.01)
+        self.threshold + (cos / sd.max(0.01)).clamp(-NORM_MARGIN, NORM_MARGIN)
+    }
+
+    /// Seuil du réveil : [`VoiceId::threshold_with`], jamais sous [`WAKE_FLOOR`] en AS-Norm (une empreinte en
+    /// cosinus garde son seuil).
+    pub fn wake_threshold(&self, cos: f32) -> f32 {
+        let t = self.threshold_with(cos);
+        if self.refs.is_empty() { t } else { t.max(WAKE_FLOOR) }
     }
 
     pub fn matches(&self, e: &[f32; DIM]) -> bool {
@@ -272,7 +303,11 @@ impl VoiceId {
     /// Vérifie des fenêtres de parole, dans l'ordre, et s'arrête à la première qui passe le seuil (décalé de `cos`).
     /// Renvoie l'accord et le meilleur score vu (`f32::MIN` sans fenêtre).
     pub fn verify(&self, windows: impl IntoIterator<Item = [f32; DIM]>, cos: f32) -> (bool, f32) {
-        let threshold = self.threshold_with(cos);
+        self.verify_at(windows, self.threshold_with(cos))
+    }
+
+    /// Comme [`VoiceId::verify`], avec un seuil donné (en conversation : [`VoiceId::wake_threshold`]).
+    pub fn verify_at(&self, windows: impl IntoIterator<Item = [f32; DIM]>, threshold: f32) -> (bool, f32) {
         let mut best = f32::MIN;
         for e in windows {
             best = best.max(self.score(&e));
@@ -375,6 +410,27 @@ mod tests {
         assert!(back.len() == 3 && (back[0] - 0.5).abs() < 1e-3 && (back[1] + 0.25).abs() < 1e-3);
         // seuil plus strict (pendant la voix d'Alfred) : plus haut, jamais plus bas
         assert!(id.threshold_with(0.06) > id.threshold && id.threshold_with(-0.05) < id.threshold);
+        if !id.refs.is_empty() {
+            assert!(id.threshold_with(0.06) - id.threshold <= NORM_MARGIN + 1e-6, "décalage AS-Norm borné");
+            assert!(id.threshold - id.threshold_with(-0.05) <= NORM_MARGIN + 1e-6);
+        }
+    }
+
+    /// Le cas réel du 15/12 : empreinte AS-Norm enrôlée à 2,01. Au réveil, le seuil monte au plancher de 4,5 :
+    /// la voix de la vidéo (3,80) est rejetée, celle de Monsieur (7 à 13) passe largement.
+    #[test]
+    fn wake_threshold_has_a_floor_in_as_norm_only() {
+        let r = Reference { e: vec![0.0; DIM], mu: 0.3, sd: 0.046 };
+        let id = VoiceId { mean: vec![0.0; DIM], threshold: 2.01, refs: vec![r], sample: String::new() };
+        assert_eq!(id.wake_threshold(0.0), WAKE_FLOOR);
+        assert!(3.80 < id.wake_threshold(0.0) && 7.0 > id.wake_threshold(0.0));
+        assert_eq!(id.wake_threshold(-0.05), WAKE_FLOOR, "au casque non plus, jamais sous le plancher");
+        // seuil d'enrôlement déjà plus haut : gardé
+        let high = VoiceId { threshold: 4.0, ..id.clone() };
+        assert_eq!(high.wake_threshold(0.06), high.threshold_with(0.06).max(WAKE_FLOOR));
+        // empreinte d'avant AS-Norm (cosinus) : seuil inchangé
+        let legacy = VoiceId { refs: Vec::new(), threshold: 0.55, ..id };
+        assert_eq!(legacy.wake_threshold(0.0), 0.55);
     }
 
     #[test]

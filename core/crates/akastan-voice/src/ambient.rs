@@ -22,6 +22,8 @@ pub struct Ambient {
     loud: u32,
     /// Dernier niveau mesuré (dB(A) estimés).
     pub last_dba: Option<f32>,
+    /// Fenêtres de 10 s mesurées depuis le début (pour repérer une mesure neuve).
+    pub windows: u64,
 }
 
 impl Ambient {
@@ -42,6 +44,7 @@ impl Ambient {
         let median = v[v.len() / 2].max(1e-6);
         let dba = 20.0 * median.log10() + SPL_OFFSET;
         self.last_dba = Some(dba);
+        self.windows += 1;
         if dba >= NOISY_DBA {
             self.loud += 1;
             self.loud == WINDOWS

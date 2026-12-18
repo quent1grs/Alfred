@@ -31,8 +31,59 @@ const FRAME: usize = 480;
 /// Accusés de réception dits quand un outil prend du temps et qu'Alfred n'a encore rien dit : synthétisés une fois
 /// avec la voix d'Alfred, gardés sur le disque, joués sans réseau. « Monsieur » une fois sur trois.
 const ACKS: [&str; 3] = ["Un instant, Monsieur.", "Je regarde.", "Je m'en occupe."];
-/// Un outil qui travaille depuis plus longtemps que ceci, sans un mot d'Alfred : accusé de réception.
-const ACK_AFTER_MS: i64 = 400;
+/// Un outil travaille depuis ceci et rien ne s'entend encore : « Un instant, Monsieur », sans attendre le cerveau.
+const ACK_AFTER_MS: i64 = 350;
+/// Écoute après une réponse simple ; après une question d'Alfred ou une carte de confirmation, celle du réglage
+/// (25 s par défaut).
+const SHORT_WINDOW: Duration = Duration::from_secs(7);
+
+/// Durée d'écoute après ce qu'Alfred vient de dire : longue s'il a posé une question (ou si une carte attend une
+/// décision, ou s'il n'a encore rien dit : Monsieur l'a appelé), courte après une réponse simple.
+fn listen_window(last_said: Option<&str>, confirm_visible: bool, long: Duration) -> Duration {
+    let asked = last_said.is_none_or(|s| s.trim_end().trim_end_matches(['»', '"', ' ', '\u{a0}']).ends_with('?'));
+    if asked || confirm_visible { long } else { SHORT_WINDOW.min(long) }
+}
+
+/// Son discret (≈ 140 ms, deux notes douces, 24 kHz) : Alfred a entendu et réfléchit.
+fn earcon() -> Vec<f32> {
+    let note = |hz: f32, ms: usize| {
+        let n = 24 * ms;
+        (0..n).map(move |i| {
+            let t = i as f32 / 24_000.0;
+            let fade = (i.min(n - i) as f32 / 240.0).min(1.0); // 10 ms d'attaque et de chute
+            (t * hz * std::f32::consts::TAU).sin() * 0.06 * fade
+        })
+    };
+    note(660.0, 60).chain(std::iter::repeat_n(0.0, 24 * 20)).chain(note(880.0, 60)).collect()
+}
+
+/// Le même son, plus grave et descendant : Alfred quitte l'écran.
+fn earcon_close() -> Vec<f32> {
+    let note = |hz: f32, ms: usize| {
+        let n = 24 * ms;
+        (0..n).map(move |i| {
+            let t = i as f32 / 24_000.0;
+            let fade = (i.min(n - i) as f32 / 240.0).min(1.0);
+            (t * hz * std::f32::consts::TAU).sin() * 0.06 * fade
+        })
+    };
+    note(587.3, 60).chain(std::iter::repeat_n(0.0, 24 * 20)).chain(note(440.0, 60)).collect()
+}
+
+/// Alfred est-il à l'écran (présence autre que [`Presence::Idle`]) ? Le son discret ne se joue qu'au passage :
+/// caché → visible (apparition), visible → caché (départ, plus grave) ; jamais à chaque tour d'une conversation.
+static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Son à jouer pour une nouvelle présence, selon l'état d'avant (`None` : pas de changement d'écran).
+fn presence_sound(p: Presence) -> Option<Vec<f32>> {
+    let visible = p != Presence::Idle;
+    let was = SHOWN.swap(visible, std::sync::atomic::Ordering::Relaxed);
+    match (was, visible) {
+        (false, true) => Some(earcon()),
+        (true, false) => Some(earcon_close()),
+        _ => None,
+    }
+}
 /// Rang de l'accusé de réception suivant (les phrases tournent).
 static NEXT_ACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -178,6 +229,11 @@ impl RemoteVoice {
         })
     }
 
+    /// La dernière phrase dite par Alfred depuis `since`.
+    pub fn last_said(&self, since: Instant) -> Option<String> {
+        self.said.lock().unwrap().back().filter(|(t, _)| *t >= since).map(|(_, s)| s.clone())
+    }
+
     /// Note une phrase qu'Alfred va dire.
     pub fn remember(&self, sentence: &str) {
         let mut g = self.said.lock().unwrap();
@@ -210,6 +266,12 @@ impl RemoteVoice {
         if let Some(t) = &self.st.lock().unwrap().target {
             let _ = t.send(Out::Control(Box::new(msg)));
         }
+    }
+
+    /// Un son court envoyé d'un bloc, sans reste en attente (sons discrets d'apparition et de départ).
+    fn push_whole(&self, samples: &[f32], rate: u32) {
+        self.push(samples, rate);
+        Self::send_frames(&mut self.st.lock().unwrap(), true);
     }
 
     fn send_frames(st: &mut VoiceState, pad: bool) {
@@ -269,6 +331,7 @@ impl AudioOut for RemoteVoice {
 struct Conversation {
     session: Box<dyn Session>,
     tools: ToolBox,
+    started: Instant,
     last_activity: Instant,
     /// Dernière alerte d'Alfred déjà rappelée à cette conversation (rang dans `Engine::recent_alerts`).
     alerts_seen: u64,
@@ -293,6 +356,15 @@ enum TurnEnd {
 
 impl RemoteHome {
     fn hud(&self, c: HudCommand) {
+        if let HudCommand::Presence(p) = &c
+            && let Some(pcm) = presence_sound(*p)
+        {
+            // envoyé en entier, la fin complétée de silence : un reste de moins de 20 ms partait plus tard (au
+            // prochain `pending_secs`) et relançait le traitement de la voix de l'appareil après la fin de
+            // conversation (le son de la vidéo rebaissait 3 s)
+            self.voice.push_whole(&pcm, 24_000);
+            tracing::info!(apparition = *p != Presence::Idle, "son discret d'Alfred");
+        }
         let _ = self.hud.send(c);
     }
 
@@ -320,7 +392,9 @@ impl RemoteHome {
                 tokio::select! {
                     c = rx.recv() => match c { Some(c) => c, None => return },
                     _ = tick.tick() => {
-                        if conv.as_ref().is_some_and(|c| c.last_activity.elapsed() >= self.idle) {
+                        // fenêtre d'écoute selon ce qu'Alfred vient de dire (7 s, ou 25 s après une question)
+                        let window = conv.as_ref().map(|c| listen_window(self.voice.last_said(c.started).as_deref(), self.engine.confirm_visible(), self.idle));
+                        if conv.as_ref().zip(window).is_some_and(|(c, w)| c.last_activity.elapsed() >= w && self.voice.pending_secs() <= 0.05) {
                             self.end(&mut conv, &mut hide_at).await;
                         }
                         if hide_at.is_some_and(|t| Instant::now() >= t) {
@@ -588,7 +662,7 @@ impl RemoteHome {
                 if self.engine.settings.read().await.voice.open_space {
                     session.note("[Note d'Akastan] Mode open space : Monsieur est dans un bureau partagé. À voix haute, une phrase courte au plus ; le détail va sur le HUD.").await;
                 }
-                Some(Conversation { session, tools, last_activity: Instant::now(), alerts_seen: 0 })
+                Some(Conversation { session, tools, started: Instant::now(), last_activity: Instant::now(), alerts_seen: 0 })
             }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
@@ -633,8 +707,10 @@ impl RemoteHome {
             // mémoire courte : résumé local en arrière-plan, en silence
             self.engine.session_ended();
         }
-        self.conversation(false);
+        // le son discret du départ part avant la fin de conversation : l'appareil le joue encore par l'unité de
+        // traitement de la voix, puis la libère aussitôt (le son des autres apps revient)
         self.hud(HudCommand::Presence(Presence::Idle));
+        self.conversation(false);
         // le HUD part avec Alfred ; seules restent les exceptions (garde, minuteur, survol, contenu dense) et ce
         // que la persistance apprise retient (voir `akastan_core::linger`)
         self.hud(HudCommand::ClearTransient);
@@ -800,17 +876,21 @@ impl RemoteHome {
             }
             thought_t.store(true, std::sync::atomic::Ordering::Relaxed);
         };
-        // un outil travaille depuis un moment et Alfred n'a rien dit : « Un instant, Monsieur », joué sans réseau
-        // (une fois par tour ; jamais pour un simple affichage, que Monsieur voit)
+        // un outil travaille depuis 350 ms : « Un instant, Monsieur », joué sans réseau (une fois par tour ; jamais pour
+        // un simple affichage, que Monsieur voit). Plus de son discret à chaque tour : il ne marque que l'apparition et
+        // le départ d'Alfred (voir `presence_sound`)
         let (tools, voice_a, started_a, cancel_a, engine) = (c.tools.clone(), self.voice.clone(), started.clone(), cancel.clone(), self.engine.clone());
         let acknowledge = async move {
             if silent_after.is_some() || muted {
                 return;
             }
             while !thought.load(std::sync::atomic::Ordering::Relaxed) && !cancel_a.is_cancelled() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if started_a.load(std::sync::atomic::Ordering::Relaxed) || voice_a.pending_secs() > 0.05 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                if started_a.load(std::sync::atomic::Ordering::Relaxed) {
                     return;
+                }
+                if voice_a.pending_secs() > 0.05 {
+                    continue; // le son d'apparition se joue encore
                 }
                 if tools.busy_ms().is_some_and(|ms| ms >= ACK_AFTER_MS) {
                     let i = NEXT_ACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -882,6 +962,49 @@ mod echo_tests {
         assert_eq!(alert_phrase(&[one(false, "Claire attend votre réponse"), one(false, "Facture EDF due ce soir")], false), "Monsieur : Claire attend votre réponse ; et facture EDF due ce soir.");
         assert_eq!(alert_phrase(&[one(false, "A"), one(false, "B"), one(false, "C"), one(false, "D"), one(false, "E")], true), "Encore une chose, Monsieur : A ; B ; et C, plus deux autres à l'écran.");
         assert!(!alert_phrase(&[one(false, "x")], false).contains("mérite votre attention"));
+    }
+
+    #[test]
+    fn listening_window_follows_what_alfred_said() {
+        let long = Duration::from_secs(25);
+        assert_eq!(listen_window(Some("Il est 15 h 20, Monsieur."), false, long), SHORT_WINDOW, "réponse simple : 7 s");
+        assert_eq!(listen_window(Some("Voulez-vous que je l'envoie ?"), false, long), long, "question : 25 s");
+        assert_eq!(listen_window(Some("Je l'envoie à « Claire ? »"), false, long), long);
+        assert_eq!(listen_window(Some("C'est prêt."), true, long), long, "carte de confirmation à l'écran");
+        assert_eq!(listen_window(None, false, long), long, "appelé sans réponse encore : Monsieur va parler");
+        assert_eq!(listen_window(Some("C'est fait."), false, Duration::from_secs(5)), Duration::from_secs(5), "jamais plus long que le réglage");
+    }
+
+    #[test]
+    fn earcon_is_short_and_soft() {
+        for e in [earcon(), earcon_close()] {
+            assert!(e.len() <= 24_000 / 5, "moins de 200 ms");
+            assert!(e.iter().all(|x| x.abs() <= 0.06));
+            assert!(e.first().unwrap().abs() < 1e-3 && e.last().unwrap().abs() < 1e-2, "sans clic");
+        }
+    }
+
+    /// Le son ne marque que l'apparition et le départ d'Alfred, jamais les tours d'une conversation.
+    #[test]
+    fn sound_only_when_alfred_appears_or_leaves() {
+        SHOWN.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(presence_sound(Presence::Idle), None, "déjà caché");
+        assert_eq!(presence_sound(Presence::Listening), Some(earcon()), "apparition");
+        for p in [Presence::Thinking, Presence::Speaking, Presence::Listening, Presence::Thinking, Presence::Speaking] {
+            assert_eq!(presence_sound(p), None, "{p:?} pendant la conversation : silence");
+        }
+        assert_eq!(presence_sound(Presence::Idle), Some(earcon_close()), "départ, plus grave");
+        assert_eq!(presence_sound(Presence::Idle), None);
+    }
+
+    #[test]
+    fn last_said_is_scoped_to_the_conversation() {
+        let v = RemoteVoice::new();
+        v.remember("Bonjour.");
+        let start = Instant::now();
+        assert_eq!(v.last_said(start), None);
+        v.remember("Voulez-vous la météo ?");
+        assert_eq!(v.last_said(start).as_deref(), Some("Voulez-vous la météo ?"));
     }
 
     #[test]

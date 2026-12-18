@@ -286,9 +286,10 @@ impl Detector {
     }
 
     /// Distance entre le début de `pcm` (au plus 2,5 s) et les « Alfred » de Monsieur (plus petit = plus proche).
+    /// Gain normalisé : une voix faible après annulation d'écho est remontée au niveau habituel de la parole.
     pub fn score(&self, pcm: &[f32]) -> f32 {
-        let head = &pcm[..pcm.len().min(40_000)];
-        match self.features.embeddings(head) {
+        let head = normalize_gain(&pcm[..pcm.len().min(40_000)]);
+        match self.features.embeddings(&head) {
             Ok(seq) => best(&self.templates, &seq),
             Err(e) => {
                 tracing::warn!(erreur = %e, "détecteur « Alfred »");
@@ -316,16 +317,51 @@ fn relaxed(base: f32, residual_noise: bool) -> f32 {
     if residual_noise { (base * 1.25).min(RELAXED_CEILING).max(base) } else { base }
 }
 
+/// Un pas compte comme de la parole au-dessus de ce rapport au plancher du son (≈ +10 dB).
+const FLOOR_RATIO: f32 = 3.0;
+/// Le même rapport quand le Mac joue du son (≈ +6 dB) : le détecteur écoute alors la sortie douce de l'annuleur, où
+/// le reste d'écho de la vidéo relève le plancher ; à +10 dB, la voix de Monsieur par-dessus passait pour du
+/// silence. Le plancher absolu [`SPOT_SILENCE`] reste, et seule une phrase ouverte par le détecteur de voix (sortie
+/// sévère) propose des candidats.
+const FLOOR_RATIO_PLAYING: f32 = 2.0;
+/// Niveau de parole visé par la normalisation du gain (RMS des passages audibles, ≈ -26 dBFS) et gain maximal.
+/// ×3 au plus : à ×8, un reste d'écho d'une vidéo (AEC3 descend le plancher vers 0,0004) devenait de la fausse
+/// parole pour le détecteur (cas réel du 16/12, réveils à 0,14–0,20 sur la vidéo seule).
+const GAIN_TARGET: f32 = 0.05;
+const GAIN_MAX: f32 = 3.0;
+
+/// Gain qui ramène un niveau de parole `level` vers [`GAIN_TARGET`] : jamais d'atténuation, au plus ×3.
+fn gain_for(level: f32) -> f32 {
+    (GAIN_TARGET / level.max(1e-6)).clamp(1.0, GAIN_MAX)
+}
+
+/// Copie de `pcm` au niveau habituel de la parole : le niveau est le RMS des pas de 80 ms audibles (crête
+/// bornée à 0,99 : jamais d'écrêtage).
+pub fn normalize_gain(pcm: &[f32]) -> Vec<f32> {
+    let loud: Vec<f32> = pcm.chunks(HOP_SAMPLES).map(|c| (c.iter().map(|x| x * x).sum::<f32>() / c.len() as f32).sqrt()).filter(|r| *r > SPOT_SILENCE).collect();
+    if loud.is_empty() {
+        return pcm.to_vec();
+    }
+    let level = (loud.iter().map(|r| r * r).sum::<f32>() / loud.len() as f32).sqrt();
+    let peak = pcm.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let g = gain_for(level).min(0.99 / peak.max(1e-6)).max(1.0);
+    pcm.iter().map(|x| x * g).collect()
+}
+
 /// Fenêtre glissante d'écoute en flux : 1,6 s d'empreintes.
 const SPOT_WINDOW: usize = 20;
 pub const SPOT_SECONDS: f32 = (SPOT_WINDOW * STEP * HOP) as f32 / 16_000.0;
-/// Niveau sous lequel un pas compte comme silence (≈ -48 dBFS) : pas d'empreinte, la fenêtre se vide.
-const SPOT_SILENCE: f32 = 0.004;
+/// Niveau sous lequel un pas compte comme silence (≈ -48 dBFS) : pas d'empreinte, la fenêtre se vide, et pas de
+/// gain. Plancher **absolu**, quel que soit le plancher relatif du reste d'écho (au-dessus du silence normal du
+/// micro, ≈ 0,0035) : un résidu ponctuel de 0,0015 dépasse de 10 dB un plancher à 0,0004 sans être de la parole.
+pub const SPOT_SILENCE: f32 = 0.004;
 /// Après un « Alfred » entendu, pas de nouvelle alerte pendant 1,6 s (le même mot glisse dans la fenêtre).
 const SPOT_COOLDOWN: usize = SPOT_WINDOW;
 
 /// Le mot « Alfred » cherché en continu, sans attendre la fin d'une phrase : toutes les 80 ms, le spectre du pas
-/// neuf (≈ 1 ms), une empreinte (≈ 1 ms) et l'alignement sur les 1,6 dernières secondes.
+/// neuf (≈ 1 ms), une empreinte (≈ 1 ms) et l'alignement sur les 1,6 dernières secondes. Le détecteur propose des
+/// **candidats** (distance sous un plafond donné) ; la décision revient à [`crate::fusion`], qui appelle
+/// [`Spotter::accept`] quand le réveil est accordé.
 pub struct Spotter {
     det: Arc<Detector>,
     pending: Vec<f32>,
@@ -333,11 +369,42 @@ pub struct Spotter {
     mel: std::collections::VecDeque<[f32; MELS]>,
     window: std::collections::VecDeque<[f32; DIM]>,
     cooldown: usize,
+    /// Niveau de la parole entendue (suivi lent des pas audibles) : gain normalisé avant le spectre.
+    level: f32,
+    /// Plancher du son (reste d'écho d'une vidéo, souffle) : un pas ne compte que nettement au-dessus.
+    floor: f32,
+    /// Meilleure distance vue depuis [`Spotter::take_best`] (tous les pas, même au-dessus du plafond).
+    best_seen: f32,
+    /// Pas faibles consécutifs : la fenêtre n'est vidée qu'après [`SILENT_HOPS`] (une consonne faible au milieu
+    /// d'« Alfred », pendant une vidéo, vidait toute la fenêtre de 1,6 s et le mot était perdu).
+    silent_hops: usize,
+    /// Rapport au plancher en vigueur ([`FLOOR_RATIO`], ou [`FLOOR_RATIO_PLAYING`] quand le Mac joue du son).
+    ratio: f32,
 }
+
+/// Pas faibles consécutifs (80 ms chacun) avant de vider la fenêtre : 400 ms de vrai silence.
+const SILENT_HOPS: usize = 5;
 
 impl Spotter {
     pub fn new(det: Arc<Detector>) -> Self {
-        Self { det, pending: Vec::new(), context: vec![0.0; HOP_CONTEXT], mel: std::collections::VecDeque::new(), window: std::collections::VecDeque::new(), cooldown: 0 }
+        Self {
+            det,
+            pending: Vec::new(),
+            context: vec![0.0; HOP_CONTEXT],
+            mel: std::collections::VecDeque::new(),
+            window: std::collections::VecDeque::new(),
+            cooldown: 0,
+            level: 0.0,
+            floor: SPOT_SILENCE / FLOOR_RATIO,
+            best_seen: f32::INFINITY,
+            silent_hops: 0,
+            ratio: FLOOR_RATIO,
+        }
+    }
+
+    /// Le Mac joue-t-il du son (vidéo, musique) ? Abaisse le rapport au plancher (voir [`FLOOR_RATIO_PLAYING`]).
+    pub fn set_playing(&mut self, playing: bool) {
+        self.ratio = if playing { FLOOR_RATIO_PLAYING } else { FLOOR_RATIO };
     }
 
     /// Repart de zéro (micro rouvert, conversation commencée).
@@ -347,10 +414,22 @@ impl Spotter {
         self.mel.clear();
         self.window.clear();
         self.cooldown = 0;
+        self.silent_hops = 0;
     }
 
-    /// Un bloc de son (16 kHz). Renvoie la meilleure distance si un « Alfred » passe le seuil du moment.
-    pub fn feed(&mut self, block: &[f32], residual_noise: bool) -> Option<f32> {
+    /// Meilleure distance vue depuis le dernier appel (journal : la vraie distance pendant une vidéo).
+    pub fn take_best(&mut self) -> Option<f32> {
+        let b = std::mem::replace(&mut self.best_seen, f32::INFINITY);
+        b.is_finite().then_some(b)
+    }
+
+    /// Réveil accordé : pas de nouveau candidat pendant 1,6 s (le même mot glisse dans la fenêtre).
+    pub fn accept(&mut self) {
+        self.cooldown = SPOT_COOLDOWN;
+    }
+
+    /// Un bloc de son (16 kHz). Renvoie la meilleure distance d'un pas si elle passe sous `ceiling` (candidat).
+    pub fn feed(&mut self, block: &[f32], ceiling: f32) -> Option<f32> {
         self.pending.extend_from_slice(block);
         let mut hit = None;
         while self.pending.len() >= HOP_SAMPLES {
@@ -358,6 +437,23 @@ impl Spotter {
             let mut input = std::mem::take(&mut self.context);
             input.extend_from_slice(&hop);
             self.context = input[input.len() - HOP_CONTEXT..].to_vec();
+            // gain normalisé : une voix faible après annulation d'écho (≈ 0,006 RMS) est remontée vers le niveau
+            // habituel de la parole ; montée rapide, descente lente, jamais d'atténuation
+            let r = (hop.iter().map(|x| x * x).sum::<f32>() / hop.len() as f32).sqrt();
+            // plancher : descend aussitôt, remonte lentement (≈ 6 s pour doubler) ; la parole, brève, ne le
+            // relève pas, le reste d'écho continu d'une vidéo si
+            self.floor = if r < self.floor { r.max(1e-5) } else { self.floor * 1.01 };
+            let loud = r > SPOT_SILENCE.max(self.floor * self.ratio);
+            if loud {
+                self.level = if r > self.level { 0.5 * self.level + 0.5 * r } else { 0.95 * self.level + 0.05 * r };
+            }
+            // jamais de gain sur un pas quasi muet (reste d'écho) : seule la parole audible est remontée
+            let g = if loud { gain_for(self.level) } else { 1.0 };
+            let peak = input.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let g = g.min(0.99 / peak.max(1e-6)).max(1.0);
+            if g > 1.0 {
+                input.iter_mut().for_each(|x| *x *= g);
+            }
             match self.det.features.mel_step(&input) {
                 Ok(rows) => self.mel.extend(rows),
                 Err(e) => {
@@ -369,12 +465,13 @@ impl Spotter {
                 self.mel.pop_front();
             }
             self.cooldown = self.cooldown.saturating_sub(1);
-            let loud = (hop.iter().map(|x| x * x).sum::<f32>() / hop.len() as f32).sqrt() > SPOT_SILENCE;
-            if !loud {
+            // creux bref (1 à 4 pas) : le mot continue, la fenêtre garde son début ; 400 ms de silence : vidée
+            self.silent_hops = if loud { 0 } else { self.silent_hops + 1 };
+            if self.silent_hops >= SILENT_HOPS {
                 self.window.clear();
                 continue;
             }
-            if self.mel.len() < WINDOW {
+            if self.mel.len() < WINDOW || self.window.is_empty() && !loud {
                 continue;
             }
             let mel: Vec<[f32; MELS]> = self.mel.iter().copied().collect();
@@ -383,14 +480,15 @@ impl Spotter {
             while self.window.len() > SPOT_WINDOW {
                 self.window.pop_front();
             }
-            if self.cooldown > 0 {
+            // un pas faible ne propose jamais de candidat : il garde seulement la place du son dans le mot
+            if self.cooldown > 0 || !loud {
                 continue;
             }
             let seq: Vec<[f32; DIM]> = self.window.iter().copied().collect();
             let score = best(&self.det.templates, &seq);
-            if score <= self.det.threshold(residual_noise) {
-                self.cooldown = SPOT_COOLDOWN;
-                hit = Some(score);
+            self.best_seen = self.best_seen.min(score);
+            if score <= ceiling {
+                hit = Some(hit.map_or(score, |h: f32| h.min(score)));
             }
         }
         hit
@@ -406,6 +504,30 @@ mod tests {
         a[0] = x.cos();
         a[1] = x.sin();
         a
+    }
+
+    #[test]
+    fn quiet_speech_is_brought_to_the_usual_level() {
+        // voix après annulation d'écho : ≈ 0,008 RMS ; remontée ×3 au plus (0,024), sans écrêtage
+        let pcm: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.07).sin() * 0.0113).collect();
+        let out = normalize_gain(&pcm);
+        let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        assert!((rms - 0.008 * GAIN_MAX).abs() < 0.001, "{rms}");
+        // voix proche de la cible : ramenée à 0,05
+        let mid: Vec<f32> = pcm.iter().map(|x| x * 3.0).collect();
+        let out = normalize_gain(&mid);
+        let rms = (out.iter().map(|x| x * x).sum::<f32>() / out.len() as f32).sqrt();
+        assert!((rms - GAIN_TARGET).abs() < 0.005, "{rms}");
+        // reste d'écho (0,0015 RMS, sous le plancher absolu) : jamais amplifié
+        let residue: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.07).sin() * 0.0015 * std::f32::consts::SQRT_2).collect();
+        assert_eq!(normalize_gain(&residue), residue);
+        // parole déjà forte : intacte ; silence : intact
+        let loud: Vec<f32> = pcm.iter().map(|x| x * 10.0).collect();
+        assert_eq!(normalize_gain(&loud), loud);
+        assert_eq!(normalize_gain(&[0.0; 800]), vec![0.0; 800]);
+        // jamais plus de ×3
+        assert_eq!(gain_for(0.001), 3.0);
+        assert_eq!(gain_for(0.2), 1.0);
     }
 
     #[test]
@@ -470,7 +592,8 @@ mod tests {
             let t = std::time::Instant::now();
             let mut hits = Vec::new();
             for (k, b) in pcm.chunks(512).enumerate() {
-                if let Some(score) = sp.feed(b, false) {
+                if let Some(score) = sp.feed(b, det.threshold(false)) {
+                    sp.accept();
                     hits.push(((k * 512) as f32 / 16_000.0, score));
                 }
             }
@@ -483,6 +606,78 @@ mod tests {
         assert_eq!(hits.len(), 1, "un seul « Alfred »");
         assert!(hits[0].0 >= at && hits[0].0 <= at + 1.5, "entendu pendant le mot, sans attendre la fin de la phrase");
         assert!(run(&stream(&[hello, say("Albert, quelle heure est-il ?", 190)])).is_empty(), "« Albert » n'est pas « Alfred »");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Un creux de 80 à 160 ms au milieu d'« Alfred » (consonne faible pendant une vidéo) ne vide plus la fenêtre :
+    /// le mot est toujours trouvé. Modèles d'openWakeWord du dossier d'Alfred (`KWS_MODELS` sinon) et voix de
+    /// synthèse du Mac ; sans eux, le test le dit et s'arrête.
+    #[test]
+    fn a_brief_dip_inside_the_word_keeps_the_window() {
+        let dir = std::env::var("KWS_MODELS").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/fr.Akastan.Akastan/models")
+        });
+        let (mel, emb) = (dir.join("oww-melspectrogram-0.5.1.onnx"), dir.join("oww-embedding-0.5.1.onnx"));
+        if !mel.exists() || !emb.exists() {
+            eprintln!("modèles du mot absents ({}) : test sauté", dir.display());
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("alfred-dip-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let say = |text: &str, rate: u32| {
+            let out = tmp.join(format!("{}-{rate}.wav", text.len()));
+            let ok = std::process::Command::new("say").args(["-v", "Thomas", "-r", &rate.to_string(), "--data-format=LEF32@16000", "-o"]).arg(&out).arg(text).status();
+            ok.is_ok_and(|s| s.success()).then(|| read_wav(&out))
+        };
+        let Some(probe) = say("Alfred", 175) else {
+            eprintln!("synthèse vocale indisponible : test sauté");
+            return;
+        };
+        drop(probe);
+        let f = Features::load(&mel, &emb).unwrap();
+        let samples = [150, 175, 200, 225].iter().map(|r| f.word(&say("Alfred", *r).unwrap()).unwrap()).collect();
+        let det = Arc::new(Detector::new(f, Voiceprint::learn(samples).unwrap()));
+        let ask = read_wav(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/alfred-16k.wav"));
+        // 12 pas de bruit faible avant, le mot aligné sur la grille des pas de 80 ms ; creux de `hops` pas au milieu
+        // d'« Alfred » (de 0,16 s à 0,16 s + creux), ramené sous le niveau d'un pas audible
+        let run = |hops: usize| {
+            let mut x = 3u32;
+            let mut hiss = |n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 17;
+                        x ^= x << 5;
+                        (x as f32 / u32::MAX as f32 - 0.5) * 0.002
+                    })
+                    .collect()
+            };
+            let lead = 12 * HOP_SAMPLES;
+            let mut pcm = hiss(lead);
+            // la voix de Monsieur après annulation d'écho pendant une vidéo : ≈ 0,008 RMS
+            let wr = (ask.iter().map(|v| v * v).sum::<f32>() / ask.len() as f32).sqrt();
+            let mut word: Vec<f32> = ask.iter().map(|v| v * 0.008 / wr).collect();
+            let dip = 2 * HOP_SAMPLES..(2 + hops) * HOP_SAMPLES;
+            // consonne faible : le passage garde son spectre, mais passe juste sous le niveau d'un pas audible
+            let r = (word[dip.clone()].iter().map(|v| v * v).sum::<f32>() / dip.len().max(1) as f32).sqrt();
+            let k = if r > 0.0 { 0.8 * SPOT_SILENCE / r } else { 1.0 };
+            word[dip].iter_mut().for_each(|v| *v *= k);
+            pcm.extend(word);
+            pcm.extend(hiss(16_000));
+            let mut sp = Spotter::new(det.clone());
+            let mut best = f32::INFINITY;
+            for b in pcm.chunks(512) {
+                if let Some(s) = sp.feed(b, det.threshold(false)) {
+                    best = best.min(s);
+                }
+            }
+            (best, sp.take_best())
+        };
+        for hops in [0, 1, 2] {
+            let (hit, seen) = run(hops);
+            eprintln!("creux de {} ms : candidat {hit:.3}, meilleure distance {seen:?}, seuil {:.3}", hops * 80, det.threshold(false));
+            assert!(hit.is_finite(), "creux de {} ms : « Alfred » perdu", hops * 80);
+        }
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

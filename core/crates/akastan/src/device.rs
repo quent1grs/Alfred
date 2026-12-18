@@ -586,24 +586,19 @@ impl Device {
                 let mut tick = tokio::time::interval(Duration::from_secs(30));
                 loop {
                     tick.tick().await;
-                    let tse = *stats.tse.lock().unwrap();
-                    let tse = if tse.is_empty() { "extraction de voix coupée (open space éteint)".to_string() } else { format!("extraction {tse} : {:.0} % d'un cœur", stats.tse_load() * 100.0) };
                     let (checked, rejected) = (stats.checked.load(Ordering::Relaxed), stats.rejected.load(Ordering::Relaxed));
                     let (ok, ko) = stats.means();
                     let fmt = |m: Option<f32>| m.map_or("—".to_string(), |v| format!("{v:.2}"));
-                    let aec = *stats.aec.lock().unwrap();
-                    let aec = match stats.erle() {
-                        Some(db) => format!("écho du Mac : {aec}, {db:.0} dB retirés"),
-                        None => format!("écho du Mac : {aec}"),
-                    };
-                    let detail = format!("{} · {aec} · {tse} · empreinte : {checked} phrases, {rejected} d'autres voix ignorées (score moyen {} / refusé {})", *stats.engine.lock().unwrap(), fmt(ok), fmt(ko));
-                    local_check(&local, "Écoute", Health::Ok, None, detail);
+                    let detail = format!("{} · {} · empreinte : {checked} vérifications, {rejected} autres voix ignorées (score moyen {} / refusé {})", *stats.engine.lock().unwrap(), stats.listening_summary(), fmt(ok), fmt(ko));
+                    // autorisation du son du système manquante : à régler par Monsieur
+                    let health = if stats.tap.lock().unwrap().starts_with("autorisation") { Health::Warn } else { Health::Ok };
+                    local_check(&local, "Écoute", health, None, detail);
                 }
             });
         }
+        let _ = wake; // le petit Whisper ne départage plus le mot « Alfred » (fusion voix + Parakeet)
         let ears = Ears {
             vad,
-            wake,
             kws: kws.clone(),
             stt_load,
             stt: std::sync::Mutex::new(Some(stt)),
@@ -618,7 +613,7 @@ impl Device {
             stats: stats.clone(),
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
-        local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix" } else { "petit modèle Whisper (apprenez votre « Alfred » : akastan apprendre-alfred)" });
+        local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix, fusionné avec votre empreinte vocale" } else { "transcription Parakeet du début de phrase (apprenez votre « Alfred » : akastan apprendre-alfred)" });
         if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
             local_check(&self.local, "Micro", Health::Down, None, e.to_string());
         }

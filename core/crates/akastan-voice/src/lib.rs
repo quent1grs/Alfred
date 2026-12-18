@@ -35,3 +35,7 @@ pub mod sip;
 pub mod ptt;
 pub mod headset;
 pub mod ambient;
+pub mod fusion;
+pub mod shield;
+pub mod transcript;
+pub mod wakeclip;
