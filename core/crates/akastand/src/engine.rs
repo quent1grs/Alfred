@@ -53,8 +53,12 @@ const CONFIRM_ARM: Duration = Duration::from_millis(900);
 const OPEN_SPACE_SURFACE: &str = "open-space";
 const OPEN_SPACE_OFFER_KEY: &str = "offre_open_space";
 const PREPARED_TTL: chrono::Duration = chrono::Duration::minutes(30);
+/// Délai accordé aux boucles de fond pour s'arrêter d'elles-mêmes.
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Engine {
+    /// Boucles de fond du profil (moteur et hub) : arrêtées ensemble par [`Engine::shutdown`].
+    pub tasks: crate::tasks::Tasks,
     pub settings: Arc<RwLock<Settings>>,
     pub vault: Vault,
     pub db: Db,
@@ -160,8 +164,6 @@ impl Engine {
         std::fs::create_dir_all(layout.profile_dir(profile))?;
         let key = vault.db_key()?;
         let db = Db::open(&layout.db_path(profile), &key)?;
-        // recherche par le sens dans la mémoire : modèle local chargé en fond, vecteurs calculés sans rien bloquer
-        crate::embedder::spawn_indexer(db.clone());
         let tz = settings.tz();
         let http = http_client();
 
@@ -389,15 +391,22 @@ impl Engine {
             status: Mutex::new(Default::default()),
             latency: Mutex::new(Default::default()),
             browser,
+            tasks: Default::default(),
         });
+        // recherche par le sens dans la mémoire : modèle local chargé en fond, vecteurs calculés sans rien bloquer
+        engine.tasks.spawn(crate::embedder::indexer(engine.db.clone()));
         engine.phone.set_engine(&engine);
         engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: local_model.clone() }));
         engine.clone().spawn_background();
         Ok(engine)
     }
 
-    /// Arrêt du profil : rien ne doit survivre au noyau (session prête d'avance, Ollama).
+    /// Arrêt du profil : rien ne doit survivre au noyau (boucles de fond, session prête d'avance, Ollama,
+    /// navigateur). Les boucles s'arrêtent d'abord (elles ne relancent plus rien) et relâchent le moteur.
     pub async fn shutdown(&self) {
+        if !self.tasks.stop(STOP_TIMEOUT).await {
+            tracing::warn!(profil = %self.profile, "arrêt du moteur : boucles avortées après le délai");
+        }
         if let Some(mut w) = self.warm.lock().await.take() {
             w.session.close().await;
         }
@@ -733,5 +742,35 @@ Une proposition de l'assistant qu'il n'a pas acceptée, une demande vague ou un 
             }
         };
         tokio::time::timeout(Duration::from_secs(12), work).await.unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    /// Après l'arrêt, toutes les boucles de fond du moteur sont terminées et plus rien ne le retient : le moteur
+    /// suivant (rechargement d'un compte Google) ne partage rien avec lui.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_ends_every_loop_and_frees_the_engine() {
+        let dir = std::env::temp_dir().join(format!("akastan-engine-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let layout = Layout::at(&dir);
+        let mut s = Settings::default();
+        s.general.keep_awake_on_ac = false;
+        std::fs::create_dir_all(layout.profile_dir(akastan_core::profiles::MAIN)).unwrap();
+        s.save(&layout.settings_path(akastan_core::profiles::MAIN)).unwrap();
+        let (hud, _rx) = mpsc::unbounded_channel();
+        let engine = Engine::start(&layout, akastan_core::profiles::MAIN, Vault::in_memory(), hud, false).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(engine.tasks.len() >= 10, "boucles de fond lancées : {}", engine.tasks.len());
+        let weak = Arc::downgrade(&engine);
+        engine.shutdown().await;
+        assert_eq!(engine.tasks.len(), 0, "toutes les boucles sont finies");
+        engine.refill_warm();
+        assert_eq!(engine.tasks.len(), 0, "plus rien ne se relance après l'arrêt");
+        drop(engine);
+        assert!(weak.upgrade().is_none(), "plus rien ne retient le moteur arrêté");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

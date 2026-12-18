@@ -110,6 +110,19 @@ impl Core {
         }
     }
 
+    /// Arrête complètement un profil qu'aucun compte actif n'utilise plus (compte suspendu ou supprimé) ; ses
+    /// données restent. Le profil principal ne s'arrête jamais ainsi.
+    async fn stop_orphan_profile(&self, profile: &str) {
+        if profile.is_empty() || profile == akastan_core::profiles::MAIN || self.accounts.list().iter().any(|a| a.profile == profile && a.status == ACTIVE) {
+            return;
+        }
+        let hub = self.hubs.lock().await.remove(profile);
+        if let Some(h) = hub {
+            tracing::info!(profil = profile, "profil arrêté : plus de compte actif");
+            h.stop().await;
+        }
+    }
+
     pub async fn stop_all(&self) {
         for h in self.hubs.lock().await.values() {
             h.stop().await;
@@ -444,6 +457,8 @@ impl Core {
                     if a.status != ACTIVE {
                         let ids = self.devices.unbind_account(&a.id);
                         self.kick_everywhere(&ids).await;
+                        // compte suspendu : son profil s'arrête complètement (boucles, surveillance, lecture d'écran)
+                        self.stop_orphan_profile(&a.profile).await;
                     } else if !a.profile.is_empty()
                         && let Err(e) = self.hub(&a.profile).await
                     {
@@ -457,10 +472,12 @@ impl Core {
                 if !self.is_admin(device) {
                     return Ok((Err("Réservé à l'administrateur.".into()), false));
                 }
+                let profile = self.accounts.get(&id).map(|a| a.profile).unwrap_or_default();
                 let r = self.accounts.remove(&id);
                 if r.is_ok() {
                     let ids = self.devices.unbind_account(&id);
                     self.kick_everywhere(&ids).await;
+                    self.stop_orphan_profile(&profile).await;
                 }
                 (r.map(|_| Response::Done), false)
             }

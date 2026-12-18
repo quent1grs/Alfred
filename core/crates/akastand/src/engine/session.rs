@@ -188,7 +188,7 @@ impl Engine {
     /// après usage et toutes les 30 minutes (notes et résumés à jour).
     pub fn refill_warm(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let s = me.settings.read().await.clone();
             if !s.brain.warm_session {
                 if let Some(mut w) = me.warm.lock().await.take() {
@@ -312,7 +312,7 @@ impl Engine {
     /// rien dire ni afficher. Coût : un appel au modèle local par conversation.
     pub fn session_ended(self: &Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let s = me.settings.read().await.clone();
             if me.ollama.ensure().await

@@ -14,36 +14,58 @@ static SCREEN: LazyLock<Mutex<HashMap<String, Placement>>> = LazyLock::new(Defau
 /// quelque chose vient d'apparaître à l'écran.
 static SHOWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Lecture de l'écran de Monsieur (app au premier plan…) : demandes en attente de la réponse du client.
-type Waiting = HashMap<u64, tokio::sync::oneshot::Sender<Result<Value, String>>>;
+/// Lecture de l'écran de Monsieur (app au premier plan…) : demandes en attente de la réponse du client, avec le
+/// hub qui les a envoyées.
+type Waiting = HashMap<u64, (u64, tokio::sync::oneshot::Sender<Result<Value, String>>)>;
 static PENDING: LazyLock<Mutex<Waiting>> = LazyLock::new(Default::default);
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-/// Envoi vers l'appareil où se trouve Monsieur (posé par le hub au démarrage).
-type Ask = Box<dyn Fn(akastan_link::proto::ToClient) + Send + Sync>;
-static ASK: std::sync::OnceLock<Ask> = std::sync::OnceLock::new();
+/// Envoi vers l'appareil où se trouve Monsieur.
+pub type Ask = std::sync::Arc<dyn Fn(akastan_link::proto::ToClient) + Send + Sync>;
+/// Envoyeurs posés par les hubs en marche, par profil (avec le numéro du hub qui l'a posé) : le profil principal
+/// d'abord. Un hub arrêté retire le sien ; celui qui le remplace reprend la main aussitôt.
+static ASKERS: LazyLock<Mutex<std::collections::BTreeMap<String, (u64, Ask)>>> = LazyLock::new(Default::default);
+static HUB_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-pub fn set_asker(f: Ask) {
-    let _ = ASK.set(f);
+/// Pose l'envoyeur d'un profil (remplace celui d'un hub précédent) ; rend le numéro à donner à [`clear_asker`].
+pub fn set_asker(profile: &str, f: Ask) -> u64 {
+    let id = HUB_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ASKERS.lock().unwrap().insert(profile.to_string(), (id, f));
+    id
+}
+
+/// Retire l'envoyeur posé par le hub `id` (rien si un hub plus récent l'a remplacé) ; ses questions en attente
+/// échouent tout de suite au lieu d'attendre leur délai.
+pub fn clear_asker(profile: &str, id: u64) {
+    {
+        let mut a = ASKERS.lock().unwrap();
+        if a.get(profile).is_some_and(|(owner, _)| *owner == id) {
+            a.remove(profile);
+        }
+    }
+    let gone: Vec<_> = {
+        let mut p = PENDING.lock().unwrap();
+        let ids: Vec<u64> = p.iter().filter(|(_, (owner, _))| *owner == id).map(|(k, _)| *k).collect();
+        ids.into_iter().filter_map(|k| p.remove(&k)).collect()
+    };
+    for (_, tx) in gone {
+        let _ = tx.send(Err("moteur arrêté".into()));
+    }
+}
+
+/// Envoyeur courant : le profil principal s'il tourne, sinon le premier.
+fn asker() -> Option<(u64, Ask)> {
+    let a = ASKERS.lock().unwrap();
+    a.get(akastan_core::profiles::MAIN).or_else(|| a.values().next()).cloned()
 }
 
 /// Message pour l'appareil où se trouve Monsieur (mode apprentissage…) ; `false` si aucun appareil relié.
 pub fn tell(msg: akastan_link::proto::ToClient) -> bool {
-    ASK.get().map(|ask| ask(msg)).is_some()
+    asker().map(|(_, ask)| ask(msg)).is_some()
 }
 
 /// Demande à l'appareil ce que Monsieur regarde (une lecture, 8 s au plus).
 pub async fn read_user_screen() -> Result<Value, String> {
-    let ask = ASK.get().ok_or("aucun appareil relié")?;
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    PENDING.lock().unwrap().insert(id, tx);
-    ask(akastan_link::proto::ToClient::ReadScreen { id });
-    let r = tokio::time::timeout(std::time::Duration::from_secs(8), rx).await;
-    PENDING.lock().unwrap().remove(&id);
-    match r {
-        Ok(Ok(v)) => v,
-        _ => Err("l'appareil n'a pas répondu".into()),
-    }
+    ask_device(|id| akastan_link::proto::ToClient::ReadScreen { id }, 8).await
 }
 
 /// Dernier coup d'œil envoyé par le client pendant la conversation (id 0), et le résumé déjà donné à Alfred.
@@ -53,10 +75,10 @@ static GLANCE: LazyLock<Mutex<GlanceState>> = LazyLock::new(Default::default);
 /// Question à l'appareil où se trouve Monsieur, réponse attendue `secs` secondes au plus (même file que la
 /// lecture de l'écran).
 pub async fn ask_device(make: impl FnOnce(u64) -> akastan_link::proto::ToClient, secs: u64) -> Result<Value, String> {
-    let ask = ASK.get().ok_or("aucun appareil relié")?;
+    let (owner, ask) = asker().ok_or("aucun appareil relié")?;
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (tx, rx) = tokio::sync::oneshot::channel();
-    PENDING.lock().unwrap().insert(id, tx);
+    PENDING.lock().unwrap().insert(id, (owner, tx));
     ask(make(id));
     let r = tokio::time::timeout(std::time::Duration::from_secs(secs), rx).await;
     PENDING.lock().unwrap().remove(&id);
@@ -74,7 +96,7 @@ pub fn screen_reply(id: u64, context: Result<Value, String>) {
         }
         return;
     }
-    if let Some(tx) = PENDING.lock().unwrap().remove(&id) {
+    if let Some((_, tx)) = PENDING.lock().unwrap().remove(&id) {
         let _ = tx.send(context);
     }
 }

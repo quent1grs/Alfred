@@ -6,10 +6,10 @@ use super::*;
 impl Engine {
     pub(super) fn spawn_background(self: Arc<Self>) {
         let me = self.clone();
-        tokio::spawn(async move { me.night_loop().await });
+        self.tasks.spawn(async move { me.night_loop().await });
         // mises à jour signées : vérification quotidienne (si une adresse est réglée), avis dans le HUD
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             loop {
                 let url = me.settings.read().await.general.update_url.clone();
                 match akastan_link::update::available(&url).await {
@@ -25,7 +25,7 @@ impl Engine {
         });
         // session prête d'avance (si le réglage est actif) : renouvelée toutes les 10 minutes au besoin
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             loop {
                 me.refill_warm();
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -35,7 +35,7 @@ impl Engine {
         for (i, c) in self.connectors.iter().enumerate() {
             let Some(every) = c.poll_every() else { continue };
             let (me, c) = (self.clone(), c.clone());
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 let mut first = Duration::from_secs(10 + 15 * i as u64);
                 if c.name() == "bank" {
                     // la trésorerie du dernier relevé, en attendant le prochain
@@ -64,9 +64,9 @@ impl Engine {
         // Gmail en temps réel (boîte principale et autres comptes Google suivis)
         for g in self.gmail.iter().chain(self.more_gmail.iter()).cloned() {
             let (tx, mut rx) = mpsc::channel::<Vec<Event>>(8);
-            tokio::spawn(g.watch(tx));
+            self.tasks.spawn(g.watch(tx));
             let me = self.clone();
-            tokio::spawn(async move {
+            self.tasks.spawn(async move {
                 while let Some(events) = rx.recv().await {
                     me.ingest(events).await;
                 }
@@ -74,10 +74,10 @@ impl Engine {
         }
         // catalogue des outils MCP
         let me = self.clone();
-        tokio::spawn(async move { me.refresh_mcp().await });
+        self.tasks.spawn(async move { me.refresh_mcp().await });
         // validations expirées
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             loop {
                 let _ = me.actions.expire_stale().await;
                 tokio::time::sleep(Duration::from_secs(600)).await;
@@ -85,15 +85,15 @@ impl Engine {
         });
         // rappels (en base : survivent à un redémarrage)
         let me = self.clone();
-        tokio::spawn(async move { me.reminder_loop().await });
+        self.tasks.spawn(async move { me.reminder_loop().await });
         let me = self.clone();
-        tokio::spawn(async move { me.watch_loop().await });
+        self.tasks.spawn(async move { me.watch_loop().await });
         // briefing du matin
         let me = self.clone();
-        tokio::spawn(async move { me.briefing_loop().await });
+        self.tasks.spawn(async move { me.briefing_loop().await });
         // contacts clés du dernier calcul ; premier calcul 2 min après le premier démarrage (ensuite chaque nuit)
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let keys = akastan_core::people::keys(&me.db).await.unwrap_or_default();
             if keys.is_empty() {
                 tokio::time::sleep(Duration::from_secs(120)).await;
@@ -104,21 +104,21 @@ impl Engine {
         });
         // conscience de l'attention : en appel ou en visio, les alertes non critiques attendent la fin
         let me = self.clone();
-        tokio::spawn(async move { me.attention_loop().await });
+        self.tasks.spawn(async move { me.attention_loop().await });
         // briefing 30 min avant un rendez-vous avec des invités
         let me = self.clone();
-        tokio::spawn(async move { me.meeting_brief_loop().await });
+        self.tasks.spawn(async move { me.meeting_brief_loop().await });
         // débrief téléphonique
         let me = self.clone();
-        tokio::spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
+        self.tasks.spawn(async move { me.phone.clone().debrief_loop(me.clone()).await });
         // période d'apprentissage du début (relevé continu, barre de chargement)
         let me2 = self.clone();
-        tokio::spawn(async move { crate::learn::period_loop(me2).await });
+        self.tasks.spawn(async move { crate::learn::period_loop(me2).await });
         // canal écrit iMessage / SMS (fermé tant que les réglages sont vides)
         let me2 = self.clone();
-        tokio::spawn(async move { crate::text::run(me2).await });
+        self.tasks.spawn(async move { crate::text::run(me2).await });
         let me = self.clone();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             if me.settings.read().await.general.keep_awake_on_ac {
                 keep_awake_on_ac();
             }

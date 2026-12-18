@@ -45,6 +45,8 @@ pub struct Hub {
     speaker: Mutex<Option<String>>,
     /// Profil à reconstruire (services changés) : le prochain appareil qui se relie en démarre un neuf.
     stale: std::sync::atomic::AtomicBool,
+    /// Numéro de l'envoyeur posé pour la lecture d'écran (`screen::set_asker`), retiré à l'arrêt.
+    asker: std::sync::atomic::AtomicU64,
 }
 
 impl Hub {
@@ -63,23 +65,28 @@ impl Hub {
             engine: engine.clone(),
             idle: Duration::from_secs(s.voice.local_idle_secs as u64),
         };
-        tokio::spawn(home.run(home_rx));
-        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None), stale: Default::default() });
+        // boucles du hub dans le groupe du moteur : arrêtées avec lui
+        engine.tasks.spawn(home.run(home_rx));
+        let hub = Arc::new(Self { engine, clients: Mutex::new(HashMap::new()), home: home_tx, voice, speaker: Mutex::new(None), stale: Default::default(), asker: Default::default() });
         let weak = Arc::downgrade(&hub);
-        crate::screen::set_asker(Box::new(move |msg| {
-            if let Some(h) = weak.upgrade() {
-                h.route(msg);
-            }
-        }));
+        let id = crate::screen::set_asker(
+            profile,
+            Arc::new(move |msg| {
+                if let Some(h) = weak.upgrade() {
+                    h.route(msg);
+                }
+            }),
+        );
+        hub.asker.store(id, std::sync::atomic::Ordering::Relaxed);
         let h = hub.clone();
-        tokio::spawn(async move {
+        hub.engine.tasks.spawn(async move {
             while let Some(cmd) = hud_rx.recv().await {
                 crate::screen::observe(&cmd);
                 h.route(ToClient::Hud(cmd));
             }
         });
         let h = hub.clone();
-        tokio::spawn(async move {
+        hub.engine.tasks.spawn(async move {
             loop {
                 h.presence().await;
                 tokio::time::sleep(Duration::from_secs(10)).await;
@@ -321,9 +328,13 @@ impl Hub {
         });
     }
 
+    /// Arrêt complet : conversation fermée, lecture d'écran rendue (le hub suivant la reprend aussitôt), boucles
+    /// du moteur et du hub terminées.
     pub async fn stop(&self) {
+        self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.home.send(HomeCommand::Stop);
         tokio::time::sleep(Duration::from_millis(300)).await; // la conversation en cours se ferme
+        crate::screen::clear_asker(&self.engine.profile, self.asker.load(std::sync::atomic::Ordering::Relaxed));
         self.engine.shutdown().await;
     }
 }

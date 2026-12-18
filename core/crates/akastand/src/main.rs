@@ -41,6 +41,7 @@ mod service;
 mod shown;
 mod sso;
 mod system;
+mod tasks;
 mod watches;
 
 use std::net::SocketAddr;

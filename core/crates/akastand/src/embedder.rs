@@ -288,21 +288,20 @@ pub async fn shared() -> Result<std::sync::Arc<OnDemand>> {
         .cloned()
 }
 
-/// Indexation de la mémoire de cette base, pour la vie du noyau. Tant que le modèle manque (premier
-/// téléchargement, hors ligne), la recherche reste en plein texte ; nouvel essai toutes les dix minutes.
-pub fn spawn_indexer(db: akastan_core::store::Db) {
-    tokio::spawn(async move {
-        let e = loop {
-            match shared().await {
-                Ok(e) => break e,
-                Err(err) => {
-                    tracing::warn!(erreur = %err, "mémoire : modèle de recherche par le sens indisponible, plein texte seul");
-                    tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-                }
+/// Indexation de la mémoire de cette base, pour la vie du moteur (à lancer dans ses tâches). Tant que le modèle
+/// manque (premier téléchargement, hors ligne), la recherche reste en plein texte ; nouvel essai toutes les dix
+/// minutes.
+pub async fn indexer(db: akastan_core::store::Db) {
+    let e = loop {
+        match shared().await {
+            Ok(e) => break e,
+            Err(err) => {
+                tracing::warn!(erreur = %err, "mémoire : modèle de recherche par le sens indisponible, plein texte seul");
+                tokio::time::sleep(std::time::Duration::from_secs(600)).await;
             }
-        };
-        akastan_core::blocks::search::run_indexer(db, e).await;
-    });
+        }
+    };
+    akastan_core::blocks::search::run_indexer(db, e).await;
 }
 
 #[cfg(test)]

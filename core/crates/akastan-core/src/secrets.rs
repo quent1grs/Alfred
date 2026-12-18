@@ -135,6 +135,11 @@ pub fn mcp_key(server: &str, var: &str) -> String {
 pub trait Backend: Send + Sync {
     fn load(&self) -> Result<Option<Zeroizing<String>>>;
     fn save(&self, blob: &str) -> Result<()>;
+    /// Verrou exclusif entre processus (noyau, commandes `akastand banque-…`), tenu pendant une relecture et sa
+    /// réécriture ; relâché quand la valeur rendue est détruite. Aucun par défaut.
+    fn lock(&self) -> Result<Option<std::fs::File>> {
+        Ok(None)
+    }
 }
 
 /// Le trousseau du système ; une entrée par profil (`vault` pour le profil principal, `vault:<profil>` sinon).
@@ -241,6 +246,11 @@ impl Backend for FileVault {
         let plain = cipher.decrypt(&nonce, &raw[12..]).map_err(|_| Error::Secret("coffre illisible : mauvaise clé".into()))?;
         Ok(Some(Zeroizing::new(String::from_utf8(plain).map_err(|_| Error::Secret("coffre illisible".into()))?)))
     }
+    fn lock(&self) -> Result<Option<std::fs::File>> {
+        let f = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(self.path.with_file_name("vault.lock"))?;
+        f.lock()?;
+        Ok(Some(f))
+    }
     fn save(&self, blob: &str) -> Result<()> {
         use chacha20poly1305::aead::{Aead, KeyInit};
         let cipher = chacha20poly1305::ChaCha20Poly1305::new_from_slice(self.key.as_ref()).map_err(|_| Error::Secret("clé du coffre".into()))?;
@@ -268,7 +278,28 @@ impl Backend for InMemory {
     }
 }
 
-/// Le coffre : chargé une fois, gardé en mémoire, réécrit à chaque modification.
+/// Coffres ouverts par ce processus, un par emplacement (fichier ou entrée du trousseau) : deux parties du noyau
+/// (moteur, recopie des réglages du serveur, SMS…) partagent le même, au lieu de s'écraser l'une l'autre.
+static OPEN: std::sync::LazyLock<Mutex<std::collections::HashMap<String, Vault>>> = std::sync::LazyLock::new(Default::default);
+
+/// Le coffre de l'emplacement `key`, ouvert une fois par processus.
+fn shared(key: String, open: impl FnOnce() -> Result<Vault>) -> Result<Vault> {
+    let mut m = OPEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = m.get(&key) {
+        return Ok(v.clone());
+    }
+    let v = open()?;
+    m.insert(key, v.clone());
+    Ok(v)
+}
+
+fn parse(blob: &str) -> Result<BTreeMap<String, Secret>> {
+    let map: BTreeMap<String, String> = serde_json::from_str(blob).map_err(|_| Error::Secret("coffre illisible".into()))?;
+    Ok(map.into_iter().map(|(k, v)| (k, Secret(v))).collect())
+}
+
+/// Le coffre : chargé une fois, gardé en mémoire. Chaque modification relit le coffre sous verrou, y applique le
+/// changement et le réécrit : un autre écrivain (autre processus) n'est jamais écrasé.
 #[derive(Clone)]
 pub struct Vault {
     backend: Arc<dyn Backend>,
@@ -283,12 +314,10 @@ impl fmt::Debug for Vault {
 
 impl Vault {
     pub fn open(backend: Arc<dyn Backend>) -> Result<Self> {
-        let mut items = BTreeMap::new();
-        if let Some(blob) = backend.load()? {
-            let map: BTreeMap<String, String> =
-                serde_json::from_str(&blob).map_err(|_| Error::Secret("coffre illisible".into()))?;
-            items = map.into_iter().map(|(k, v)| (k, Secret(v))).collect();
-        }
+        let items = match backend.load()? {
+            Some(blob) => parse(&blob)?,
+            None => BTreeMap::new(),
+        };
         Ok(Self { backend, items: Arc::new(Mutex::new(items)) })
     }
 
@@ -308,9 +337,15 @@ impl Vault {
             _ => cfg!(any(target_os = "macos", target_os = "linux")),
         };
         if !file {
-            return Self::open(Arc::new(Keyring::for_profile(profile)));
+            let k = Keyring::for_profile(profile);
+            return shared(format!("trousseau:{}", k.account), || Self::open(Arc::new(k)));
         }
-        let fv = FileVault::open(layout.profile_dir(profile).join("vault.bin"))?;
+        let path = layout.profile_dir(profile).join("vault.bin");
+        shared(format!("fichier:{}", path.display()), || Self::open_file(path, profile))
+    }
+
+    fn open_file(path: std::path::PathBuf, profile: &str) -> Result<Self> {
+        let fv = FileVault::open(path)?;
         if cfg!(target_os = "macos") && fv.load()?.is_none() {
             match Keyring::for_profile(profile).load() {
                 Ok(Some(blob)) => {
@@ -346,16 +381,28 @@ impl Vault {
         if value.contains(['\n', '\r']) {
             return Err(Error::InvalidParams("secret sur une seule ligne".into()));
         }
-        let mut items = self.items.lock().unwrap();
-        let previous = if value.is_empty() { items.remove(name) } else { items.insert(name.into(), Secret::new(value)) };
-        if let Err(e) = self.persist(&items) {
-            // on revient à l'état précédent : mémoire et trousseau restent cohérents
-            match previous {
-                Some(p) => items.insert(name.into(), p),
-                None => items.remove(name),
-            };
-            return Err(e);
-        }
+        self.update(|items| {
+            if value.is_empty() {
+                items.remove(name);
+            } else {
+                items.insert(name.into(), Secret::new(value));
+            }
+        })
+    }
+
+    /// Relit le coffre sous verrou, applique `change`, le réécrit, puis prend cet état en mémoire. En cas d'échec,
+    /// la mémoire ne change pas.
+    fn update(&self, change: impl FnOnce(&mut BTreeMap<String, Secret>)) -> Result<()> {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.backend.lock()?;
+        // un autre écrivain a pu changer le coffre depuis la dernière lecture : on part de son état
+        let mut fresh = match self.backend.load()? {
+            Some(blob) => parse(&blob)?,
+            None => BTreeMap::new(),
+        };
+        change(&mut fresh);
+        self.persist(&fresh)?;
+        *items = fresh;
         Ok(())
     }
 
@@ -365,14 +412,7 @@ impl Vault {
 
     /// Supprime tous les secrets dont le nom commence par `prefix` (serveur MCP retiré…).
     pub fn delete_prefix(&self, prefix: &str) -> Result<()> {
-        let mut items = self.items.lock().unwrap();
-        let before = items.clone();
-        items.retain(|k, _| !k.starts_with(prefix));
-        if let Err(e) = self.persist(&items) {
-            *items = before;
-            return Err(e);
-        }
-        Ok(())
+        self.update(|items| items.retain(|k, _| !k.starts_with(prefix)))
     }
 
     /// Clé de 32 octets de la base chiffrée, créée au premier lancement.
@@ -431,6 +471,40 @@ mod tests {
         assert!(FileVault::open(path).is_err(), "coffre sans clé : jamais une nouvelle clé");
         assert!(!dir.join("vault.key").exists());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Deux écrivains sur le même coffre (le noyau et une commande `akastand banque-…`, chacun avec sa copie en
+    /// mémoire), en même temps : aucune clé perdue.
+    #[test]
+    fn concurrent_writers_lose_nothing() {
+        let dir = std::env::temp_dir().join(format!("akastan-vault-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("vault.bin");
+        let a = Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).unwrap();
+        a.set("commune", "0").unwrap();
+        let b = Vault::open(Arc::new(FileVault::open(path.clone()).unwrap())).unwrap();
+        let threads: Vec<_> = [("a", a.clone()), ("b", b.clone())]
+            .into_iter()
+            .map(|(who, v)| std::thread::spawn(move || (0..40).for_each(|i| v.set(&format!("{who}{i}"), "x").unwrap())))
+            .collect();
+        threads.into_iter().for_each(|t| t.join().unwrap());
+        let after = Vault::open(Arc::new(FileVault::open(path).unwrap())).unwrap();
+        assert_eq!(after.names().len(), 81, "{:?}", after.names());
+        // chaque copie voit aussi ce que l'autre a écrit, dès sa propre écriture suivante
+        a.set("fin", "1").unwrap();
+        assert!(a.get("b39").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Un seul coffre par emplacement dans le processus : ce qu'une partie du noyau écrit, l'autre le lit.
+    #[test]
+    fn one_vault_per_place() {
+        let backend = Arc::new(InMemory::default());
+        let key = format!("test:{}", std::process::id());
+        let a = shared(key.clone(), || Vault::open(backend.clone())).unwrap();
+        let b = shared(key, || panic!("jamais rouvert")).unwrap();
+        a.set("cle", "v").unwrap();
+        assert_eq!(b.get("cle").unwrap().expose(), "v");
     }
 
     #[test]
