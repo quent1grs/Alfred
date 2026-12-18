@@ -126,7 +126,9 @@ CREATE TABLE IF NOT EXISTS notes (
     invalidated_at INTEGER,
     superseded_by  TEXT,
     source         TEXT NOT NULL DEFAULT 'voix',
-    quote          TEXT
+    quote          TEXT,
+    embedding      BLOB,
+    embed_model    TEXT
 );
 CREATE TABLE IF NOT EXISTS transcripts (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -143,7 +145,9 @@ CREATE TABLE IF NOT EXISTS episodes (
     started_at INTEGER NOT NULL,
     summary    TEXT NOT NULL,
     -- texte plié pour la recherche plein texte (voir `crate::fold::search_terms`)
-    search_text TEXT
+    search_text TEXT,
+    embedding   BLOB,
+    embed_model TEXT
 );
 CREATE TABLE IF NOT EXISTS reminders (
     id      TEXT PRIMARY KEY,
@@ -244,6 +248,8 @@ fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Resul
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// Vecteurs de la recherche par le sens, en mémoire (voir [`crate::blocks::search`]).
+    vectors: Arc<crate::blocks::search::Vectors>,
 }
 
 impl Db {
@@ -285,6 +291,11 @@ impl Db {
         add_column(&conn, "notes", "quote", "TEXT")?;
         add_column(&conn, "notes", "search_text", "TEXT")?;
         add_column(&conn, "episodes", "search_text", "TEXT")?;
+        // vecteurs de la recherche par le sens (f32 little-endian normalisés) et modèle qui les a calculés
+        for table in ["notes", "episodes"] {
+            add_column(&conn, table, "embedding", "BLOB")?;
+            add_column(&conn, table, "embed_model", "TEXT")?;
+        }
         conn.execute("UPDATE notes SET valid_from = created_at WHERE valid_from IS NULL", [])?;
         // index plein texte : déclencheurs écartés le temps de remplir les textes manquants, puis tout est remis
         // d'aplomb (un index qui ne correspond plus à sa table est reconstruit)
@@ -298,7 +309,7 @@ impl Db {
         conn.execute_batch(SEARCH_SCHEMA)?;
         rebuild_fts(&conn, "notes_fts", "notes", notes)?;
         rebuild_fts(&conn, "episodes_fts", "episodes", episodes)?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), vectors: Arc::default() })
     }
 
     /// Exécute `f` avec la connexion, sur un fil bloquant.
@@ -323,6 +334,11 @@ impl Db {
     {
         let mut guard = self.conn.lock().map_err(|_| Error::Store("verrou de la base empoisonné".into()))?;
         f(&mut guard)
+    }
+
+    /// Vecteurs de la recherche par le sens propres à cette base.
+    pub fn vectors(&self) -> Arc<crate::blocks::search::Vectors> {
+        self.vectors.clone()
     }
 
     pub async fn kv_get(&self, key: &str) -> Result<Option<Value>> {

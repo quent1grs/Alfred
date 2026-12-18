@@ -160,6 +160,8 @@ impl Engine {
         std::fs::create_dir_all(layout.profile_dir(profile))?;
         let key = vault.db_key()?;
         let db = Db::open(&layout.db_path(profile), &key)?;
+        // recherche par le sens dans la mémoire : modèle local chargé en fond, vecteurs calculés sans rien bloquer
+        crate::embedder::spawn_indexer(db.clone());
         let tz = settings.tz();
         let http = http_client();
 

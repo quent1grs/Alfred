@@ -111,17 +111,21 @@ impl Journal {
                 tx.commit()?;
                 Ok(())
             })
-            .await
+            .await?;
+        self.db.vectors().wake();
+        Ok(())
     }
 
     /// Efface les transcriptions de plus de 24 h et les résumés de plus de 30 jours. Rend le nombre de
     /// transcriptions effacées.
     pub async fn purge(&self) -> Result<usize> {
+        let v = self.db.vectors();
         self.db
-            .call(|c| {
+            .call(move |c| {
                 let now = now_ms();
                 let n = c.execute("DELETE FROM transcripts WHERE at < ?1", [now - TRANSCRIPT_TTL_MS])?;
                 c.execute("DELETE FROM episodes WHERE started_at < ?1", [now - EPISODE_TTL_MS])?;
+                v.prune(c)?;
                 Ok(n)
             })
             .await
@@ -155,13 +159,20 @@ impl Journal {
     }
     pub fn forget_episode_now(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
-        self.db.blocking(move |c| Ok(c.execute("DELETE FROM episodes WHERE id = ?1", [&id])? == 1))
+        let v = self.db.vectors();
+        self.db.blocking(move |c| {
+            let n = c.execute("DELETE FROM episodes WHERE id = ?1", [&id])?;
+            v.prune(c)?;
+            Ok(n == 1)
+        })
     }
     /// Efface tout l'historique des conversations (résumés et transcriptions en attente).
     pub fn clear_now(&self) -> Result<()> {
-        self.db.blocking(|c| {
+        let v = self.db.vectors();
+        self.db.blocking(move |c| {
             c.execute("DELETE FROM episodes", [])?;
             c.execute("DELETE FROM transcripts", [])?;
+            v.prune(c)?;
             Ok(())
         })
     }

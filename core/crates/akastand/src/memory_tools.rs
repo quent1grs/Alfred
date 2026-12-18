@@ -71,7 +71,7 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
                     let fiches = people::forget(&db, &w).await?;
                     // notes actives et closes (historique), effacées pour de bon, index plein texte compris
                     let notes_n = notes.forget_about(&w).await?;
-                    let needle = w.clone();
+                    let (needle, vectors) = (w.clone(), db.vectors());
                     let (episodes, rules) = db
                         .call(move |c| {
                             let tx = c.transaction()?;
@@ -79,6 +79,8 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
                             let r = delete_matching(&tx, "triage_rules", "rowid", "text", &needle)?;
                             delete_matching(&tx, "transcripts", "rowid", "text", &needle)?;
                             tx.commit()?;
+                            // vecteurs des résumés effacés retirés de la mémoire vive aussitôt
+                            vectors.prune(c)?;
                             Ok((e, r))
                         })
                         .await?;
@@ -157,5 +159,34 @@ mod tests {
         notes.add("Visite chez andre le 3 mars").await.unwrap();
         let r = (spec.handler)(json!({"qui": "ANDRÉ", "citation": "oublie tout sur André"})).await.unwrap();
         assert_eq!(r["efface"], 1);
+    }
+
+    /// Le cache des vecteurs suit l'oubli : notes et résumés effacés quittent la mémoire vive aussitôt.
+    #[tokio::test]
+    async fn forgetting_empties_the_vector_cache() {
+        use akastan_core::blocks::search::{Embedder, Kind, index_pending};
+        struct Flat;
+        impl Embedder for Flat {
+            fn model(&self) -> &str {
+                "plat"
+            }
+            fn embed(&self, _: &str, _: Kind) -> akastan_core::error::Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn min_cosine(&self) -> f32 {
+                0.5
+            }
+        }
+        let db = Db::memory().unwrap();
+        db.vectors().set_embedder(std::sync::Arc::new(Flat));
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        notes.add("Hélène aime la voile").await.unwrap();
+        notes.add("Monsieur aime le thé").await.unwrap();
+        db.call(|c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary, search_text) VALUES ('e1', 'maison', 0, 'Dîner avec Helene', 'diner avec helene')", [])?)).await.unwrap();
+        index_pending(&db).await.unwrap();
+        assert_eq!(db.vectors().len(), 3);
+        let spec = actions(db.clone(), notes, journal, blocks, memory).into_iter().find(|a| a.name == "memoire.oublier_tout_sur").unwrap();
+        (spec.handler)(json!({"qui": "helene", "citation": "oublie tout sur Hélène"})).await.unwrap();
+        assert_eq!(db.vectors().len(), 1);
     }
 }

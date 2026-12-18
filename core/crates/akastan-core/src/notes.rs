@@ -216,7 +216,17 @@ impl Notes {
 
     /// Ajoute une note avec sa provenance ; avec `replaces`, l'ancienne note est close dans la même transaction.
     pub async fn add_note(&self, n: NewNote) -> Result<(String, bool)> {
-        self.db.call(move |c| add_sync(c, n)).await
+        let v = self.db.vectors();
+        let r = self
+            .db
+            .call(move |c| {
+                let r = add_sync(c, n)?;
+                v.prune(c)?; // l'ancienne note remplacée quitte les recherches actives
+                Ok(r)
+            })
+            .await?;
+        self.db.vectors().wake();
+        Ok(r)
     }
 
     /// Remplace plusieurs notes actives par une seule (consolidation) : la nouvelle est datée d'aujourd'hui
@@ -224,7 +234,9 @@ impl Notes {
     /// plus ancien (`valid_from`) ; les anciennes sont closes (`superseded_by`), jamais effacées.
     pub async fn merge(&self, ids: Vec<String>, text: &str) -> Result<bool> {
         let t = clean(text)?;
-        self.db
+        let v = self.db.vectors();
+        let merged = self
+            .db
             .call(move |c| {
                 let tx = c.transaction()?;
                 let mut oldest: Option<i64> = None;
@@ -243,9 +255,14 @@ impl Notes {
                     tx.execute("UPDATE notes SET invalidated_at = ?1, superseded_by = ?2 WHERE id = ?3", params![now, id, old])?;
                 }
                 tx.commit()?;
+                v.prune(c)?;
                 Ok(true)
             })
-            .await
+            .await?;
+        if merged {
+            self.db.vectors().wake();
+        }
+        Ok(merged)
     }
 
     /// Remplacement évident relevé la nuit : `old` est close au profit de `new`, seulement si `new` est plus
@@ -255,6 +272,7 @@ impl Notes {
         if old == new {
             return Ok(false);
         }
+        let v = self.db.vectors();
         self.db
             .call(move |c| {
                 let when = |id: &str| -> Result<Option<(i64, i64)>> {
@@ -265,28 +283,43 @@ impl Notes {
                     return Ok(false);
                 }
                 let now = now_ms();
-                Ok(c.execute("UPDATE notes SET valid_until = ?1, invalidated_at = ?2, superseded_by = ?3 WHERE id = ?4 AND invalidated_at IS NULL", params![n.0, now, new, old])? == 1)
+                let done = c.execute("UPDATE notes SET valid_until = ?1, invalidated_at = ?2, superseded_by = ?3 WHERE id = ?4 AND invalidated_at IS NULL", params![n.0, now, new, old])? == 1;
+                v.prune(c)?;
+                Ok(done)
             })
             .await
     }
 
     /// Clôt les faits temporaires dépassés (ils restent dans l'historique).
     pub async fn drop_expired(&self) -> Result<usize> {
+        let v = self.db.vectors();
         self.db
-            .call(|c| Ok(c.execute("UPDATE notes SET invalidated_at = ?1 WHERE invalidated_at IS NULL AND valid_until IS NOT NULL AND valid_until < ?1", [now_ms()])?))
+            .call(move |c| {
+                let n = c.execute("UPDATE notes SET invalidated_at = ?1 WHERE invalidated_at IS NULL AND valid_until IS NOT NULL AND valid_until < ?1", [now_ms()])?;
+                v.prune(c)?;
+                Ok(n)
+            })
             .await
     }
 
     /// Efface définitivement une note et les versions qu'elle a remplacées.
     pub async fn forget(&self, id: &str) -> Result<bool> {
         let id = id.trim().to_string();
-        self.db.call(move |c| Ok(delete_lineage(c, &[id], false)? > 0)).await
+        let v = self.db.vectors();
+        self.db
+            .call(move |c| {
+                let n = delete_lineage(c, &[id], false)?;
+                v.prune(c)?;
+                Ok(n > 0)
+            })
+            .await
     }
 
     /// « Oublie tout sur X » : efface définitivement toute note (active ou close) dont le texte ou la citation
     /// mentionne `needle` (sans tenir compte de la casse ni des accents), avec ses versions remplacées. Rend le nombre de notes effacées.
     pub async fn forget_about(&self, needle: &str) -> Result<usize> {
         let w = crate::fold::fold(needle);
+        let v = self.db.vectors();
         self.db
             .call(move |c| {
                 let ids: Vec<String> = history_sync(c)?
@@ -294,7 +327,9 @@ impl Notes {
                     .filter(|n| crate::fold::fold(&n.text).contains(&w) || n.quote.as_deref().is_some_and(|q| crate::fold::fold(q).contains(&w)))
                     .map(|n| n.id)
                     .collect();
-                delete_lineage(c, &ids, true)
+                let n = delete_lineage(c, &ids, true)?;
+                v.prune(c)?;
+                Ok(n)
             })
             .await
     }
@@ -315,10 +350,20 @@ impl Notes {
     }
     pub fn forget_now(&self, id: &str) -> Result<bool> {
         let id = id.to_string();
-        self.db.blocking(move |c| Ok(delete_lineage(c, &[id], false)? > 0))
+        let v = self.db.vectors();
+        self.db.blocking(move |c| {
+            let n = delete_lineage(c, &[id], false)?;
+            v.prune(c)?;
+            Ok(n > 0)
+        })
     }
     pub fn clear_now(&self) -> Result<usize> {
-        self.db.blocking(|c| Ok(c.execute("DELETE FROM notes", [])?))
+        let v = self.db.vectors();
+        self.db.blocking(move |c| {
+            let n = c.execute("DELETE FROM notes", [])?;
+            v.prune(c)?;
+            Ok(n)
+        })
     }
 
     /// Bloc pour le cerveau : une note active par ligne, avec son identifiant (pour l'oublier) et sa date.
