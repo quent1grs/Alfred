@@ -54,10 +54,8 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
                         return Ok(json!({"ok": false, "erreur": "qui ?"}));
                     }
                     let fiches = people::forget(&db, &w).await?;
-                    let mut notes_n = 0;
-                    for n in notes.list().await?.into_iter().filter(|n| n.text.to_lowercase().contains(&w)) {
-                        notes_n += notes.forget(&n.id).await? as usize;
-                    }
+                    // notes actives et closes (historique), effacées pour de bon, index plein texte compris
+                    let notes_n = notes.forget_about(&w).await?;
                     let like = format!("%{w}%");
                     let (episodes, rules) = db
                         .call(move |c| {
@@ -84,4 +82,27 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
         .quoted()
         .summary(|p| format!("Oublier tout sur {}", p["qui"].as_str().unwrap_or_default())),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akastan_core::memory::Cooldowns;
+    use akastan_core::notes::NewNote;
+
+    /// « Oublie tout sur Claire » : notes actives et closes effacées pour de bon, index plein texte compris.
+    #[tokio::test]
+    async fn forget_everything_about_someone_includes_history() {
+        let db = Db::memory().unwrap();
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        let (old, _) = notes.add("Claire vit à Lille").await.unwrap();
+        notes.add_note(NewNote { replaces: Some(old), ..NewNote::new("Claire vit à Nantes") }).await.unwrap();
+        notes.add("Monsieur aime le thé").await.unwrap();
+        let spec = actions(db.clone(), notes.clone(), journal, blocks, memory).into_iter().find(|a| a.name == "memoire.oublier_tout_sur").unwrap();
+        let r = (spec.handler)(json!({"qui": "Claire", "citation": "oublie tout sur Claire"})).await.unwrap();
+        assert_eq!(r["efface"], 2);
+        assert_eq!(notes.list_history().await.unwrap().len(), 1);
+        let left: i64 = db.call(|c| Ok(c.query_row("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH 'lille OR nantes'", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(left, 0);
+    }
 }

@@ -145,59 +145,94 @@ impl Blocks {
     }
 }
 
-/// Recherche dans les archives : notes et résumés des conversations dont le texte contient les mots demandés
-/// (sans accents ni casse), les plus pertinents d'abord.
+/// Requête FTS5 sûre tirée des mots de Monsieur : seuls les mots (lettres et chiffres, 3 caractères au moins)
+/// sont gardés, chacun entre guillemets et cherché en préfixe (`"mot"*`), reliés par OR. La ponctuation (`C++`,
+/// guillemets, apostrophes) ne peut donc jamais former une syntaxe FTS5 invalide. `None` : aucun mot utilisable.
+fn fts_query(query: &str) -> Option<String> {
+    let words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 3)
+        .map(|w| format!("\"{}\"*", w.to_lowercase().replace('"', "\"\"")))
+        .take(8)
+        .collect();
+    (!words.is_empty()).then(|| words.join(" OR "))
+}
+
+/// Pertinence BM25 (plus grand = mieux), légèrement relevée pour un souvenir récent : +25 % le jour même,
+/// moitié moins après un mois.
+fn score(bm25: f64, at: i64, now: i64) -> f64 {
+    let days = (now - at).max(0) as f64 / 86_400_000.0;
+    -bm25 * (1.0 + 0.25 / (1.0 + days / 30.0))
+}
+
+/// Un résultat de recherche : (pertinence, date, réponse).
+type Hit = (f64, i64, Value);
+
+/// Recherche dans les archives : notes actives et résumés des conversations, les plus pertinents d'abord.
 pub async fn search(db: &Db, query: &str) -> Result<Value> {
-    fn fold(s: &str) -> String {
-        s.to_lowercase()
-            .chars()
-            .map(|c| match c {
-                'à' | 'â' | 'ä' => 'a',
-                'é' | 'è' | 'ê' | 'ë' => 'e',
-                'î' | 'ï' => 'i',
-                'ô' | 'ö' => 'o',
-                'ù' | 'û' | 'ü' => 'u',
-                'ç' => 'c',
-                c => c,
-            })
-            .collect()
-    }
-    let words: Vec<String> = fold(query).split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(String::from).take(8).collect();
-    if words.is_empty() {
+    search_with(db, query, false).await
+}
+
+/// Comme [`search`] ; `history` : les notes closes (expirées, fusionnées, remplacées) remontent aussi, avec leur
+/// statut et leur provenance.
+pub async fn search_with(db: &Db, query: &str, history: bool) -> Result<Value> {
+    let Some(q) = fts_query(query) else {
         return Err(Error::InvalidParams("précisez quelques mots".into()));
-    }
-    let rows: Vec<(String, String, i64)> = db
-        .call(|c| {
-            let mut out = Vec::new();
-            let mut st = c.prepare("SELECT 'note', text, created_at FROM notes")?;
-            out.extend(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()));
-            if let Ok(mut st) = c.prepare("SELECT 'conversation', summary, started_at FROM episodes") {
-                out.extend(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()));
+    };
+    let day = |ms: i64| crate::store::from_ms(ms).format("%d/%m/%Y").to_string();
+    let mut hits: Vec<Hit> = db
+        .call(move |c| {
+            let now = now_ms();
+            let mut out: Vec<Hit> = Vec::new();
+            let mut st = c.prepare(
+                "SELECT n.id, n.text, n.created_at, n.invalidated_at, n.superseded_by, n.source, n.quote, bm25(notes_fts)
+                 FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid
+                 WHERE notes_fts MATCH ?1 AND (?2 OR (n.invalidated_at IS NULL AND (n.valid_until IS NULL OR n.valid_until >= ?3)))
+                 ORDER BY bm25(notes_fts) LIMIT 50",
+            )?;
+            let rows = st.query_map(params![q, history, now], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, Option<i64>>(3)?, r.get::<_, Option<String>>(4)?, r.get::<_, String>(5)?, r.get::<_, Option<String>>(6)?, r.get::<_, f64>(7)?))
+            })?;
+            for row in rows {
+                let (id, text, at, gone, by, source, quote, bm25) = row?;
+                let mut v = json!({"type": "note", "id": id, "texte": text, "date": day(at)});
+                if history {
+                    v["statut"] = json!(if gone.is_some() { "close" } else { "active" });
+                    v["invalidee_le"] = json!(gone.map(day));
+                    v["remplacee_par"] = json!(by);
+                    v["source"] = json!(source);
+                    v["citation"] = json!(quote);
+                }
+                out.push((score(bm25, at, now), at, v));
+            }
+            let mut st = c.prepare(
+                "SELECT e.summary, e.started_at, bm25(episodes_fts)
+                 FROM episodes_fts JOIN episodes e ON e.rowid = episodes_fts.rowid
+                 WHERE episodes_fts MATCH ?1 ORDER BY bm25(episodes_fts) LIMIT 50",
+            )?;
+            for row in st.query_map([&q], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)?)))? {
+                let (summary, at, bm25) = row?;
+                out.push((score(bm25, at, now), at, json!({"type": "conversation", "texte": summary, "date": day(at)})));
             }
             Ok(out)
         })
         .await?;
-    let mut hits: Vec<(usize, &(String, String, i64))> = rows
-        .iter()
-        .map(|r| {
-            let folded = fold(&r.1);
-            (words.iter().filter(|w| folded.contains(w.as_str())).count(), r)
-        })
-        .filter(|(n, _)| *n > 0)
-        .collect();
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.2.cmp(&a.1.2)));
-    Ok(json!(hits.iter().take(15).map(|(_, r)| json!({"type": r.0, "texte": r.1, "date": crate::store::from_ms(r.2).format("%d/%m/%Y").to_string()})).collect::<Vec<_>>()))
+    hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)));
+    Ok(json!(hits.into_iter().take(15).map(|h| h.2).collect::<Vec<_>>()))
 }
 
 /// Action `memoire.chercher` (lecture seule).
 pub fn search_action(db: Db) -> ActionSpec {
     ActionSpec::new(
         "memoire.chercher",
-        "Chercher dans tes archives (toutes tes notes et les résumés des conversations passées) ce que Monsieur t'a dit sur un sujet, une personne, un lieu : quelques mots-clés.",
-        json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}}}),
+        "Chercher dans tes archives (tes notes et les résumés des conversations passées) ce que Monsieur t'a dit sur un sujet, une personne, un lieu : quelques mots-clés. inclure_historique : aussi les notes closes (expirées, fusionnées ou remplacées), avec leur statut, pour savoir ce qui était vrai avant.",
+        json!({"type": "object", "required": ["requete"], "properties": {
+            "requete": {"type": "string"},
+            "inclure_historique": {"type": "boolean", "default": false}
+        }}),
         move |p: Value| {
             let db = db.clone();
-            async move { search(&db, p["requete"].as_str().unwrap_or_default()).await }
+            async move { search_with(&db, p["requete"].as_str().unwrap_or_default(), p["inclure_historique"].as_bool().unwrap_or(false)).await }
         },
     )
     .read_only()
@@ -276,6 +311,48 @@ mod tests {
         assert_eq!(r.as_array().unwrap().len(), 1);
         assert!(r[0]["texte"].as_str().unwrap().contains("Séville"));
         assert!(search(&db, "a").await.is_err());
+    }
+
+    /// Recherche FTS5 : accents et casse ignorés, ponctuation piégeuse sans erreur, classement BM25, historique
+    /// seulement sur demande.
+    #[tokio::test]
+    async fn full_text_search_in_french() {
+        let db = Db::memory().unwrap();
+        let notes = crate::notes::Notes::new(db.clone());
+        let (lyon, _) = notes.add("Monsieur habite à Lyon, quartier de la Croix-Rousse").await.unwrap();
+        notes.add_note(crate::notes::NewNote { replaces: Some(lyon.clone()), quote: Some("j'ai déménagé à Paris".into()), ..crate::notes::NewNote::new("Monsieur habite à Paris depuis décembre") }).await.unwrap();
+        notes.add("Monsieur apprend le C++ avec M. O'Connor").await.unwrap();
+        notes.add("Réunion « budget » : élection du trésorier, puis budget du trésorier").await.unwrap();
+        notes.add("Le trésorier signe le budget").await.unwrap();
+        db.call(|c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary) VALUES ('e1', 'maison', ?1, 'Monsieur a parlé de l''ÉLECTION à la mairie')", [now_ms()])?)).await.unwrap();
+        // accents et casse
+        let r = search(&db, "ELECTION").await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 2);
+        assert!(search(&db, "tresorier").await.unwrap()[0]["texte"].as_str().unwrap().contains("trésorier"));
+        // préfixe
+        assert_eq!(search(&db, "demenag").await.unwrap().as_array().unwrap().len(), 0, "la citation n'est pas indexée");
+        assert_eq!(search(&db, "Croix").await.unwrap().as_array().unwrap().len(), 0, "note close : pas par défaut");
+        assert!(search(&db, "habit").await.unwrap()[0]["texte"].as_str().unwrap().contains("Paris"));
+        // ponctuation piégeuse : jamais d'erreur FTS5
+        for q in ["C++ O'Connor", "\"guillemets\" budget", "budget AND OR NOT (", "NEAR(budget", "budget* -trésorier ^col:x", "l'élection ; DROP TABLE notes; --"] {
+            assert!(search(&db, q).await.is_ok(), "{q}");
+        }
+        assert!(search(&db, "O'Connor").await.unwrap()[0]["texte"].as_str().unwrap().contains("C++"));
+        assert!(search(&db, "C++").await.is_err(), "aucun mot utilisable : demande de précision, pas d'erreur de syntaxe");
+        // BM25 : le budget répété et le trésorier cités deux fois passent devant
+        let r = search(&db, "budget trésorier").await.unwrap();
+        assert!(r[0]["texte"].as_str().unwrap().starts_with("Réunion"), "{r}");
+        // historique sur demande, avec statut et provenance
+        let r = search_with(&db, "Croix-Rousse", true).await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 1);
+        assert_eq!((r[0]["id"].as_str(), r[0]["statut"].as_str(), r[0]["source"].as_str()), (Some(lyon.as_str()), Some("close"), Some("voix")));
+        assert!(r[0]["invalidee_le"].is_string() && r[0]["remplacee_par"].is_string());
+        let r = search_with(&db, "Paris", true).await.unwrap();
+        assert_eq!((r[0]["statut"].as_str(), r[0]["citation"].as_str()), (Some("active"), Some("j'ai déménagé à Paris")));
+        // par l'action, défaut false
+        let act = search_action(db.clone());
+        assert_eq!((act.handler)(json!({"requete": "Croix-Rousse"})).await.unwrap().as_array().unwrap().len(), 0);
+        assert_eq!((act.handler)(json!({"requete": "Croix-Rousse", "inclure_historique": true})).await.unwrap().as_array().unwrap().len(), 1);
     }
 
     /// Rangement réel avec le modèle local (Ollama, qwen3:8b). `cargo test -- --ignored`.
