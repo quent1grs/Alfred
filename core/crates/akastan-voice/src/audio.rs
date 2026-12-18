@@ -516,6 +516,70 @@ mod tests {
 mod echo_tests {
     use super::*;
 
+    /// Diagnostic : le micro pendant repos → conversation → fin de conversation (départ d'Alfred). Trous dans
+    /// le flux (aucun bloc pendant > 60 ms) et débit par fenêtre de 100 ms (1 600 échantillons attendus).
+    /// `cargo test -p akastan-voice -- --ignored --nocapture mic_across_conversation_end`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn mic_across_conversation_end() {
+        let _ = tracing_subscriber::fmt().with_env_filter("info").with_test_writer().try_init();
+        let _sp = Speaker::open(0.5).unwrap();
+        let (_mic, mut rx) = Mic::open().unwrap();
+        let t0 = std::time::Instant::now();
+        let ms = |t: std::time::Instant| t.duration_since(t0).as_millis() as u64;
+        let mut events = Vec::new();
+        let mut blocks: Vec<(u64, usize, bool, u64)> = Vec::new();
+        let mut phase = 0;
+        let route0 = crate::headset::route_generation();
+        loop {
+            let now = std::time::Instant::now();
+            let el = ms(now);
+            if phase == 0 && el >= 2000 {
+                echo_release(false);
+                echo_processing(true);
+                events.push((el, "conversation : VPIO voulu"));
+                phase = 1;
+            }
+            if phase == 1 && el >= 5000 {
+                echo_processing(false);
+                echo_release(true);
+                events.push((el, "fin de conversation"));
+                phase = 2;
+            }
+            if el >= 9000 {
+                break;
+            }
+            if let Ok(Some(b)) = tokio::time::timeout(std::time::Duration::from_millis(10), rx.recv()).await {
+                blocks.push((ms(std::time::Instant::now()), b.len(), vpio::running(), crate::headset::route_generation() - route0));
+            }
+        }
+        for (t, e) in &events {
+            eprintln!("{t:>5} ms  {e}");
+        }
+        let mut last = 0;
+        let mut running = false;
+        for &(t, _, r, g) in &blocks {
+            if r != running {
+                eprintln!("{t:>5} ms  vpio::running = {r}");
+                running = r;
+            }
+            if t.saturating_sub(last) > 60 && last > 0 {
+                eprintln!("{t:>5} ms  TROU de {} ms (routage +{g})", t - last);
+            }
+            last = t;
+        }
+        // l'unité ne revient pas après la fin de la conversation (elle revenait ≈ 2,7 s plus tard)
+        let end = events.iter().find(|(_, e)| e.starts_with("fin")).unwrap().0;
+        let stopped = blocks.iter().find(|(t, _, r, _)| *t > end && !r).map(|b| b.0).unwrap_or(end);
+        assert!(!blocks.iter().any(|(t, _, r, _)| *t > stopped + 50 && *r), "traitement de la voix relancé après le départ d'Alfred");
+        for w in (0..90).map(|i| i * 100) {
+            let n: usize = blocks.iter().filter(|(t, ..)| *t >= w && *t < w + 100).map(|b| b.1).sum();
+            if !(1200..=2000).contains(&n) && w >= 200 {
+                eprintln!("{w:>5} ms  débit {n} échantillons / 100 ms");
+            }
+        }
+    }
+
     /// Unité d'annulation d'écho : démarre, joue et reçoit le micro.
     #[tokio::test]
     #[ignore]

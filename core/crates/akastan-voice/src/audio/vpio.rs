@@ -71,6 +71,28 @@ fn hold_at(now: u64) -> std::time::Duration {
     if now < QUICK_UNTIL.load(Ordering::Relaxed) { QUICK_HOLD } else { HOLD }
 }
 
+/// Dernier besoin du traitement (conversation, Alfred qui parle). Une fois l'unité arrêtée faute de besoin, il est
+/// oublié : le maintien qui repasse de 0,2 s à 3 s à la fin de la fenêtre courte ne doit pas la rallumer (elle
+/// revenait ≈ 2,7 s après le départ d'Alfred, recoupant le micro et rebaissant le son des autres apps, 18/12).
+#[derive(Default)]
+struct Need(Option<std::time::Instant>);
+
+impl Need {
+    fn mark(&mut self) {
+        self.0 = Some(std::time::Instant::now());
+    }
+
+    /// L'unité doit-elle tourner, pour un maintien `hold` ?
+    fn running(&self, hold: std::time::Duration) -> bool {
+        self.0.is_some_and(|t| t.elapsed() < hold)
+    }
+
+    /// Unité arrêtée faute de besoin : seul un nouveau besoin la relancera.
+    fn spent(&mut self) {
+        self.0 = None;
+    }
+}
+
 /// L'écho est réellement retiré : traitement actif depuis au moins une seconde (le temps qu'il s'adapte).
 pub fn cancelling() -> bool {
     let since = SINCE.load(Ordering::Relaxed);
@@ -175,17 +197,17 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
             let _ = ready_tx.send(Ok(()));
             // `Some((unité, traitement de la voix ?))`
             let mut unit: Option<(AudioUnit, bool)> = None;
-            let mut last_need = std::time::Instant::now() - HOLD;
+            let mut need = Need::default();
             // unité de traitement de la voix absente de ce Mac : sortie simple pour de bon
             let mut voice_ok = true;
             let mut retry_at = std::time::Instant::now();
             while !stop.load(Ordering::Relaxed) {
                 if WANT.load(Ordering::Relaxed) {
-                    last_need = std::time::Instant::now();
+                    need.mark();
                 }
                 let now = now_ms();
                 let hold = hold_at(now);
-                let run = last_need.elapsed() < hold;
+                let run = need.running(hold);
                 // juste après une fin de conversation (unité de traitement déjà arrêtée), un son court (reste du son
                 // de départ, accusé) passe par la sortie simple : jamais de nouvelle baisse du son des autres apps
                 let quick = now < QUICK_UNTIL.load(Ordering::Relaxed);
@@ -201,6 +223,9 @@ pub fn spawn(buf: Buffer, stop: std::sync::Arc<AtomicBool>) -> Result<(JoinHandl
                         // des autres apps revient
                         drop(u);
                         tracing::info!(traitement = v, maintien_ms = hold.as_millis() as u64, voulu = WANT.load(Ordering::Relaxed), "sortie de la voix : arrêtée (AudioOutputUnitStop)");
+                    }
+                    if !run {
+                        need.spent();
                     }
                     match wanted {
                         Some(true) => match build(buf.clone()).and_then(|mut u| {
@@ -251,6 +276,21 @@ mod tests {
 
     /// Fin de conversation : maintien court pendant 2 s, puis le maintien habituel ; une nouvelle conversation
     /// l'annule.
+    /// Unité arrêtée après le maintien court : le maintien habituel (plus long) qui revient ne la rallume pas ;
+    /// un nouveau besoin, si.
+    #[test]
+    fn a_stopped_unit_is_not_revived_by_a_longer_hold() {
+        let mut need = Need::default();
+        assert!(!need.running(HOLD), "au repos");
+        need.mark();
+        std::thread::sleep(QUICK_HOLD + std::time::Duration::from_millis(20));
+        assert!(!need.running(QUICK_HOLD), "fin de conversation : arrêt après le maintien court");
+        need.spent();
+        assert!(!need.running(HOLD), "fenêtre courte finie : maintien de 3 s revenu, l'unité reste arrêtée");
+        need.mark();
+        assert!(need.running(HOLD), "Alfred reparle : relancée");
+    }
+
     #[test]
     fn conversation_end_releases_the_unit_quickly() {
         release(true);
