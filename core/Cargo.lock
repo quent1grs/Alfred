@@ -526,6 +526,8 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "tract-onnx",
+ "unicode-normalization",
 ]
 
 [[package]]

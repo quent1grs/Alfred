@@ -571,7 +571,7 @@ impl Engine {
             if chrono::Timelike::hour(&now) >= 3 && done.as_deref() != Some(today.as_str()) {
                 // personnes et contacts clés : relevé des en-têtes et de l'agenda, sans modèle
                 self.refresh_people().await;
-                let busy = self.db.call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM transcripts) + (SELECT count(*) FROM notes)", [], |r| r.get::<_, i64>(0))?)).await.unwrap_or(0);
+                let busy = self.db.call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM transcripts) + (SELECT count(*) FROM notes WHERE invalidated_at IS NULL)", [], |r| r.get::<_, i64>(0))?)).await.unwrap_or(0);
                 {
                     // modèle de la nuit : local par défaut (Ollama lancé seulement s'il y a à faire) ; un fournisseur en
                     // ligne reçoit alors les transcriptions de la journée (choix de Monsieur, signalé dans les réglages)

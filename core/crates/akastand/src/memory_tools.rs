@@ -8,13 +8,27 @@
 
 use akastan_core::actions::ActionSpec;
 use akastan_core::blocks::Blocks;
+use akastan_core::fold::fold;
 use akastan_core::journal::Journal;
 use akastan_core::memory::Memory;
 use akastan_core::notes::Notes;
 use akastan_core::people;
 use akastan_core::store::Db;
-use rusqlite::params;
 use serde_json::{Value, json};
+
+/// Efface les lignes de `table` dont `column` mentionne `needle` (déjà plié), sans tenir compte de la casse ni des
+/// accents (SQLite ne plie que l'ASCII). Rend le nombre de lignes effacées.
+fn delete_matching(tx: &rusqlite::Transaction, table: &str, key: &str, column: &str, needle: &str) -> akastan_core::error::Result<usize> {
+    let ids: Vec<i64> = {
+        let mut st = tx.prepare(&format!("SELECT {key}, {column} FROM {table}"))?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.filter_map(std::result::Result::ok).filter(|(_, t)| fold(t).contains(needle)).map(|(id, _)| id).collect()
+    };
+    for id in &ids {
+        tx.execute(&format!("DELETE FROM {table} WHERE {key} = ?1"), [id])?;
+    }
+    Ok(ids.len())
+}
 
 pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: Memory) -> Vec<ActionSpec> {
     let (db2, notes2, journal2, blocks2, memory2) = (db.clone(), notes.clone(), journal.clone(), blocks.clone(), memory.clone());
@@ -49,27 +63,30 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
                 let (db, notes, blocks) = (db.clone(), notes.clone(), blocks.clone());
                 async move {
                     let who: String = p["qui"].as_str().unwrap_or_default().trim().chars().take(80).collect();
-                    let w = who.to_lowercase();
+                    // casse et accents ignorés partout : « Andre » efface « André », et inversement
+                    let w = fold(&who);
                     if w.chars().count() < 2 {
                         return Ok(json!({"ok": false, "erreur": "qui ?"}));
                     }
                     let fiches = people::forget(&db, &w).await?;
-                    let mut notes_n = 0;
-                    for n in notes.list().await?.into_iter().filter(|n| n.text.to_lowercase().contains(&w)) {
-                        notes_n += notes.forget(&n.id).await? as usize;
-                    }
-                    let like = format!("%{w}%");
+                    // notes actives et closes (historique), effacées pour de bon, index plein texte compris
+                    let notes_n = notes.forget_about(&w).await?;
+                    let (needle, vectors) = (w.clone(), db.vectors());
                     let (episodes, rules) = db
                         .call(move |c| {
-                            let e = c.execute("DELETE FROM episodes WHERE lower(summary) LIKE ?1", params![like])?;
-                            let r = c.execute("DELETE FROM triage_rules WHERE lower(text) LIKE ?1", params![like])?;
-                            c.execute("DELETE FROM transcripts WHERE lower(text) LIKE ?1", params![like])?;
+                            let tx = c.transaction()?;
+                            let e = delete_matching(&tx, "episodes", "rowid", "summary", &needle)?;
+                            let r = delete_matching(&tx, "triage_rules", "rowid", "text", &needle)?;
+                            delete_matching(&tx, "transcripts", "rowid", "text", &needle)?;
+                            tx.commit()?;
+                            // vecteurs des résumés effacés retirés de la mémoire vive aussitôt
+                            vectors.prune(c)?;
                             Ok((e, r))
                         })
                         .await?;
                     let mut lines = 0;
                     for b in blocks.list().await? {
-                        let kept: Vec<&str> = b.content.lines().filter(|l| !l.to_lowercase().contains(&w)).collect();
+                        let kept: Vec<&str> = b.content.lines().filter(|l| !fold(l).contains(&w)).collect();
                         if kept.len() != b.content.lines().count() {
                             lines += b.content.lines().count() - kept.len();
                             blocks.set(&b.name, &kept.join("\n")).await?;
@@ -84,4 +101,92 @@ pub fn actions(db: Db, notes: Notes, journal: Journal, blocks: Blocks, memory: M
         .quoted()
         .summary(|p| format!("Oublier tout sur {}", p["qui"].as_str().unwrap_or_default())),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use akastan_core::memory::Cooldowns;
+    use akastan_core::notes::NewNote;
+
+    /// « Oublie tout sur Claire » : notes actives et closes effacées pour de bon, index plein texte compris.
+    #[tokio::test]
+    async fn forget_everything_about_someone_includes_history() {
+        let db = Db::memory().unwrap();
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        let (old, _) = notes.add("Claire vit à Lille").await.unwrap();
+        notes.add_note(NewNote { replaces: Some(old), ..NewNote::new("Claire vit à Nantes") }).await.unwrap();
+        notes.add("Monsieur aime le thé").await.unwrap();
+        let spec = actions(db.clone(), notes.clone(), journal, blocks, memory).into_iter().find(|a| a.name == "memoire.oublier_tout_sur").unwrap();
+        let r = (spec.handler)(json!({"qui": "Claire", "citation": "oublie tout sur Claire"})).await.unwrap();
+        assert_eq!(r["efface"], 2);
+        assert_eq!(notes.list_history().await.unwrap().len(), 1);
+        let left: i64 = db.call(|c| Ok(c.query_row("SELECT count(*) FROM notes_fts WHERE notes_fts MATCH 'lille OR nantes'", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// Accents et casse ignorés partout : « Andre » efface « André » (fiche, notes, résumés, règles, transcriptions,
+    /// lignes des blocs), et « ANDRÉ » efface « andre ».
+    #[tokio::test]
+    async fn forgetting_ignores_accents() {
+        let db = Db::memory().unwrap();
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        notes.add("André est le parrain de Léa").await.unwrap();
+        notes.add_note(NewNote { quote: Some("mon ami andré".into()), ..NewNote::new("Son ami joue du piano") }).await.unwrap();
+        notes.add("Monsieur aime le thé").await.unwrap();
+        journal.record("c1", "maison", "monsieur", "Appelle ANDRÉ demain").await.unwrap();
+        db.call(|c| {
+            c.execute("INSERT INTO people (address, name, score, updated_at) VALUES ('a@x.fr', 'André Dupont', 3.0, 0), ('b@x.fr', 'Bernard', 3.0, 0)", [])?;
+            c.execute("INSERT INTO episodes (id, channel, started_at, summary, search_text) VALUES ('e1', 'maison', 0, 'Monsieur a dîné avec Andre', 'monsieur a dine avec andre')", [])?;
+            c.execute("INSERT INTO triage_rules (text, created_at) VALUES ('Taire les mails d''André', 0), ('Taire les promotions', 0)", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        blocks.set("proches", "André : ami d'enfance\nClaire : sa sœur").await.unwrap();
+        let spec = actions(db.clone(), notes.clone(), journal, blocks.clone(), memory).into_iter().find(|a| a.name == "memoire.oublier_tout_sur").unwrap();
+        let r = (spec.handler)(json!({"qui": "Andre", "citation": "oublie tout sur Andre"})).await.unwrap();
+        // fiche, deux notes, un résumé, une règle, une ligne de bloc
+        assert_eq!(r["efface"], 6, "{r}");
+        assert_eq!(notes.list_history().await.unwrap().len(), 1);
+        let left: (i64, i64, i64, i64) = db
+            .call(|c| Ok(c.query_row("SELECT (SELECT count(*) FROM people), (SELECT count(*) FROM episodes), (SELECT count(*) FROM triage_rules), (SELECT count(*) FROM transcripts)", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?))
+            .await
+            .unwrap();
+        assert_eq!(left, (1, 0, 1, 0));
+        assert_eq!(blocks.list().await.unwrap().iter().find(|b| b.name == "proches").unwrap().content, "Claire : sa sœur");
+        // et dans l'autre sens
+        notes.add("Visite chez andre le 3 mars").await.unwrap();
+        let r = (spec.handler)(json!({"qui": "ANDRÉ", "citation": "oublie tout sur André"})).await.unwrap();
+        assert_eq!(r["efface"], 1);
+    }
+
+    /// Le cache des vecteurs suit l'oubli : notes et résumés effacés quittent la mémoire vive aussitôt.
+    #[tokio::test]
+    async fn forgetting_empties_the_vector_cache() {
+        use akastan_core::blocks::search::{Embedder, Kind, index_pending};
+        struct Flat;
+        impl Embedder for Flat {
+            fn model(&self) -> &str {
+                "plat"
+            }
+            fn embed(&self, _: &str, _: Kind) -> akastan_core::error::Result<Vec<f32>> {
+                Ok(vec![1.0, 0.0])
+            }
+            fn min_cosine(&self) -> f32 {
+                0.5
+            }
+        }
+        let db = Db::memory().unwrap();
+        db.vectors().set_embedder(std::sync::Arc::new(Flat));
+        let (notes, journal, blocks, memory) = (Notes::new(db.clone()), Journal::new(db.clone()), Blocks::new(db.clone()).await.unwrap(), Memory::new(db.clone(), Cooldowns::default()));
+        notes.add("Hélène aime la voile").await.unwrap();
+        notes.add("Monsieur aime le thé").await.unwrap();
+        db.call(|c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary, search_text) VALUES ('e1', 'maison', 0, 'Dîner avec Helene', 'diner avec helene')", [])?)).await.unwrap();
+        index_pending(&db).await.unwrap();
+        assert_eq!(db.vectors().len(), 3);
+        let spec = actions(db.clone(), notes, journal, blocks, memory).into_iter().find(|a| a.name == "memoire.oublier_tout_sur").unwrap();
+        (spec.handler)(json!({"qui": "helene", "citation": "oublie tout sur Hélène"})).await.unwrap();
+        assert_eq!(db.vectors().len(), 1);
+    }
 }

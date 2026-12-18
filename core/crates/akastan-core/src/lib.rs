@@ -9,6 +9,7 @@ pub mod blocks;
 pub mod domain;
 pub mod error;
 pub mod finance;
+pub mod fold;
 pub mod hud;
 pub mod journal;
 pub mod linger;

@@ -114,11 +114,21 @@ CREATE TABLE IF NOT EXISTS kv (
     value      TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+-- created_at : date d'ingestion ; valid_from : début de validité du fait ; invalidated_at : clôture (expiré, fusionné
+-- ou remplacé par superseded_by). Une note close reste pour l'historique, jamais devant le cerveau.
 CREATE TABLE IF NOT EXISTS notes (
-    id          TEXT PRIMARY KEY,
-    text        TEXT NOT NULL,
-    created_at  INTEGER NOT NULL,
-    valid_until INTEGER
+    id             TEXT PRIMARY KEY,
+    text           TEXT NOT NULL,
+    created_at     INTEGER NOT NULL,
+    valid_until    INTEGER,
+    valid_from     INTEGER,
+    search_text    TEXT,
+    invalidated_at INTEGER,
+    superseded_by  TEXT,
+    source         TEXT NOT NULL DEFAULT 'voix',
+    quote          TEXT,
+    embedding      BLOB,
+    embed_model    TEXT
 );
 CREATE TABLE IF NOT EXISTS transcripts (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -133,7 +143,11 @@ CREATE TABLE IF NOT EXISTS episodes (
     id         TEXT PRIMARY KEY,
     channel    TEXT NOT NULL,
     started_at INTEGER NOT NULL,
-    summary    TEXT NOT NULL
+    summary    TEXT NOT NULL,
+    -- texte plié pour la recherche plein texte (voir `crate::fold::search_terms`)
+    search_text TEXT,
+    embedding   BLOB,
+    embed_model TEXT
 );
 CREATE TABLE IF NOT EXISTS reminders (
     id      TEXT PRIMARY KEY,
@@ -153,6 +167,75 @@ CREATE TABLE IF NOT EXISTS reminders_past (
 CREATE INDEX IF NOT EXISTS reminders_past_due ON reminders_past (due_at);
 "#;
 
+/// Déclencheurs qui tiennent l'index plein texte à jour (recréés à chaque ouverture, après le remplissage de
+/// `search_text`).
+const FTS_TRIGGERS: [&str; 6] = ["notes_fts_ai", "notes_fts_ad", "notes_fts_au", "episodes_fts_ai", "episodes_fts_ad", "episodes_fts_au"];
+
+/// Après les colonnes ajoutées : index des notes actives, et recherche plein texte (FTS5, BM25) des notes et des
+/// résumés sur leur colonne `search_text` (texte plié par [`crate::fold::search_terms`], écrit par Akastan),
+/// tenue à jour par des déclencheurs. `secure-delete` : un mot effacé (droit à l'oubli) quitte aussi l'index
+/// aussitôt, sans attendre une fusion de segments.
+const SEARCH_SCHEMA: &str = r#"
+CREATE INDEX IF NOT EXISTS notes_active ON notes(invalidated_at, valid_until);
+CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5(search_text, content='notes', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes BEGIN
+    INSERT INTO notes_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS notes_fts_au AFTER UPDATE OF search_text ON notes BEGIN
+    INSERT INTO notes_fts(notes_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+    INSERT INTO notes_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(search_text, content='episodes', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS episodes_fts_ai AFTER INSERT ON episodes BEGIN
+    INSERT INTO episodes_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS episodes_fts_ad AFTER DELETE ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS episodes_fts_au AFTER UPDATE OF search_text ON episodes BEGIN
+    INSERT INTO episodes_fts(episodes_fts, rowid, search_text) VALUES ('delete', old.rowid, old.search_text);
+    INSERT INTO episodes_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+INSERT INTO notes_fts(notes_fts, rank) VALUES ('secure-delete', 1);
+INSERT INTO episodes_fts(episodes_fts, rank) VALUES ('secure-delete', 1);
+"#;
+
+/// Remplit `search_text` là où il manque (lignes d'avant la recherche plein texte) ; rend le nombre de lignes.
+fn fill_search_text(conn: &Connection, table: &str, column: &str) -> Result<usize> {
+    let rows: Vec<(i64, String)> = {
+        let mut st = conn.prepare(&format!("SELECT rowid, {column} FROM {table} WHERE search_text IS NULL"))?;
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, text) in &rows {
+        conn.execute(&format!("UPDATE {table} SET search_text = ?1 WHERE rowid = ?2"), params![crate::fold::search_terms(text), id])?;
+    }
+    Ok(rows.len())
+}
+
+/// Index plein texte d'une version précédente (sans `search_text`) : supprimé, il est reconstruit ensuite.
+fn drop_old_fts(conn: &Connection, fts: &str) -> Result<()> {
+    let sql: Option<String> = conn.query_row("SELECT sql FROM sqlite_master WHERE name = ?1", [fts], |r| r.get(0)).optional()?;
+    if sql.is_some_and(|s| !s.contains("search_text")) {
+        conn.execute_batch(&format!("DROP TABLE {fts}"))?;
+    }
+    Ok(())
+}
+
+/// Index plein texte qui ne couvre pas toute sa table (base d'avant la recherche), ou textes tout juste remplis : reconstruit depuis la
+/// table (la colonne `search_text` fait foi).
+fn rebuild_fts(conn: &Connection, fts: &str, table: &str, filled: usize) -> Result<()> {
+    // `_docsize` : une ligne par document indexé (le compte de la table FTS5 lirait la table de contenu)
+    let indexed: i64 = conn.query_row(&format!("SELECT count(*) FROM {fts}_docsize"), [], |r| r.get(0))?;
+    let rows: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+    if filled > 0 || indexed != rows {
+        conn.execute_batch(&format!("INSERT INTO {fts}({fts}) VALUES ('rebuild')"))?;
+    }
+    Ok(())
+}
+
 fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Result<()> {
     let mut st = conn.prepare(&format!("PRAGMA table_info({table})"))?;
     let exists = st.query_map([], |r| r.get::<_, String>(1))?.filter_map(std::result::Result::ok).any(|c| c == column);
@@ -165,6 +248,8 @@ fn add_column(conn: &Connection, table: &str, column: &str, kind: &str) -> Resul
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// Vecteurs de la recherche par le sens, en mémoire (voir [`crate::blocks::search`]).
+    vectors: Arc<crate::blocks::search::Vectors>,
 }
 
 impl Db {
@@ -193,11 +278,38 @@ impl Db {
         if wal {
             conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
         }
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;")?;
+        // recursive_triggers : un `INSERT OR REPLACE` qui remplace une ligne passe aussi par les déclencheurs de
+        // suppression (sinon l'index plein texte garderait l'ancien texte)
+        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON; PRAGMA recursive_triggers = ON;")?;
         conn.execute_batch(SCHEMA)?;
         // colonnes ajoutées après coup (bases créées par une version précédente)
         add_column(&conn, "notes", "valid_until", "INTEGER")?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        add_column(&conn, "notes", "valid_from", "INTEGER")?;
+        add_column(&conn, "notes", "invalidated_at", "INTEGER")?;
+        add_column(&conn, "notes", "superseded_by", "TEXT")?;
+        add_column(&conn, "notes", "source", "TEXT NOT NULL DEFAULT 'voix'")?;
+        add_column(&conn, "notes", "quote", "TEXT")?;
+        add_column(&conn, "notes", "search_text", "TEXT")?;
+        add_column(&conn, "episodes", "search_text", "TEXT")?;
+        // vecteurs de la recherche par le sens (f32 little-endian normalisés) et modèle qui les a calculés
+        for table in ["notes", "episodes"] {
+            add_column(&conn, table, "embedding", "BLOB")?;
+            add_column(&conn, table, "embed_model", "TEXT")?;
+        }
+        conn.execute("UPDATE notes SET valid_from = created_at WHERE valid_from IS NULL", [])?;
+        // index plein texte : déclencheurs écartés le temps de remplir les textes manquants, puis tout est remis
+        // d'aplomb (un index qui ne correspond plus à sa table est reconstruit)
+        for t in FTS_TRIGGERS {
+            conn.execute_batch(&format!("DROP TRIGGER IF EXISTS {t}"))?;
+        }
+        drop_old_fts(&conn, "notes_fts")?;
+        drop_old_fts(&conn, "episodes_fts")?;
+        let notes = fill_search_text(&conn, "notes", "text")?;
+        let episodes = fill_search_text(&conn, "episodes", "summary")?;
+        conn.execute_batch(SEARCH_SCHEMA)?;
+        rebuild_fts(&conn, "notes_fts", "notes", notes)?;
+        rebuild_fts(&conn, "episodes_fts", "episodes", episodes)?;
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), vectors: Arc::default() })
     }
 
     /// Exécute `f` avec la connexion, sur un fil bloquant.
@@ -222,6 +334,11 @@ impl Db {
     {
         let mut guard = self.conn.lock().map_err(|_| Error::Store("verrou de la base empoisonné".into()))?;
         f(&mut guard)
+    }
+
+    /// Vecteurs de la recherche par le sens propres à cette base.
+    pub fn vectors(&self) -> Arc<crate::blocks::search::Vectors> {
+        self.vectors.clone()
     }
 
     pub async fn kv_get(&self, key: &str) -> Result<Option<Value>> {
@@ -275,6 +392,66 @@ mod tests {
         db.kv_set("a", &serde_json::json!({"x": 1})).await.unwrap();
         db.kv_set("a", &serde_json::json!({"x": 2})).await.unwrap();
         assert_eq!(db.kv_get("a").await.unwrap().unwrap()["x"], 2);
+    }
+
+    /// Base d'une version précédente (notes sans les colonnes bi-temporelles, ni index plein texte) : ouverte
+    /// sans perte, colonnes ajoutées, `valid_from` repris de `created_at`, index FTS5 reconstruit.
+    #[test]
+    fn old_database_is_migrated_and_indexed() {
+        let dir = std::env::temp_dir().join(format!("akastan-test-{}", new_id()));
+        let path = dir.join("t.db");
+        let key = [9u8; 32];
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(&format!("PRAGMA key = \"x'{}'\";", hex::encode(key))).unwrap();
+            c.execute_batch(
+                "CREATE TABLE notes (id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at INTEGER NOT NULL);
+                 CREATE TABLE episodes (id TEXT PRIMARY KEY, channel TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL);
+                 INSERT INTO notes VALUES ('a1', 'Monsieur part à Séville en mars', 1000), ('b2', 'Monsieur préfère le thé', 2000);
+                 INSERT INTO episodes VALUES ('e1', 'maison', 3000, 'Monsieur a parlé de son élection au conseil');",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path, &key).unwrap();
+        let c = db.conn.lock().unwrap();
+        let (from, source, gone): (i64, String, Option<i64>) = c.query_row("SELECT valid_from, source, invalidated_at FROM notes WHERE id = 'a1'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!((from, source.as_str(), gone), (1000, "voix", None));
+        let hit: String = c.query_row("SELECT n.id FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH 'seville'", [], |r| r.get(0)).unwrap();
+        assert_eq!(hit, "a1", "index reconstruit, accents ignorés");
+        let ep: i64 = c.query_row("SELECT count(*) FROM episodes_fts WHERE episodes_fts MATCH 'election'", [], |r| r.get(0)).unwrap();
+        assert_eq!(ep, 1);
+        // une seconde ouverture ne reconstruit rien de travers (pas de doublon)
+        drop(c);
+        drop(db);
+        let db = Db::open(&path, &key).unwrap();
+        let n: i64 = db.conn.lock().unwrap().query_row("SELECT count(*) FROM notes_fts_docsize", [], |r| r.get(0)).unwrap();
+        assert_eq!(n, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Base de la version précédente (index FTS5 sur `text`, sans `search_text`) : l'index est remplacé et
+    /// reconstruit sur le texte plié, termes techniques compris.
+    #[test]
+    fn previous_fts_index_is_replaced() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE notes (id TEXT PRIMARY KEY, text TEXT NOT NULL, created_at INTEGER NOT NULL, valid_until INTEGER);
+             CREATE TABLE episodes (id TEXT PRIMARY KEY, channel TEXT NOT NULL, started_at INTEGER NOT NULL, summary TEXT NOT NULL);
+             CREATE VIRTUAL TABLE notes_fts USING fts5(text, content='notes', content_rowid='rowid');
+             CREATE TRIGGER notes_fts_ai AFTER INSERT ON notes BEGIN INSERT INTO notes_fts(rowid, text) VALUES (new.rowid, new.text); END;
+             INSERT INTO notes (id, text, created_at) VALUES ('a', 'Monsieur apprend le C++', 1);",
+        )
+        .unwrap();
+        let db = Db::init(conn, None, false).unwrap();
+        let c = db.conn.lock().unwrap();
+        let sql: String = c.query_row("SELECT sql FROM sqlite_master WHERE name = 'notes_fts'", [], |r| r.get(0)).unwrap();
+        assert!(sql.contains("search_text"));
+        let hit: String = c.query_row("SELECT n.id FROM notes_fts JOIN notes n ON n.rowid = notes_fts.rowid WHERE notes_fts MATCH 'cpp'", [], |r| r.get(0)).unwrap();
+        assert_eq!(hit, "a");
+        c.execute("DELETE FROM notes", []).unwrap();
+        let left: i64 = c.query_row("SELECT count(*) FROM notes_fts_docsize", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "déclencheurs en place");
     }
 
     #[test]

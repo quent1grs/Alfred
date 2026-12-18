@@ -21,6 +21,7 @@ mod call;
 mod code_mode;
 mod corrections;
 mod devices;
+mod embedder;
 mod engine;
 mod fastpath;
 mod learn;

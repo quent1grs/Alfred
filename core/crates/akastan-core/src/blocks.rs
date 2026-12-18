@@ -145,63 +145,9 @@ impl Blocks {
     }
 }
 
-/// Recherche dans les archives : notes et résumés des conversations dont le texte contient les mots demandés
-/// (sans accents ni casse), les plus pertinents d'abord.
-pub async fn search(db: &Db, query: &str) -> Result<Value> {
-    fn fold(s: &str) -> String {
-        s.to_lowercase()
-            .chars()
-            .map(|c| match c {
-                'à' | 'â' | 'ä' => 'a',
-                'é' | 'è' | 'ê' | 'ë' => 'e',
-                'î' | 'ï' => 'i',
-                'ô' | 'ö' => 'o',
-                'ù' | 'û' | 'ü' => 'u',
-                'ç' => 'c',
-                c => c,
-            })
-            .collect()
-    }
-    let words: Vec<String> = fold(query).split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(String::from).take(8).collect();
-    if words.is_empty() {
-        return Err(Error::InvalidParams("précisez quelques mots".into()));
-    }
-    let rows: Vec<(String, String, i64)> = db
-        .call(|c| {
-            let mut out = Vec::new();
-            let mut st = c.prepare("SELECT 'note', text, created_at FROM notes")?;
-            out.extend(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()));
-            if let Ok(mut st) = c.prepare("SELECT 'conversation', summary, started_at FROM episodes") {
-                out.extend(st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?.filter_map(|x| x.ok()));
-            }
-            Ok(out)
-        })
-        .await?;
-    let mut hits: Vec<(usize, &(String, String, i64))> = rows
-        .iter()
-        .map(|r| {
-            let folded = fold(&r.1);
-            (words.iter().filter(|w| folded.contains(w.as_str())).count(), r)
-        })
-        .filter(|(n, _)| *n > 0)
-        .collect();
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.2.cmp(&a.1.2)));
-    Ok(json!(hits.iter().take(15).map(|(_, r)| json!({"type": r.0, "texte": r.1, "date": crate::store::from_ms(r.2).format("%d/%m/%Y").to_string()})).collect::<Vec<_>>()))
-}
+pub mod search;
 
-/// Action `memoire.chercher` (lecture seule).
-pub fn search_action(db: Db) -> ActionSpec {
-    ActionSpec::new(
-        "memoire.chercher",
-        "Chercher dans tes archives (toutes tes notes et les résumés des conversations passées) ce que Monsieur t'a dit sur un sujet, une personne, un lieu : quelques mots-clés.",
-        json!({"type": "object", "required": ["requete"], "properties": {"requete": {"type": "string"}}}),
-        move |p: Value| {
-            let db = db.clone();
-            async move { search(&db, p["requete"].as_str().unwrap_or_default()).await }
-        },
-    )
-    .read_only()
-}
+pub use search::{search, search_action, search_with};
 
 /// Consigne de la réorganisation de la nuit (modèle local).
 pub const REORGANIZE_SYSTEM: &str = "Tu ranges la mémoire de travail d'un majordome numérique à partir de ses notes datées. \
@@ -276,6 +222,77 @@ mod tests {
         assert_eq!(r.as_array().unwrap().len(), 1);
         assert!(r[0]["texte"].as_str().unwrap().contains("Séville"));
         assert!(search(&db, "a").await.is_err());
+    }
+
+    /// Recherche FTS5 : accents et casse ignorés, ponctuation piégeuse sans erreur, classement BM25, historique
+    /// seulement sur demande.
+    #[tokio::test]
+    async fn full_text_search_in_french() {
+        let db = Db::memory().unwrap();
+        let notes = crate::notes::Notes::new(db.clone());
+        let (lyon, _) = notes.add("Monsieur habite à Lyon, quartier de la Croix-Rousse").await.unwrap();
+        notes.add_note(crate::notes::NewNote { replaces: Some(lyon.clone()), quote: Some("j'ai déménagé à Paris".into()), ..crate::notes::NewNote::new("Monsieur habite à Paris depuis décembre") }).await.unwrap();
+        notes.add("Monsieur apprend le C++ avec M. O'Connor").await.unwrap();
+        notes.add("Réunion « budget » : élection du trésorier, puis budget du trésorier").await.unwrap();
+        notes.add("Le trésorier signe le budget").await.unwrap();
+        let summary = "Monsieur a parlé de l'ÉLECTION à la mairie";
+        db.call(move |c| Ok(c.execute("INSERT INTO episodes (id, channel, started_at, summary, search_text) VALUES ('e1', 'maison', ?1, ?2, ?3)", params![now_ms(), summary, crate::fold::search_terms(summary)])?)).await.unwrap();
+        // accents et casse
+        let r = search(&db, "ELECTION").await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 2);
+        assert!(search(&db, "tresorier").await.unwrap()[0]["texte"].as_str().unwrap().contains("trésorier"));
+        // préfixe
+        assert_eq!(search(&db, "demenag").await.unwrap().as_array().unwrap().len(), 0, "la citation n'est pas indexée");
+        assert_eq!(search(&db, "Croix").await.unwrap().as_array().unwrap().len(), 0, "note close : pas par défaut");
+        assert!(search(&db, "habit").await.unwrap()[0]["texte"].as_str().unwrap().contains("Paris"));
+        // ponctuation piégeuse : jamais d'erreur FTS5
+        for q in ["C++ O'Connor", "\"guillemets\" budget", "budget AND OR NOT (", "NEAR(budget", "budget* -trésorier ^col:x", "l'élection ; DROP TABLE notes; --"] {
+            assert!(search(&db, q).await.is_ok(), "{q}");
+        }
+        assert!(search(&db, "O'Connor").await.unwrap()[0]["texte"].as_str().unwrap().contains("C++"));
+        assert!(search(&db, "+ ; « » le la").await.is_err(), "aucun mot utilisable : demande de précision, pas d'erreur de syntaxe");
+        // BM25 : le budget répété et le trésorier cités deux fois passent devant
+        let r = search(&db, "budget trésorier").await.unwrap();
+        assert!(r[0]["texte"].as_str().unwrap().starts_with("Réunion"), "{r}");
+        // historique sur demande, avec statut et provenance
+        let r = search_with(&db, "Croix-Rousse", true).await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 1);
+        assert_eq!((r[0]["id"].as_str(), r[0]["statut"].as_str(), r[0]["source"].as_str()), (Some(lyon.as_str()), Some("close"), Some("voix")));
+        assert!(r[0]["invalidee_le"].is_string() && r[0]["remplacee_par"].is_string());
+        let r = search_with(&db, "Paris", true).await.unwrap();
+        assert_eq!((r[0]["statut"].as_str(), r[0]["citation"].as_str()), (Some("active"), Some("j'ai déménagé à Paris")));
+        // par l'action, défaut false
+        let act = search_action(db.clone());
+        assert_eq!((act.handler)(json!({"requete": "Croix-Rousse"})).await.unwrap().as_array().unwrap().len(), 0);
+        assert_eq!((act.handler)(json!({"requete": "Croix-Rousse", "inclure_historique": true})).await.unwrap().as_array().unwrap().len(), 1);
+    }
+
+    /// Sigles de deux lettres et termes techniques : `IA`, `M5`, `C++`, `C#`, `.NET` se retrouvent ; un sigle court
+    /// n'est pas cherché en préfixe ; les mots vides ne ramènent rien ; chaque note porte son identifiant.
+    #[tokio::test]
+    async fn short_acronyms_and_technical_terms() {
+        let db = Db::memory().unwrap();
+        let notes = crate::notes::Notes::new(db.clone());
+        let (ia, _) = notes.add("Monsieur suit une formation en IA générative").await.unwrap();
+        notes.add("Monsieur a commandé un MacBook Pro M5").await.unwrap();
+        notes.add("Monsieur code en C++ le week-end").await.unwrap();
+        notes.add("Le service RH utilise C# et .NET").await.unwrap();
+        notes.add("Monsieur lit un poème en iambes").await.unwrap();
+        notes.add("Le standard est au +33 4 78 00 00 00 (exemple.net)").await.unwrap();
+        let first = |r: Value| r[0]["texte"].as_str().unwrap_or_default().to_string();
+        let r = search(&db, "IA").await.unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 1, "« IA » ne ramène pas « iambes » : {r}");
+        assert_eq!(r[0]["id"].as_str(), Some(ia.as_str()), "identifiant pour memoire.oublier ou remplace");
+        assert!(first(search(&db, "m5").await.unwrap()).contains("MacBook"));
+        assert!(first(search(&db, "c++").await.unwrap()).contains("week-end"));
+        assert!(first(search(&db, "C#").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, ".net").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, "rh").await.unwrap()).contains("RH"));
+        assert!(first(search(&db, "exemple.net").await.unwrap()).contains("+33"), "un domaine reste un domaine");
+        assert!(first(search(&db, "+33").await.unwrap()).contains("+33"));
+        assert!(search(&db, "le la de").await.is_err(), "mots vides seulement");
+        // le C++ ne se confond pas avec un simple « c »
+        assert_eq!(search(&db, "C++").await.unwrap().as_array().unwrap().len(), 1);
     }
 
     /// Rangement réel avec le modèle local (Ollama, qwen3:8b). `cargo test -- --ignored`.
