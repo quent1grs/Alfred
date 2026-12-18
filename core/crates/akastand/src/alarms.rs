@@ -18,6 +18,32 @@ use serde_json::json;
 use tokio::sync::{Mutex, Notify, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 
+/// Retard au-delà duquel une alarme échue n'a plus de sens (Mac éteint ou en veille à l'heure dite) : elle ne
+/// sonne pas et n'appelle pas, Monsieur en est averti en silence.
+pub const MISSED_AFTER: chrono::Duration = chrono::Duration::minutes(15);
+
+/// Attente la plus longue d'une boucle d'échéances. L'horloge des attentes s'arrête pendant la veille du Mac :
+/// des paliers courts, comparés à l'heure réelle, rattrapent un réveil en moins d'une minute.
+pub const STEP: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Attente jusqu'à `at` (ou `idle` sans échéance), coupée en paliers de [`STEP`] au plus.
+pub fn step_until(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> std::time::Duration {
+    at.map(|t| (t - now).to_std().unwrap_or_default()).unwrap_or(STEP).min(STEP)
+}
+
+/// L'alarme échue à `due` a-t-elle été manquée (plus de [`MISSED_AFTER`] de retard) ?
+pub fn missed(due: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+    now - due > MISSED_AFTER
+}
+
+/// Prochaine occurrence d'une alarme quotidienne, strictement après `after`, à son heure locale (« heure ») dans
+/// `tz` : juste au changement d'heure, sans rattraper les jours où le Mac était éteint. Sans heure enregistrée
+/// (ancienne alarme) : même heure locale que l'échéance précédente.
+pub fn next_daily_alarm(r: &Reminder, tz: chrono_tz::Tz, after: DateTime<Utc>) -> DateTime<Utc> {
+    let hhmm = r.payload["heure"].as_str().map(String::from).unwrap_or_else(|| r.due_at.with_timezone(&tz).format("%H:%M").to_string());
+    akastan_core::scheduler::next_daily(&hhmm, tz, after.max(r.due_at)).unwrap_or(r.due_at + chrono::Duration::days(1))
+}
+
 pub struct Alarms {
     pub reminders: Reminders,
     hud: mpsc::UnboundedSender<HudCommand>,
@@ -103,7 +129,8 @@ impl Alarms {
     pub async fn skip(&self, id: &str) -> Result<Option<DateTime<Utc>>, String> {
         let Some(r) = self.reminders.get(id).await.map_err(|e| e.to_string())? else { return Ok(None) };
         let out = if r.payload["tous_les_jours"].as_bool() == Some(true) {
-            let next = r.due_at + chrono::Duration::days(1);
+            let tz = self.settings.read().await.tz();
+            let next = next_daily_alarm(&r, tz, r.due_at);
             self.reminders.update(&r.id, next, r.payload).await.map_err(|e| e.to_string())?;
             Some(next)
         } else {
@@ -241,6 +268,44 @@ mod tests {
         assert!(Alarms::ringing_surface("07:30", "Réveil", 10).is_some());
     }
 
+    /// Alarme quotidienne de 7 h 30 : reste à 7 h 30 au changement d'heure, dans les deux sens (et non 6 h 30 ou
+    /// 8 h 30 comme avec « + 24 h ») ; après un arrêt de plusieurs jours, la suivante est la prochaine à venir.
+    #[test]
+    fn daily_alarms_keep_their_hour_across_dst() {
+        let paris = chrono_tz::Europe::Paris;
+        let r = |due| Reminder { id: "a".into(), kind: "alarme".into(), topic: "alarme".into(), due_at: due, payload: json!({"heure": "07:30", "tous_les_jours": true}) };
+        let local = |d: DateTime<Utc>| d.with_timezone(&paris).format("%d/%m %H:%M").to_string();
+        // hiver → été : nuit du 28 au 29 mars 2026
+        let sat = paris.with_ymd_and_hms(2026, 3, 28, 7, 30, 0).unwrap().with_timezone(&Utc);
+        assert_eq!(local(next_daily_alarm(&r(sat), paris, sat)), "29/03 07:30");
+        assert_eq!(next_daily_alarm(&r(sat), paris, sat) - sat, chrono::Duration::hours(23));
+        // été → hiver : nuit du 24 au 25 octobre 2026
+        let sat = paris.with_ymd_and_hms(2026, 10, 24, 7, 30, 0).unwrap().with_timezone(&Utc);
+        assert_eq!(local(next_daily_alarm(&r(sat), paris, sat)), "25/10 07:30");
+        assert_eq!(next_daily_alarm(&r(sat), paris, sat) - sat, chrono::Duration::hours(25));
+        // Mac éteint trois jours : pas d'occurrences en retard, la prochaine à venir
+        let back = sat + chrono::Duration::days(3) + chrono::Duration::hours(2);
+        assert_eq!(local(next_daily_alarm(&r(sat), paris, back)), "28/10 07:30");
+        // ancienne alarme sans « heure » : même heure locale
+        let mut old = r(sat);
+        old.payload = json!({"tous_les_jours": true});
+        assert_eq!(local(next_daily_alarm(&old, paris, sat)), "25/10 07:30");
+    }
+
+    /// Plus de 15 min de retard : manquée. Attentes coupées en paliers d'une minute.
+    #[test]
+    fn missed_alarms_and_short_steps() {
+        let due = Utc.with_ymd_and_hms(2026, 12, 18, 6, 30, 0).unwrap();
+        assert!(!missed(due, due + chrono::Duration::minutes(2)));
+        assert!(!missed(due, due + chrono::Duration::minutes(15)));
+        assert!(missed(due, due + chrono::Duration::minutes(16)));
+        assert!(missed(due, due + chrono::Duration::hours(9)));
+        assert_eq!(step_until(Some(due + chrono::Duration::hours(8)), due), STEP);
+        assert_eq!(step_until(Some(due + chrono::Duration::seconds(20)), due), std::time::Duration::from_secs(20));
+        assert_eq!(step_until(Some(due - chrono::Duration::seconds(5)), due), std::time::Duration::ZERO);
+        assert_eq!(step_until(None, due), STEP);
+    }
+
     #[tokio::test]
     async fn active_skip_snooze() {
         let dir = std::env::temp_dir().join(format!("akastan-alarmes-{}", std::process::id()));
@@ -254,7 +319,9 @@ mod tests {
         let id = r.add("alarme", "alarme", due, json!({"heure": "07:30", "tous_les_jours": true})).await.unwrap();
         assert!(a.set_active(&id[..8], false).await.unwrap());
         assert_eq!(r.get(&id).await.unwrap().unwrap().payload["actif"], json!(false));
-        assert_eq!(a.skip(&id).await.unwrap().map(|t| t.timestamp_millis()), Some((due + chrono::Duration::days(1)).timestamp_millis()));
+        let tz = Settings::default().tz();
+        let expected = akastan_core::scheduler::next_daily("07:30", tz, due).unwrap();
+        assert_eq!(a.skip(&id).await.unwrap().map(|t| t.timestamp_millis()), Some(expected.timestamp_millis()));
         a.pause(None).await.unwrap();
         assert!(a.settings.read().await.alarms.silenced(Utc::now()));
         assert!(!Settings::load(&path).unwrap().alarms.enabled, "enregistré");

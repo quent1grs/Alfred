@@ -239,11 +239,15 @@ impl Engine {
     async fn reminder_loop(self: Arc<Self>) {
         loop {
             let next = self.reminders.next_due().await.ok().flatten();
-            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            // paliers d'une minute au plus : un réveil du Mac après une veille est rattrapé tout de suite
+            let wait = crate::alarms::step_until(next, Utc::now());
             // un rappel ajouté (ou retiré) pendant l'attente recale aussitôt l'échéance
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.alarms.changed.notified() => continue,
+            }
+            if next.is_none_or(|t| t > Utc::now()) {
+                continue;
             }
             let (tz, silenced) = {
                 let s = self.settings.read().await;
@@ -255,11 +259,20 @@ impl Engine {
                 if r.kind != "alarme" {
                     continue;
                 }
+                let now = Utc::now();
                 if r.payload["tous_les_jours"].as_bool() == Some(true) {
-                    let _ = self.reminders.add("alarme", "alarme", r.due_at + chrono::Duration::days(1), r.payload.clone()).await;
+                    // même heure locale le jour suivant (changement d'heure compris), jamais dans le passé
+                    let _ = self.reminders.add("alarme", "alarme", crate::alarms::next_daily_alarm(r, tz, now), r.payload.clone()).await;
                 }
                 if silenced || r.payload["actif"].as_bool() == Some(false) {
                     tracing::info!(id = %&r.id[..8], "alarme muette (désactivée ou en pause)");
+                    continue;
+                }
+                if crate::alarms::missed(r.due_at, now) {
+                    // Mac éteint ou en veille à l'heure dite : ni sonnerie ni appel en retard, une ligne silencieuse
+                    let hour = r.due_at.with_timezone(&tz).format("%H h %M");
+                    tracing::info!(id = %&r.id[..8], retard_min = (now - r.due_at).num_minutes(), "alarme manquée, signalée en silence");
+                    let _ = self.pipeline.emit(Alert::new(format!("alarme-manquee:{}", r.id), Level::Passive, "alarme", format!("Alarme de {hour} manquée (Mac éteint ou en veille)"), ""), None).await;
                     continue;
                 }
                 let me = self.clone();
@@ -288,10 +301,13 @@ impl Engine {
     async fn watch_loop(self: Arc<Self>) {
         loop {
             let next = self.watches.next_due().await.ok().flatten();
-            let wait = next.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            let wait = crate::alarms::step_until(next, Utc::now());
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.watch_changed.notified() => continue,
+            }
+            if next.is_none_or(|t| t > Utc::now()) {
+                continue;
             }
             for w in self.watches.due(Utc::now()).await.unwrap_or_default() {
                 self.clone().run_watch(w).await;
@@ -490,7 +506,7 @@ impl Engine {
                 (s.general.briefing_time.clone(), s.tz())
             };
             let at = if time.is_empty() { None } else { next_daily(&time, tz, Utc::now()).ok() };
-            let wait = at.map(|t| (t - Utc::now()).to_std().unwrap_or_default()).unwrap_or(Duration::from_secs(3600)).min(Duration::from_secs(3600));
+            let wait = crate::alarms::step_until(at, Utc::now());
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = self.phone.schedule_changed.notified() => continue,
@@ -498,7 +514,7 @@ impl Engine {
             let Some(at) = at else { continue };
             let now = Utc::now();
             if now < at {
-                continue; // réveil d'attente (au plus une heure) : on recalcule
+                continue; // palier d'attente (une minute au plus) : on recalcule
             }
             if now - at > chrono::Duration::minutes(90) || !self.presence.is_home() {
                 continue; // Mac en veille à l'heure dite, ou Monsieur absent

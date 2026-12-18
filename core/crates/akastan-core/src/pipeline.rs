@@ -73,8 +73,9 @@ pub struct Pipeline {
     vigile: Vigile,
     escalation: Arc<dyn Escalation>,
     presence: Presence,
-    tz: Tz,
-    quiet: (u8, u8),
+    /// Réglages partagés du profil : heures calmes et fuseau lus à chaque alerte (un changement s'applique tout
+    /// de suite, sans recréer le pipeline).
+    settings: Arc<tokio::sync::RwLock<crate::settings::Settings>>,
     /// Réveille le modèle local juste avant que le Vigile ait vraiment à trier (après le tri des doublons).
     wake: Option<Wake>,
     busy: Busy,
@@ -89,8 +90,8 @@ pub struct Pipeline {
 pub type Wake = Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
 
 impl Pipeline {
-    pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, tz: Tz, quiet: (u8, u8)) -> Self {
-        Self { db, memory, vigile, escalation, presence, tz, quiet, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default(), keys: Default::default() }
+    pub fn new(db: Db, memory: Memory, vigile: Vigile, escalation: Arc<dyn Escalation>, presence: Presence, settings: Arc<tokio::sync::RwLock<crate::settings::Settings>>) -> Self {
+        Self { db, memory, vigile, escalation, presence, settings, wake: None, busy: Busy::default(), held: Default::default(), met: Default::default(), keys: Default::default() }
     }
 
     pub fn with_wake(mut self, wake: Wake) -> Self {
@@ -273,7 +274,7 @@ impl Pipeline {
     /// Anti-spam, heures calmes, puis escalade selon la présence.
     pub async fn emit(&self, alert: Alert, now: Option<DateTime<Utc>>) -> Result<Level> {
         let level = self.memory.gate(&alert, now).await?;
-        let level = self.quiet_hours(level, now.unwrap_or_else(Utc::now));
+        let level = self.quiet_hours(level, now.unwrap_or_else(Utc::now)).await;
         if level == Level::Ignore {
             return Ok(level);
         }
@@ -308,9 +309,18 @@ impl Pipeline {
     /// Pendant les heures calmes, un URGENT devient BRIEFING : personne n'est réveillé la nuit pour une alerte
     /// (découvert, mail, veille), qui attend le résumé du matin. Les alarmes et les appels demandés par Monsieur ne
     /// passent pas par ici et sonnent toujours.
-    pub fn quiet_hours(&self, level: Level, now: DateTime<Utc>) -> Level {
-        let (start, end) = self.quiet;
-        let h = now.with_timezone(&self.tz).hour() as u8;
+    pub async fn quiet_hours(&self, level: Level, now: DateTime<Utc>) -> Level {
+        let (start, end, tz) = {
+            let s = self.settings.read().await;
+            (s.general.quiet_start, s.general.quiet_end, s.tz())
+        };
+        Self::quiet_level(level, now, tz, start, end)
+    }
+
+    /// Niveau après les heures calmes `start`–`end` (heures locales dans `tz`, à cheval sur minuit si
+    /// `start > end`).
+    fn quiet_level(level: Level, now: DateTime<Utc>, tz: Tz, start: u8, end: u8) -> Level {
+        let h = now.with_timezone(&tz).hour() as u8;
         let quiet = if start > end { h >= start || h < end } else { h >= start && h < end };
         match level {
             Level::Urgent if quiet => Level::Briefing,
@@ -414,6 +424,15 @@ mod tests {
     }
 
     fn pipeline(home: bool, quiet: (u8, u8)) -> (Pipeline, Arc<Rec>) {
+        let (p, rec, _) = pipeline_with(home, quiet);
+        (p, rec)
+    }
+
+    fn pipeline_with(home: bool, quiet: (u8, u8)) -> (Pipeline, Arc<Rec>, Arc<tokio::sync::RwLock<crate::settings::Settings>>) {
+        let mut s = crate::settings::Settings::default();
+        s.general.timezone = "Europe/Paris".into();
+        (s.general.quiet_start, s.general.quiet_end) = quiet;
+        let settings = Arc::new(tokio::sync::RwLock::new(s));
         let db = Db::memory().unwrap();
         let rec = Arc::new(Rec::default());
         let router = Arc::new(Router::new(Arc::new(Down), None, Default::default()));
@@ -423,10 +442,9 @@ mod tests {
             Vigile::new(router, None),
             rec.clone(),
             Presence::new(home),
-            chrono_tz::Europe::Paris,
-            quiet,
+            settings.clone(),
         );
-        (p, rec)
+        (p, rec, settings)
     }
 
     #[tokio::test]
@@ -488,16 +506,31 @@ mod tests {
         assert!(p.held.lock().unwrap().is_empty());
     }
 
+    /// Heures calmes changées dans les réglages : appliquées dès l'alerte suivante, même pipeline.
+    #[tokio::test]
+    async fn quiet_hours_follow_settings_live() {
+        let (p, _, settings) = pipeline_with(true, (23, 7));
+        let lunch = Utc.with_ymd_and_hms(2026, 11, 26, 12, 30, 0).unwrap(); // 13 h 30 à Paris
+        assert_eq!(p.quiet_hours(Level::Urgent, lunch).await, Level::Urgent);
+        {
+            let mut s = settings.write().await;
+            (s.general.quiet_start, s.general.quiet_end) = (13, 15); // sieste
+        }
+        assert_eq!(p.quiet_hours(Level::Urgent, lunch).await, Level::Briefing);
+        settings.write().await.general.timezone = "America/New_York".into(); // 7 h 30 là-bas
+        assert_eq!(p.quiet_hours(Level::Urgent, lunch).await, Level::Urgent);
+    }
+
     #[tokio::test]
     async fn quiet_hours_and_fallback() {
         let (p, _) = pipeline(true, (23, 7));
         let night = Utc.with_ymd_and_hms(2026, 11, 26, 23, 30, 0).unwrap(); // 0 h 30 à Paris
-        assert_eq!(p.quiet_hours(Level::Briefing, night), Level::Briefing);
-        assert_eq!(p.quiet_hours(Level::Urgent, night), Level::Briefing); // jamais réveillé par une alerte
+        assert_eq!(p.quiet_hours(Level::Briefing, night).await, Level::Briefing);
+        assert_eq!(p.quiet_hours(Level::Urgent, night).await, Level::Briefing); // jamais réveillé par une alerte
         let noon_call = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
-        assert_eq!(p.quiet_hours(Level::Urgent, noon_call), Level::Urgent);
+        assert_eq!(p.quiet_hours(Level::Urgent, noon_call).await, Level::Urgent);
         let noon = Utc.with_ymd_and_hms(2026, 11, 26, 11, 0, 0).unwrap();
-        assert_eq!(p.quiet_hours(Level::Briefing, noon), Level::Briefing);
+        assert_eq!(p.quiet_hours(Level::Briefing, noon).await, Level::Briefing);
         // Vigile hors ligne : PASSIF, jamais de dérangement
         let out = p.ingest(vec![Event::new("gmail", "mail", "x", "Bonjour")]).await.unwrap();
         assert_eq!(out[0].level, Level::Passive);

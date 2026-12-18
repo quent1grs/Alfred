@@ -213,12 +213,17 @@ pub async fn google_access(client: &Client, tokens: &GoogleTokens) -> Result<(St
     if !client.client_secret.is_empty() {
         form.push(("client_secret", client.client_secret.as_str()));
     }
-    let r = http().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| e.to_string())?;
-    let ok = r.status().is_success();
-    let v: Value = r.json().await.map_err(|e| e.to_string())?;
-    if !ok {
-        // « invalid_grant » : accès retiré par Monsieur chez Google, ou application restée en mode « Test »
-        return Err(format!("accès Gmail refusé ({}) : reliez Gmail de nouveau", v["error"].as_str().unwrap_or("refus")));
+    let r = http().post("https://oauth2.googleapis.com/token").form(&form).send().await.map_err(|e| format!("Google injoignable : {e}"))?;
+    let status = r.status();
+    let v: Value = r.json().await.unwrap_or_default();
+    if !status.is_success() {
+        let error = v["error"].as_str().unwrap_or_default();
+        // « invalid_grant » : accès retiré par Monsieur chez Google, ou application restée en mode « Test » ; une
+        // panne de Google (5xx, réponse illisible) reste passagère
+        if matches!(error, "invalid_grant" | "unauthorized_client" | "invalid_client") {
+            return Err(format!("accès Gmail refusé ({error}) : {}", akastan_connectors::google::RELINK));
+        }
+        return Err(format!("Google indisponible (HTTP {status})"));
     }
     let access = v["access_token"].as_str().ok_or("jeton absent")?.to_string();
     let next = GoogleTokens { access_token: access.clone(), expires_at: chrono::Utc::now().timestamp() + v["expires_in"].as_i64().unwrap_or(3600) - 60, ..tokens.clone() };

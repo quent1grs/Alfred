@@ -11,7 +11,16 @@ use serde_json::Value;
 use crate::calendar::CalEvent;
 use crate::{Error, Result};
 
-/// Jeton d'accès Google valable (renouvelé au besoin par celui qui l'implémente).
+/// Fin des messages d'un accès Google retiré (à relier par Monsieur) ; toute autre erreur de jeton est passagère.
+pub const RELINK: &str = "reliez Gmail de nouveau";
+
+/// L'erreur de jeton dit-elle que l'accès est retiré (et non une panne passagère, réseau ou serveur) ?
+pub fn token_revoked(err: &str) -> bool {
+    err.contains(RELINK) || err.contains("compte Google non relié") || err.contains("connexion Google non réglée")
+}
+
+/// Jeton d'accès Google valable (renouvelé au besoin par celui qui l'implémente). Erreur d'accès retiré : voir
+/// [`token_revoked`].
 pub trait AccessToken: Send + Sync {
     fn token(&self) -> Pin<Box<dyn Future<Output = std::result::Result<String, String>> + Send + '_>>;
 }

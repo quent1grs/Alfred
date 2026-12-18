@@ -112,6 +112,36 @@ fn documents_subdir(folder: &str) -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
+/// Surveillance de la boîte en temps réel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WatchState {
+    #[default]
+    Starting,
+    /// Connectée, en attente des nouveaux mails.
+    Watching,
+    /// Erreur passagère (réseau, délai, serveur) : nouvel essai prévu.
+    Retrying,
+    /// Identifiants ou accès refusés : arrêtée jusqu'à ce que Monsieur relie Gmail.
+    Denied,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WatchHealth {
+    pub state: WatchState,
+    /// Depuis quand (ms depuis l'époque Unix).
+    pub since_ms: i64,
+    /// Durée de la dernière connexion réussie (ouverture, sélection, premier relevé).
+    pub latency_ms: Option<u32>,
+    /// Essais ratés d'affilée.
+    pub failures: u32,
+    pub error: String,
+}
+
+/// Délai avant le nouvel essai n° `failures` (1, 2…) : 5 s, doublé à chaque échec, 10 min au plus.
+pub fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs(5u64.saturating_mul(1u64 << failures.saturating_sub(1).min(16))).min(Duration::from_secs(600))
+}
+
 /// Comment Gmail est ouvert : mot de passe d'application, ou jeton du compte Google relié.
 pub enum Auth {
     Password(Secret),
@@ -126,6 +156,8 @@ pub struct Gmail {
     unread: Mutex<Vec<Mail>>,
     /// Boucles ouvertes (mails envoyés restés sans réponse), recalculées toutes les 6 h au plus.
     loops: Mutex<(Option<std::time::Instant>, Vec<Value>)>,
+    /// État de la surveillance en temps réel (IDLE), pour Alfred Medic.
+    health: std::sync::Mutex<WatchHealth>,
     /// Une seule session de commande à la fois (l'IDLE a sa propre connexion).
     lock: Mutex<()>,
 }
@@ -143,6 +175,7 @@ impl Gmail {
             folders: Mutex::new(Vec::new()),
             unread: Mutex::new(Vec::new()),
             loops: Mutex::new((None, Vec::new())),
+            health: Default::default(),
             lock: Mutex::new(()),
         })
     }
@@ -151,7 +184,11 @@ impl Gmail {
         let mut c = Imap::connect(HOST, 993).await?;
         match &self.auth {
             Auth::Password(p) => c.login(&self.address, p.expose()).await?,
-            Auth::Google(t) => c.login_xoauth2(&self.address, &t.token().await.map_err(Error::Denied)?).await?,
+            Auth::Google(t) => {
+                // accès retiré : refus ; Google injoignable ou en panne : erreur passagère (nouvel essai)
+                let token = t.token().await.map_err(|e| if crate::google::token_revoked(&e) { Error::Denied(e) } else { Error::Remote(e) })?;
+                c.login_xoauth2(&self.address, &token).await?
+            }
         }
         let mut f = self.folders.lock().await;
         if f.is_empty() {
@@ -301,14 +338,38 @@ impl Gmail {
     }
 
     /// Connexion IDLE persistante : envoie les nouveaux mails au pipeline dès leur arrivée.
+    /// Adresse de la boîte.
+    pub fn address(&self) -> &str {
+        &self.address
+    }
+
+    /// État de la surveillance en temps réel.
+    pub fn watch_health(&self) -> WatchHealth {
+        self.health.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn set_health(&self, f: impl FnOnce(&mut WatchHealth)) {
+        let mut h = self.health.lock().unwrap_or_else(|e| e.into_inner());
+        let before = h.state;
+        f(&mut h);
+        if h.state != before {
+            h.since_ms = Utc::now().timestamp_millis();
+        }
+    }
+
+    /// Surveillance en temps réel (IDLE). Une erreur passagère (réseau, TLS, délai, serveur indisponible) relance
+    /// la connexion après une attente qui double à chaque échec (10 min au plus) ; seul un vrai refus d'accès
+    /// l'arrête.
     pub async fn watch(self: Arc<Self>, tx: mpsc::Sender<Vec<Event>>) {
-        let mut backoff = Duration::from_secs(5);
         loop {
             let r: Result<()> = async {
+                let t0 = std::time::Instant::now();
                 let mut c = self.open().await?;
                 c.command("SELECT INBOX").await?;
                 tx.send(self.poll().await?).await.ok();
-                backoff = Duration::from_secs(5);
+                self.set_health(|h| {
+                    *h = WatchHealth { state: WatchState::Watching, since_ms: h.since_ms, latency_ms: Some(t0.elapsed().as_millis() as u32), failures: 0, error: String::new() };
+                });
                 loop {
                     if c.idle(Duration::from_secs(25 * 60)).await? {
                         tx.send(self.poll().await?).await.ok();
@@ -318,18 +379,28 @@ impl Gmail {
                 }
             }
             .await;
-            if let Err(e) = r {
-                if matches!(e, Error::Denied(_)) {
-                    tracing::warn!("Gmail : identifiants refusés, surveillance arrêtée");
-                    return;
-                }
-                tracing::info!(erreur = %e, "Gmail : reconnexion");
+            let Err(e) = r else { continue };
+            if matches!(e, Error::Denied(_)) {
+                tracing::warn!(erreur = %e, "Gmail : accès refusé, surveillance arrêtée");
+                self.set_health(|h| {
+                    h.state = WatchState::Denied;
+                    h.error = e.to_string();
+                });
+                return;
             }
             if tx.is_closed() {
                 return;
             }
-            tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_secs(600));
+            let mut failures = 0;
+            self.set_health(|h| {
+                h.state = WatchState::Retrying;
+                h.failures += 1;
+                h.error = e.to_string().chars().take(200).collect();
+                failures = h.failures;
+            });
+            let wait = retry_delay(failures);
+            tracing::info!(erreur = %e, essai = failures, attente_s = wait.as_secs(), "Gmail : reconnexion");
+            tokio::time::sleep(wait).await;
         }
     }
 
@@ -545,6 +616,24 @@ mod tests {
         assert_eq!(m.date.map(|d| d.to_rfc3339()), Some("2026-12-15T08:30:00+00:00".into()));
         assert!(m.bulk);
         assert!(m.snippet.is_empty() && m.attachments.is_empty());
+    }
+
+    /// Attente avant un nouvel essai : doublée à chaque échec, plafonnée à 10 min.
+    #[test]
+    fn reconnection_backs_off_and_caps() {
+        let s: Vec<u64> = (1..=10).map(|n| retry_delay(n).as_secs()).collect();
+        assert_eq!(s, vec![5, 10, 20, 40, 80, 160, 320, 600, 600, 600]);
+        assert_eq!(retry_delay(u32::MAX).as_secs(), 600);
+        assert_eq!(retry_delay(0).as_secs(), 5);
+    }
+
+    /// Jeton Google : accès retiré (à relier) contre panne passagère.
+    #[test]
+    fn token_errors_tell_revocation_from_outage() {
+        assert!(crate::google::token_revoked(&format!("accès Gmail refusé (invalid_grant) : {}", crate::google::RELINK)));
+        assert!(crate::google::token_revoked("compte Google non relié"));
+        assert!(!crate::google::token_revoked("Google indisponible (HTTP 503 Service Unavailable)"));
+        assert!(!crate::google::token_revoked("Google injoignable : error sending request"));
     }
 
     #[test]

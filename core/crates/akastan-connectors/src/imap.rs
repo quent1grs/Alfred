@@ -42,6 +42,26 @@ pub fn quote(s: &str) -> Result<String> {
     Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
+/// Réponse étiquetée à une connexion (`NO …`) : vrai refus des identifiants ? Les codes passagers (serveur
+/// indisponible, limite de connexions, autre session en cours) ne le sont pas ; un `NO` sans code ou avec
+/// `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED`, `EXPIRED`… l'est. Une erreur de transport n'a pas de `NO`.
+pub fn auth_refused(tagged: &str) -> bool {
+    const PASSING: [&str; 4] = ["[UNAVAILABLE]", "[SERVERBUG]", "[LIMIT]", "[INUSE]"];
+    match tagged.trim_start().strip_prefix("NO") {
+        Some(rest) => !PASSING.iter().any(|c| rest.trim_start().to_ascii_uppercase().starts_with(c)),
+        None => false,
+    }
+}
+
+/// Issue d'une connexion : seul un vrai refus devient [`Error::Denied`] (la surveillance s'arrête) ; réseau,
+/// délai dépassé, TLS ou serveur indisponible restent des erreurs passagères (nouvel essai).
+fn login_result(r: Result<()>, refused: &str) -> Result<()> {
+    match r {
+        Err(Error::Imap(t)) if auth_refused(&t) => Err(Error::Denied(refused.into())),
+        other => other,
+    }
+}
+
 /// Ligne de commande complète, toujours une seule ligne : refusée si la commande contient elle-même une fin de
 /// ligne ou un octet nul (seconde barrière derrière [`quote`]).
 fn command_line(tag: &str, cmd: &str) -> Result<String> {
@@ -138,7 +158,7 @@ impl Imap {
         let tag = self.next_tag();
         let cmd = format!("{tag} LOGIN {} {}\r\n", quote(user)?, quote(password)?);
         self.send(cmd.as_bytes()).await?;
-        self.collect(&tag).await.map(|_| ()).map_err(|_| Error::Denied("identifiants Gmail refusés".into()))
+        login_result(self.collect(&tag).await.map(|_| ()), "identifiants Gmail refusés")
     }
 
     /// Connexion par jeton Google (SASL XOAUTH2, en une ligne : Gmail accepte la réponse initiale).
@@ -155,7 +175,9 @@ impl Imap {
                 continue;
             }
             if let Some(rest) = r.line.strip_prefix(tag.as_str()) {
-                return if rest.trim_start().starts_with("OK") { Ok(()) } else { Err(Error::Denied("accès Gmail refusé : reliez Gmail de nouveau (Réglages → E-mails et agenda)".into())) };
+                let rest = rest.trim_start();
+                let r = if rest.starts_with("OK") { Ok(()) } else { Err(Error::Imap(rest.chars().take(200).collect())) };
+                return login_result(r, "accès Gmail refusé : reliez Gmail de nouveau (Réglages → E-mails et agenda)");
             }
         }
     }
@@ -251,6 +273,21 @@ mod tests {
     fn quoting() {
         assert_eq!(quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
         assert_eq!(quote("facture été").unwrap(), "\"facture été\"");
+    }
+
+    /// Réseau coupé, délai dépassé ou serveur indisponible : erreur passagère ; seul un refus d'identifiants
+    /// arrête la surveillance.
+    #[test]
+    fn network_errors_are_not_refusals() {
+        for passing in ["connexion fermée", "deadline has elapsed", "received fatal alert: HandshakeFailure", "NO [UNAVAILABLE] Temporary System Problem", "NO [LIMIT] Too many simultaneous connections", "BAD Could not parse command"] {
+            assert!(!auth_refused(passing), "{passing}");
+            assert!(matches!(login_result(Err(Error::Imap(passing.into())), "refus"), Err(Error::Imap(_))), "{passing}");
+        }
+        for refused in ["NO [AUTHENTICATIONFAILED] Invalid credentials (Failure)", "NO [ALERT] Application-specific password required", "NO LOGIN failed", "  NO [EXPIRED] Password expired"] {
+            assert!(auth_refused(refused), "{refused}");
+            assert!(matches!(login_result(Err(Error::Imap(refused.into())), "refus"), Err(Error::Denied(_))), "{refused}");
+        }
+        assert!(login_result(Ok(()), "refus").is_ok());
     }
 
     /// Injection : une recherche ou un label contenant une fin de ligne ou un octet nul ne produit jamais une

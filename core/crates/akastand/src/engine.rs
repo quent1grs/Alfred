@@ -327,7 +327,7 @@ impl Engine {
         let on_demand = if local.kind == akastan_core::settings::ProviderKind::Ollama { crate::ollama::OnDemand::new(&local.base_url) } else { crate::ollama::OnDemand::external(&local.base_url) };
         let wake = on_demand.clone();
         let pipeline = Arc::new(
-            Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(local_model.clone())), escalation, presence.clone(), tz, (s.general.quiet_start, s.general.quiet_end))
+            Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(local_model.clone())), escalation, presence.clone(), settings.clone())
                 .with_wake(Arc::new(move || {
                     let w = wake.clone();
                     Box::pin(async move { w.ensure().await })

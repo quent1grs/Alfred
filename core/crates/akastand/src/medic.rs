@@ -29,6 +29,17 @@ fn ago(ms: i64) -> String {
     }
 }
 
+/// Ligne d'Alfred Medic pour la surveillance Gmail en temps réel.
+fn gmail_watch(w: &akastan_connectors::gmail::WatchHealth) -> (Health, Option<u32>, String) {
+    use akastan_connectors::gmail::WatchState;
+    match w.state {
+        WatchState::Starting => (Health::Warn, None, "connexion en cours".into()),
+        WatchState::Watching => (Health::Ok, w.latency_ms, format!("à l'écoute {}", ago(w.since_ms))),
+        WatchState::Retrying => (Health::Warn, None, format!("reconnexion (essai {}) · {}", w.failures, w.error.chars().take(100).collect::<String>())),
+        WatchState::Denied => (Health::Down, None, format!("accès refusé {} : reliez Gmail (Réglages → E-mails et agenda)", ago(w.since_ms))),
+    }
+}
+
 pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
     let e = &hub.engine;
     let s = e.settings.read().await.clone();
@@ -88,6 +99,11 @@ pub async fn report(hub: &Arc<Hub>, device: &Device) -> MedicReport {
             other => other,
         };
         checks.push(check("connecteurs", label, true, if st.ok { Health::Ok } else { Health::Down }, Some(st.latency_ms), if st.ok { format!("relevé {}", ago(st.at)) } else { format!("{} · {}", ago(st.at), st.error.chars().take(120).collect::<String>()) }));
+    }
+    // Gmail en temps réel : état de la surveillance, durée de la dernière connexion
+    for g in e.gmail.iter().chain(e.more_gmail.iter()) {
+        let (health, lat, detail) = gmail_watch(&g.watch_health());
+        checks.push(check("connecteurs", &format!("Gmail en direct · {}", g.address()), true, health, lat, detail));
     }
     {
         let engines: Vec<String> = e.web.usable().into_iter().map(|g| g.label).collect();
@@ -488,6 +504,23 @@ fn tally(rows: &[(String, String, String, bool, i64)], writes: impl Fn(&str) -> 
     let seq: Vec<(String, serde_json::Value, i64)> = rows.iter().filter(|x| writes(&x.0)).filter_map(|(n, p, _, _, t)| Some((n.clone(), serde_json::from_str(p).ok()?, *t))).collect();
     r.corrected = crate::corrections::value_corrections(&seq).len();
     r
+}
+
+#[cfg(test)]
+mod gmail_tests {
+    use akastan_connectors::gmail::{WatchHealth, WatchState};
+
+    /// Medic distingue l'écoute, la reconnexion (passagère) et le refus d'accès (à relier).
+    #[test]
+    fn gmail_watch_states() {
+        let w = |state, failures, error: &str| WatchHealth { state, since_ms: 0, latency_ms: Some(420), failures, error: error.into() };
+        let (h, lat, _) = super::gmail_watch(&w(WatchState::Watching, 0, ""));
+        assert_eq!((h, lat), (super::Health::Ok, Some(420)));
+        let (h, _, d) = super::gmail_watch(&w(WatchState::Retrying, 3, "connexion fermée"));
+        assert!(h == super::Health::Warn && d.contains("essai 3") && d.contains("connexion fermée"), "{d}");
+        let (h, _, d) = super::gmail_watch(&w(WatchState::Denied, 0, ""));
+        assert!(h == super::Health::Down && d.contains("reliez Gmail"), "{d}");
+    }
 }
 
 #[cfg(test)]
