@@ -177,7 +177,7 @@ impl Gmail {
     }
 
     async fn search_in(c: &mut Imap, query: &str, limit: usize) -> Result<Vec<Mail>> {
-        let uids = c.uid_search(&format!("X-GM-RAW {}", quote(query))).await?;
+        let uids = c.uid_search(&format!("X-GM-RAW {}", quote(query)?)).await?;
         let uids: Vec<String> = uids.iter().rev().take(limit).map(u32::to_string).collect();
         if uids.is_empty() {
             return Ok(vec![]);
@@ -427,7 +427,7 @@ impl Connector for Gmail {
                     let (id, label, archive) = (p["message_id"].as_str().unwrap_or_default().to_string(), p["label"].as_str().unwrap_or_default().to_string(), p["archive"].as_bool().unwrap_or(false));
                     g.with(false, move |c| Box::pin(async move {
                         let uid = Gmail::uid_for(c, &id).await?;
-                        c.command(&format!("UID STORE {uid} +X-GM-LABELS ({})", quote(&label))).await?;
+                        c.command(&format!("UID STORE {uid} +X-GM-LABELS ({})", quote(&label)?)).await?;
                         if archive {
                             c.command(&format!("UID STORE {uid} -X-GM-LABELS (\\Inbox)")).await?;
                         }

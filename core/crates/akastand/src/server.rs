@@ -264,6 +264,13 @@ impl Core {
                 _ => break,
             };
             match msg {
+                // validation ou geste : peut attendre une réponse de cet appareil (`mac.agir` → `ToCore::Acted`), que
+                // seule cette boucle lit ; traité à part pour ne bloquer ni la réponse ni l'interruption d'Alfred
+                ToCore::Event(ev) if may_wait_on_device(&ev) => {
+                    let (hub, id) = (hub.clone(), device.id.clone());
+                    tokio::spawn(async move { hub.event(&id, ev).await });
+                }
+                // le reste est immédiat et garde son ordre d'arrivée (ConfirmShown puis ConfirmHidden…)
                 ToCore::Event(ev) => hub.event(&device.id, ev).await,
                 ToCore::Utterance { text, wake } => hub.heard(&device.id, text, wake),
                 ToCore::UtteranceAudio { pcm16, wake } => {
@@ -425,14 +432,9 @@ impl Core {
                 }
             }
             Request::Accounts => (admin(Ok(Response::Accounts { accounts: self.accounts.list().iter().map(|a| a.info()).collect(), invited: self.accounts.invited() })), false),
-            Request::Invite { email } => (admin(self.accounts.invite(&email).map(|_| Response::Done)), false),
-            Request::Uninvite { email } => {
-                let r = admin(Ok(Response::Done));
-                if r.is_ok() {
-                    self.accounts.uninvite(&email);
-                }
-                (r, false)
-            }
+            // rôle vérifié avant d'écrire : un membre ne peut ni inviter ni retirer une invitation
+            Request::Invite { email } => (if self.is_admin(device) { self.accounts.invite(&email).map(|_| Response::Done) } else { admin(Ok(Response::Done)) }, false),
+            Request::Uninvite { email } => (if self.is_admin(device) { self.accounts.uninvite(&email).map(|_| Response::Done) } else { admin(Ok(Response::Done)) }, false),
             Request::AccountUpdate { id, role, active } => {
                 if !self.is_admin(device) {
                     return Ok((Err("Réservé à l'administrateur.".into()), false));
@@ -1052,6 +1054,12 @@ impl Core {
 }
 
 /// Noms de secrets acceptés depuis un appareil : ceux qu'Akastan connaît, jamais la clé de la base.
+/// Événements du HUD dont le traitement peut agir sur l'appareil et attendre sa réponse (validation d'une action,
+/// geste sur un bouton) : jamais attendus dans la boucle de liaison, qui doit rester libre de lire cette réponse.
+fn may_wait_on_device(ev: &HudEvent) -> bool {
+    matches!(ev, HudEvent::Decide { .. } | HudEvent::Action { .. })
+}
+
 fn validate_secret_name(name: &str) -> Result<(), String> {
     use akastan_core::secrets::names;
     if name == names::DB_KEY {
@@ -1144,6 +1152,20 @@ pub(crate) fn copy_server(layout: &Layout, from: &str, to: &str) -> Result<bool,
 
 #[cfg(test)]
 mod tests {
+    use akastan_core::hud::HudEvent;
+
+    #[test]
+    fn device_bound_events_never_block_the_link() {
+        // validation (`mac.agir` attend `ToCore::Acted`) et gestes : hors de la boucle
+        assert!(super::may_wait_on_device(&HudEvent::Decide { action_id: "a1".into(), approve: true }));
+        assert!(super::may_wait_on_device(&HudEvent::Decide { action_id: "a1".into(), approve: false }));
+        assert!(super::may_wait_on_device(&HudEvent::Action { surface: "s".into(), component: "c".into(), name: "valider".into(), context: serde_json::json!({}) }));
+        // immédiats, dans l'ordre d'arrivée
+        for ev in [HudEvent::Summon, HudEvent::Hush, HudEvent::ConfirmShown("a1".into()), HudEvent::ConfirmHidden("a1".into())] {
+            assert!(!super::may_wait_on_device(&ev), "{ev:?}");
+        }
+    }
+
     #[test]
     fn members_cannot_touch_the_server() {
         use akastan_link::proto::Request;

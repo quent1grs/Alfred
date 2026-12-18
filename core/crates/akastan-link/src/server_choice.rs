@@ -96,7 +96,6 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    #[cfg(target_os = "macos")]
     fn managed_user_profile_wins_over_machine() {
         let base = std::env::temp_dir().join(format!("akastan-mdm-{}", std::process::id()));
         std::fs::create_dir_all(base.join("ana")).unwrap();
@@ -123,6 +122,8 @@ mod tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
+    // `plist` et `read` n'existent que sur macOS
+    #[cfg(target_os = "macos")]
     #[test]
     fn managed_preferences_need_a_domain() {
         let mut d = plist::Dictionary::new();

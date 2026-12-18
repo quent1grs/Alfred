@@ -1,0 +1,7 @@
+# Version de Rust qui compile tout l'espace de travail (tests et clippy au vert) : même résultat sur chaque poste
+# et en intégration continue. À monter volontairement, après `cargo test --workspace` et
+# `cargo clippy --workspace --all-targets` sur la nouvelle version.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

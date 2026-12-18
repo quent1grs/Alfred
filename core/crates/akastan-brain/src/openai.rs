@@ -105,7 +105,7 @@ impl OpenAiSession {
             return Err(Error::Provider(format!("HTTP {code} : {text}")));
         }
         let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
+        let mut lines = Lines::default();
         let mut text = String::new();
         let mut think = ThinkFilter::default();
         let mut calls: Vec<ToolCall> = Vec::new();
@@ -115,10 +115,7 @@ impl OpenAiSession {
                 c = stream.next() => c,
             };
             let Some(chunk) = chunk else { break };
-            buf.push_str(&String::from_utf8_lossy(&chunk.map_err(|e| Error::Provider(e.to_string()))?));
-            while let Some(pos) = buf.find('\n') {
-                let line = buf[..pos].trim().to_string();
-                buf.drain(..=pos);
+            for line in lines.feed(&chunk.map_err(|e| Error::Provider(e.to_string()))?) {
                 let Some(data) = line.strip_prefix("data:").map(str::trim) else { continue };
                 if data == "[DONE]" {
                     continue;
@@ -248,9 +245,46 @@ impl ThinkFilter {
     }
 }
 
+/// Lignes du flux SSE, découpées sur les octets : un caractère de plusieurs octets (« è ») coupé entre deux
+/// paquets réseau attend son reste au lieu de devenir « � » (même tampon que le flux Anthropic).
+#[derive(Default)]
+struct Lines {
+    buf: Vec<u8>,
+}
+
+impl Lines {
+    /// Ajoute un paquet ; rend les lignes complètes (sans espaces de bord).
+    fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        // `\n` n'apparaît jamais au milieu d'un caractère UTF-8 : une ligne complète l'est aussi en caractères
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            out.push(String::from_utf8_lossy(&self.buf[..pos]).trim().to_string());
+            self.buf.drain(..=pos);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// « è » (0xC3 0xA8) coupé entre deux paquets, puis un flux découpé octet par octet : texte intact.
+    #[test]
+    fn utf8_split_across_packets() {
+        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"Très bien, Monsieur. Été, cœur\"}}]}\n";
+        let bytes = line.as_bytes();
+        let cut = line.find('è').unwrap() + 1; // au milieu de « è »
+        let mut l = Lines::default();
+        assert!(l.feed(&bytes[..cut]).is_empty());
+        let got = l.feed(&bytes[cut..]);
+        assert_eq!(got, vec![line.trim().to_string()]);
+        assert!(!got[0].contains('\u{FFFD}'));
+        let mut l = Lines::default();
+        let all: Vec<String> = bytes.iter().flat_map(|b| l.feed(std::slice::from_ref(b))).collect();
+        assert_eq!(all, vec![line.trim().to_string()]);
+    }
 
     #[test]
     fn think_filter() {

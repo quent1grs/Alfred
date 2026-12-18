@@ -28,9 +28,27 @@ pub struct Imap {
 
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Chaîne IMAP entre guillemets.
-pub fn quote(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+/// Caractères qui terminent ou corrompent une ligne de commande IMAP : jamais acceptés dans une valeur.
+fn forbidden(c: char) -> bool {
+    matches!(c, '\r' | '\n' | '\0')
+}
+
+/// Chaîne IMAP entre guillemets. Refuse `\r`, `\n` et `\0` : une valeur venue de Monsieur ou du modèle (recherche,
+/// label, identifiants) ne peut jamais ouvrir une seconde commande.
+pub fn quote(s: &str) -> Result<String> {
+    if s.contains(forbidden) {
+        return Err(Error::Imap("caractère de contrôle refusé dans une valeur IMAP".into()));
+    }
+    Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// Ligne de commande complète, toujours une seule ligne : refusée si la commande contient elle-même une fin de
+/// ligne ou un octet nul (seconde barrière derrière [`quote`]).
+fn command_line(tag: &str, cmd: &str) -> Result<String> {
+    if cmd.contains(forbidden) {
+        return Err(Error::Imap("commande IMAP refusée : fin de ligne ou octet nul".into()));
+    }
+    Ok(format!("{tag} {cmd}\r\n"))
 }
 
 fn io<E: std::fmt::Display>(e: E) -> Error {
@@ -95,7 +113,8 @@ impl Imap {
     /// Envoie une commande et rend les réponses non étiquetées ; erreur si le serveur répond NO/BAD.
     pub async fn command(&mut self, cmd: &str) -> Result<Vec<Untagged>> {
         let tag = self.next_tag();
-        self.send(format!("{tag} {cmd}\r\n").as_bytes()).await?;
+        let line = command_line(&tag, cmd)?;
+        self.send(line.as_bytes()).await?;
         self.collect(&tag).await
     }
 
@@ -117,7 +136,7 @@ impl Imap {
 
     pub async fn login(&mut self, user: &str, password: &str) -> Result<()> {
         let tag = self.next_tag();
-        let cmd = format!("{tag} LOGIN {} {}\r\n", quote(user), quote(password));
+        let cmd = format!("{tag} LOGIN {} {}\r\n", quote(user)?, quote(password)?);
         self.send(cmd.as_bytes()).await?;
         self.collect(&tag).await.map(|_| ()).map_err(|_| Error::Denied("identifiants Gmail refusés".into()))
     }
@@ -153,7 +172,12 @@ impl Imap {
                 Some((_, n)) => n.trim().to_string(),
                 None => continue,
             };
-            let name = if name.starts_with('"') { name } else { quote(&name) };
+            let name = if name.starts_with('"') {
+                name
+            } else {
+                let Ok(n) = quote(&name) else { continue };
+                n
+            };
             for f in flags.split_whitespace() {
                 if matches!(f, "\\All" | "\\Drafts" | "\\Sent" | "\\Trash") {
                     out.push((f.to_string(), name.clone()));
@@ -225,6 +249,21 @@ mod tests {
     use super::*;
     #[test]
     fn quoting() {
-        assert_eq!(quote(r#"a"b\c"#), r#""a\"b\\c""#);
+        assert_eq!(quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        assert_eq!(quote("facture été").unwrap(), "\"facture été\"");
+    }
+
+    /// Injection : une recherche ou un label contenant une fin de ligne ou un octet nul ne produit jamais une
+    /// seconde commande, ni par `quote`, ni par la ligne finale.
+    #[test]
+    fn no_command_injection() {
+        for evil in ["x\r\nA0002 SELECT INBOX", "x\nSELECT INBOX", "x\rSELECT INBOX", "x\0y", "\r\n"] {
+            assert!(quote(evil).is_err(), "{evil:?}");
+            let raw = format!("UID SEARCH X-GM-RAW \"{evil}\"");
+            assert!(command_line("A0001", &raw).is_err(), "{evil:?}");
+        }
+        let ok = command_line("A0001", &format!("UID SEARCH X-GM-RAW {}", quote("from:\"Léa\" \\ facture").unwrap())).unwrap();
+        assert_eq!(ok.matches("\r\n").count(), 1);
+        assert!(ok.ends_with("\r\n") && !ok[..ok.len() - 2].contains(['\r', '\n', '\0']));
     }
 }

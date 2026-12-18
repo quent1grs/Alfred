@@ -155,18 +155,26 @@ pub struct Accounts {
     lock: Mutex<()>,
 }
 
+/// Écriture atomique (0600) : fichier temporaire écrit et synchronisé sur disque, puis renommé. Une coupure laisse
+/// l'ancien fichier ou le nouveau, jamais un fichier à moitié écrit.
 fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = path.with_extension("tmp");
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
     #[cfg(unix)]
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
-        f.write_all(data)?;
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let mut f = o.open(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)?;
+    // le renommage lui-même, durable
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }
-    #[cfg(not(unix))]
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)
+    Ok(())
 }
 
 fn new_id() -> String {
@@ -278,39 +286,61 @@ impl Accounts {
         Self { dir: core_dir.to_path_buf(), lock: Mutex::new(()) }
     }
 
-    fn book(&self) -> Book {
-        std::fs::read(self.dir.join("accounts.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    /// Comptes du noyau. Fichier absent : serveur vierge. Fichier présent mais vide ou illisible : erreur, jamais
+    /// un carnet vide (le premier venu deviendrait administrateur et l'écriture suivante effacerait les comptes).
+    fn book(&self) -> Result<Book, String> {
+        let path = self.dir.join("accounts.json");
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Book::default()),
+            Err(e) => return Err(self.unreadable(&e.to_string())),
+        };
+        serde_json::from_slice(&bytes).map_err(|e| self.unreadable(&e.to_string()))
     }
 
-    fn save(&self, b: &Book) {
-        if let Ok(bytes) = serde_json::to_vec_pretty(b) {
-            let _ = write_private(&self.dir.join("accounts.json"), &bytes);
+    fn unreadable(&self, why: &str) -> String {
+        tracing::error!(erreur = why, dossier = %self.dir.display(), "accounts.json illisible : comptes bloqués jusqu'à réparation (copie de secours : accounts.json.bak)");
+        "Comptes du serveur illisibles : connexion impossible jusqu'à réparation (voir accounts.json.bak).".into()
+    }
+
+    /// Enregistre le carnet ; la version précédente, lisible, est gardée en `accounts.json.bak`.
+    fn save(&self, b: &Book) -> Result<(), String> {
+        let path = self.dir.join("accounts.json");
+        let bytes = serde_json::to_vec_pretty(b).map_err(|e| e.to_string())?;
+        if let Ok(old) = std::fs::read(&path)
+            && serde_json::from_slice::<Book>(&old).is_ok()
+        {
+            write_private(&path.with_extension("json.bak"), &old).map_err(|e| format!("copie de secours des comptes : {e}"))?;
         }
+        write_private(&path, &bytes).map_err(|e| format!("enregistrement des comptes : {e}"))
     }
 
-    fn edit<T>(&self, f: impl FnOnce(&mut Book) -> T) -> T {
+    /// Lit, modifie et enregistre sous verrou ; rien n'est écrit si le carnet est illisible.
+    fn edit<T>(&self, f: impl FnOnce(&mut Book) -> T) -> Result<T, String> {
         let _g = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut b = self.book();
+        let mut b = self.book()?;
         let out = f(&mut b);
-        self.save(&b);
-        out
+        self.save(&b)?;
+        Ok(out)
     }
 
+    /// Comptes ; vide si le carnet est illisible (l'erreur est journalisée).
     pub fn list(&self) -> Vec<Account> {
-        self.book().accounts
+        self.book().map(|b| b.accounts).unwrap_or_default()
     }
 
     pub fn invited(&self) -> Vec<String> {
-        self.book().invited
+        self.book().map(|b| b.invited).unwrap_or_default()
     }
 
-    /// Le noyau a des comptes : un appareil sans compte connecté n'accède plus à aucun profil.
+    /// Le noyau a des comptes : un appareil sans compte connecté n'accède plus à aucun profil. Carnet illisible :
+    /// `true` (fermé : jamais traité comme un serveur vierge).
     pub fn any(&self) -> bool {
-        !self.book().accounts.is_empty()
+        self.book().map_or(true, |b| !b.accounts.is_empty())
     }
 
     pub fn get(&self, id: &str) -> Option<Account> {
-        self.book().accounts.into_iter().find(|a| a.id == id)
+        self.book().ok()?.accounts.into_iter().find(|a| a.id == id)
     }
 
     /// Connexion d'une identité vérifiée. `new_profile` crée le profil d'un nouveau membre (son surnom en
@@ -388,7 +418,7 @@ impl Accounts {
             }
             b.accounts.push(a.clone());
             Ok(if a.status == ACTIVE { Outcome::Active(a) } else { Outcome::Waiting(a) })
-        })
+        })?
     }
 
     pub fn invite(&self, email: &str) -> Result<(), String> {
@@ -400,13 +430,12 @@ impl Accounts {
             if !b.invited.contains(&e) {
                 b.invited.push(e);
             }
-        });
-        Ok(())
+        })
     }
 
-    pub fn uninvite(&self, email: &str) {
+    pub fn uninvite(&self, email: &str) -> Result<(), String> {
         let e = norm(email);
-        self.edit(|b| b.invited.retain(|x| *x != e));
+        self.edit(|b| b.invited.retain(|x| *x != e))
     }
 
     /// Change le rôle ou l'état d'un compte. Accepter un compte sans profil lui en crée un. Le dernier
@@ -437,14 +466,14 @@ impl Accounts {
                 None => {}
             }
             Ok(a.clone())
-        })
+        })?
     }
 
     /// Secours d'un serveur sans écran (`akastand admin promote`) : le compte de cette adresse
     /// devient administrateur actif, avec un profil s'il n'en avait pas.
     pub fn promote(&self, email: &str, new_profile: impl FnOnce(&str) -> Result<String, String>) -> Result<Account, String> {
         let email = email.trim().to_lowercase();
-        let ids: Vec<String> = self.list().into_iter().filter(|a| a.email == email).map(|a| a.id).collect();
+        let ids: Vec<String> = self.book()?.accounts.into_iter().filter(|a| a.email == email).map(|a| a.id).collect();
         match ids.as_slice() {
             [] => Err(format!("aucun compte pour {email} : connectez-vous d'abord une fois avec cette adresse")),
             [id] => self.update(id, Some(ADMIN), Some(true), new_profile),
@@ -461,7 +490,7 @@ impl Accounts {
             }
             b.accounts.retain(|a| a.id != id);
             Ok(())
-        })
+        })?
     }
 
     pub fn sso(&self) -> SsoConfig {
@@ -483,12 +512,12 @@ impl Accounts {
             let a = b.accounts.iter_mut().find(|a| a.id == id && a.provider == EMAIL).ok_or("ce compte ne se connecte pas par mot de passe")?;
             a.password_hash = hash;
             Ok(())
-        })
+        })?
     }
 
     pub fn password_hash_of(&self, email: &str) -> Option<String> {
         let e = norm(email);
-        self.book().accounts.into_iter().find(|a| a.provider == EMAIL && a.subject == e).map(|a| a.password_hash).filter(|h| !h.is_empty())
+        self.book().ok()?.accounts.into_iter().find(|a| a.provider == EMAIL && a.subject == e).map(|a| a.password_hash).filter(|h| !h.is_empty())
     }
 
     /// Connexion par e-mail, mot de passe déjà vérifié : dernier passage noté, état du compte.
@@ -498,7 +527,7 @@ impl Accounts {
             let a = b.accounts.iter_mut().find(|a| a.provider == EMAIL && a.subject == e).ok_or(BAD_LOGIN)?;
             a.last_login = now_ms();
             Ok(if a.status == ACTIVE { Outcome::Active(a.clone()) } else { Outcome::Waiting(a.clone()) })
-        })
+        })?
     }
 
     pub fn put_sso(&self, provider: &str, client_id: &str, client_secret: Option<&str>) -> Result<(), String> {
@@ -650,7 +679,53 @@ mod tests {
         book.enter(&google, None, |_| Ok("p".into())).unwrap();
         let e = book.password_sign_up("ana@boite.fr", "h".into(), |_| Ok("p".into())).unwrap_err();
         assert!(e.contains("Google"), "{e}");
-        assert_eq!(book.book().accounts.len(), 1);
+        assert_eq!(book.book().unwrap().accounts.len(), 1);
+    }
+
+    /// `accounts.json` vide ou corrompu : aucune connexion ne crée d'administrateur, rien n'écrase le fichier, et
+    /// le serveur reste fermé (jamais traité comme vierge).
+    #[test]
+    fn unreadable_accounts_fail_closed() {
+        for (i, bad) in [&b""[..], b"{\"accounts\": [", b"\x00\x00garbage"].into_iter().enumerate() {
+            let dir = std::env::temp_dir().join(format!("akastan-bad-{}-{i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let book = Accounts::new(&dir);
+            std::fs::write(dir.join("accounts.json"), bad).unwrap();
+            let who = Identity { provider: "google".into(), subject: "intrus".into(), email: "intrus@x.fr".into(), email_verified: true, name: "Intrus".into() };
+            assert!(book.sign_in(&who, |_| Ok("p".into())).is_err());
+            assert!(book.password_sign_up("intrus@x.fr", "h".into(), |_| Ok("p".into())).is_err());
+            assert!(book.invite("a@b.fr").is_err());
+            assert!(book.promote("intrus@x.fr", |_| Ok("p".into())).is_err());
+            assert!(book.any(), "jamais vierge");
+            assert!(book.list().is_empty() && book.get("x").is_none() && !book.open_server());
+            assert_eq!(std::fs::read(dir.join("accounts.json")).unwrap(), bad, "fichier d'origine intact");
+            assert!(!dir.join("accounts.json.bak").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Écriture atomique et copie de secours : la version précédente reste lisible en `accounts.json.bak`.
+    #[test]
+    fn saves_keep_a_backup() {
+        let dir = std::env::temp_dir().join(format!("akastan-bak-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let book = Accounts::new(&dir);
+        let who = Identity { provider: "google".into(), subject: "g1".into(), email: "ana@boite.fr".into(), email_verified: true, name: "Ana".into() };
+        assert!(matches!(book.sign_in(&who, |_| Ok("p".into())).unwrap(), Outcome::Active(a) if a.is_admin()));
+        assert!(!dir.join("accounts.json.bak").exists(), "rien à sauvegarder au premier enregistrement");
+        book.invite("leo@boite.fr").unwrap();
+        let bak: Book = serde_json::from_slice(&std::fs::read(dir.join("accounts.json.bak")).unwrap()).unwrap();
+        assert_eq!((bak.accounts.len(), bak.invited.len()), (1, 0));
+        assert_eq!(book.invited(), vec!["leo@boite.fr".to_string()]);
+        assert!(!dir.join("accounts.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in ["accounts.json", "accounts.json.bak"] {
+                assert_eq!(std::fs::metadata(dir.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{f}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
