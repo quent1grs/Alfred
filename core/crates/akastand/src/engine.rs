@@ -37,6 +37,7 @@ use tokio::sync::{Mutex, RwLock, mpsc};
 use crate::alfred::{self, McpCatalog};
 
 mod actions;
+pub mod connect;
 mod escalate;
 mod loops;
 mod session;
@@ -120,6 +121,12 @@ pub struct Engine {
     pub latency: Mutex<std::collections::HashMap<&'static str, u32>>,
     /// Navigateur du noyau (phase 5).
     pub browser: Arc<crate::browser::CoreBrowser>,
+    /// Dossier du noyau : identifiants OAuth de l'administrateur (`sso.json`).
+    pub core_dir: std::path::PathBuf,
+    /// Demande de Monsieur en attente d'un service à relier (voir [`connect`]).
+    pub waiting: connect::Waiting,
+    /// Connecteurs montés à chaud (compte relié moteur en marche).
+    pub late_connectors: std::sync::RwLock<Vec<Arc<dyn Connector>>>,
 }
 
 /// État du dernier relevé d'un connecteur.
@@ -309,6 +316,8 @@ impl Engine {
             registry.register(a)?;
         }
         registry.register(mcp_action(settings.clone(), vault.clone(), mcp.clone()))?;
+        let connect_cell: Arc<std::sync::OnceLock<std::sync::Weak<Engine>>> = Default::default();
+        registry.register(connect::connect_action(connect_cell.clone()))?;
         let actions = ActionService::new(db.clone(), Arc::new(registry)).with_notifier(Arc::new(HudApprovals(hud.clone())));
         let _ = service_cell.set(actions.clone());
 
@@ -390,7 +399,11 @@ impl Engine {
             browser,
             tasks: Default::default(),
             summary_pending: Default::default(),
+            core_dir: layout.core_dir(),
+            waiting: Default::default(),
+            late_connectors: Default::default(),
         });
+        let _ = connect_cell.set(Arc::downgrade(&engine));
         // recherche par le sens dans la mémoire : modèle local chargé en fond, vecteurs calculés sans rien bloquer
         engine.tasks.spawn(crate::embedder::indexer(engine.db.clone()));
         engine.phone.set_engine(&engine);
@@ -455,6 +468,7 @@ impl Engine {
                 }
             }
             HudEvent::Hush => {
+                self.cancel_connect();
                 if let Some(h) = self.home.lock().await.as_ref() {
                     let _ = h.send(HomeCommand::Hush);
                 }
@@ -513,6 +527,7 @@ impl Engine {
                     let _ = self.db.kv_set(LINGER_KEY, &v).await;
                 }
             }
+            HudEvent::ConnectEnded { provider, ok, error } => self.connect_ended(&provider, ok, &error).await,
             HudEvent::Dismiss(_) | HudEvent::OpenSettings | HudEvent::OpenAdmin | HudEvent::Demo | HudEvent::Quit => {}
         }
     }
@@ -788,6 +803,86 @@ mod lifecycle_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Compte Google relié moteur en marche (retour du navigateur simulé, comme `sso_finish`) : Gmail monté à chaud
+    /// sans redémarrage, joignable par la passerelle depuis une conversation ouverte avant, en direct dans la
+    /// suivante ; la demande vocale en attente reprend une seule fois.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn google_mounts_hot_and_resumes_the_waiting_request() {
+        use akastan_brain::tools::CALL_TOOL;
+        let (engine, dir, _rx) = test_engine("chaud", |_| {}).await;
+        let tb = alfred::toolbox(engine.actions.clone(), engine.hud.clone(), engine.weather.clone(), engine.mcp_view().await, Some((engine.settings.clone(), engine.settings_path.clone())));
+        assert!(engine.actions.registry().get("gmail.search").is_err());
+        assert!(!tb.is_read_only_call(CALL_TOOL, &serde_json::json!({"nom": "gmail__search"})));
+        let had_calendar = engine.actions.registry().get("calendar.list").is_ok();
+        let (home, mut said) = mpsc::unbounded_channel();
+        engine.set_home(Some(home)).await;
+        engine.waiting.put("google", "lis mes mails de Paul");
+        let email = "monsieur@exemple.fr";
+        let tk = crate::sso::GoogleTokens { email: email.into(), access_token: "a".into(), refresh_token: "r".into(), expires_at: 0, scope: "https://mail.google.com/".into() };
+        engine.vault.set(&akastan_core::secrets::google_key(email), &serde_json::to_string(&tk).unwrap()).unwrap();
+        engine.edit_settings(|s| s.mail.google_accounts.push(akastan_core::settings::GoogleAccount { email: email.into(), ..Default::default() })).await.unwrap();
+        let before = engine.tasks.len();
+        let rebuild = engine.google_linked(email).await;
+        assert!(engine.actions.registry().get("gmail.search").is_ok(), "Gmail monté sans redémarrer");
+        assert!(engine.actions.registry().get("calendar.list").is_ok());
+        assert_eq!(rebuild, had_calendar, "agenda déjà fourni ailleurs : reconstruction au calme seulement");
+        assert!(engine.all_connectors().iter().any(|c| c.name() == "gmail"));
+        assert!(engine.tasks.len() > before, "temps réel et relevés lancés");
+        assert!(tb.is_read_only_call(CALL_TOOL, &serde_json::json!({"nom": "gmail__search"})), "conversation ouverte avant : joint par la passerelle");
+        let Ok(HomeCommand::Ask(t)) = said.try_recv() else { panic!("la demande en attente n'a pas repris") };
+        assert!(t.contains("C'est connecté") && t.contains("lis mes mails de Paul") && t.contains("gmail__search"), "{t}");
+        assert!(engine.waiting.take("google").is_none() && said.try_recv().is_err(), "reprise une seule fois");
+        let next = alfred::toolbox(engine.actions.clone(), engine.hud.clone(), engine.weather.clone(), engine.mcp_view().await, None);
+        assert!(next.specs().iter().any(|t| t.name == "gmail__search"), "conversation suivante : en direct");
+        assert!(engine.connected_services().await.contains(&"google"));
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Connexion demandée à la voix : refusée proprement sans réglage ni appareil ; sinon la page s'ouvre sur
+    /// l'appareil (navigateur du système) ; la demande est purgée par un refus, un « Stop » ou le délai.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiting_request_is_purged_on_refusal_stop_and_timeout() {
+        let (engine, dir, mut hud) = test_engine("attente", |_| {}).await;
+        let (home, mut said) = mpsc::unbounded_channel();
+        engine.set_home(Some(home)).await;
+        assert!(engine.request_connect("google", "x").await.unwrap_err().contains("non réglée"));
+        std::fs::create_dir_all(&engine.core_dir).unwrap();
+        crate::accounts::Accounts::new(&engine.core_dir).put_sso("google", "cid", Some("s")).unwrap();
+        assert!(engine.request_connect("google", "x").await.unwrap_err().contains("appareil"));
+        engine.devices_online.store(1, std::sync::atomic::Ordering::Relaxed);
+        engine.presence.set(false);
+        assert!(engine.request_connect("google", "x").await.unwrap_err().contains("pas devant"));
+        engine.presence.set(true);
+        assert!(engine.request_connect("outlook", "x").await.is_err());
+        engine.request_connect("google", "lis mes mails").await.unwrap();
+        let mut opened = false;
+        while let Ok(c) = hud.try_recv() {
+            opened |= matches!(&c, HudCommand::Connect { provider, purpose } if provider == "google" && purpose == "mail");
+        }
+        assert!(opened, "page de Google ouverte sur l'appareil");
+        // page refusée ou fermée
+        engine.connect_ended("google", false, "Connexion annulée.").await;
+        let Ok(HomeCommand::Ask(t)) = said.try_recv() else { panic!("Monsieur non prévenu") };
+        assert!(t.contains("abandonnée") && t.contains("refusée ou fermée"), "{t}");
+        assert!(engine.waiting.take("google").is_none());
+        // « Stop »
+        engine.waiting.put("google", "y");
+        engine.cancel_connect();
+        assert!(engine.waiting.take("google").is_none() && said.try_recv().is_err());
+        // délai passé (raccourci ici) : purgée, Monsieur prévenu ; un délai d'une ancienne demande ne touche rien
+        let old = engine.waiting.put("google", "z");
+        let id = engine.waiting.put("google", "z2");
+        engine.expire_connect(old, "Google", Duration::from_millis(20));
+        engine.expire_connect(id, "Google", Duration::from_millis(40));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let Ok(HomeCommand::Ask(t)) = said.try_recv() else { panic!("délai : Monsieur non prévenu") };
+        assert!(t.contains("3 minutes"), "{t}");
+        assert!(engine.waiting.take("google").is_none() && said.try_recv().is_err());
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Taille d'un catalogue tel que le pont l'envoie à `claude` (nom, description, schéma, annotation).
     fn catalogue_bytes(specs: &[akastan_core::llm::ToolSpec]) -> usize {
         specs.iter().map(|t| serde_json::json!({"name": t.name, "description": t.description, "inputSchema": t.parameters, "annotations": {"readOnlyHint": false}}).to_string().len()).sum()
@@ -809,7 +904,10 @@ mod lifecycle_tests {
         assert!(!names.iter().copied().chain(hidden.iter().map(|t| t.name.as_str())).any(|n| n.starts_with("litiere__")), "litière sans compte PetKit : absente");
         let (before, after) = (catalogue_bytes(&[shown.clone(), hidden.clone()].concat()), catalogue_bytes(&shown));
         eprintln!("catalogue : {} outils, {before} o → {} outils, {after} o", shown.len() - 2 + hidden.len(), shown.len());
-        assert!(shown.len() <= 30 && after * 2 < before, "{} outils, {after} o sur {before}", shown.len());
+        assert!(shown.len() <= 31 && after * 2 < before, "{} outils, {after} o sur {before}", shown.len());
+        // aucun compte relié : la connexion en un clic est là, et le catalogue reste sous 15 Ko
+        assert!(names.contains(&crate::engine::connect::CONNECT_TOOL));
+        assert!(after < 15_000, "catalogue direct : {after} o");
         // chaque outil rangé se retrouve par son domaine
         for t in &hidden {
             let listed = tb.call(LIST_TOOL, serde_json::json!({"domaine": "x"})).await;

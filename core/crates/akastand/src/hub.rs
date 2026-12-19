@@ -336,6 +336,19 @@ impl Hub {
         });
     }
 
+    /// Reconstruit ce profil une fois Monsieur au calme (aucune conversation depuis 30 s) : jamais au milieu
+    /// d'une conversation.
+    pub fn reload_when_calm(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            me.engine.ollama.calm.wait(Duration::from_secs(30), None).await;
+            if !me.is_stale() {
+                tracing::info!(profil = %me.engine.profile, "profil reconstruit au calme (compte relié)");
+                me.reload_soon();
+            }
+        });
+    }
+
     /// Arrêt complet : conversation fermée, lecture d'écran rendue (le hub suivant la reprend aussitôt), boucles
     /// du moteur et du hub terminées.
     pub async fn stop(&self) {

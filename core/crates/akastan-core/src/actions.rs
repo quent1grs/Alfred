@@ -164,6 +164,9 @@ impl ActionSpec {
 #[derive(Clone, Default)]
 pub struct Registry {
     specs: BTreeMap<String, ActionSpec>,
+    /// Actions montées à chaud, moteur en marche (compte relié à la voix ou depuis les réglages) : partagées par
+    /// toutes les copies du registre, sans redémarrer le noyau ni fermer la conversation.
+    late: Arc<std::sync::RwLock<BTreeMap<String, ActionSpec>>>,
 }
 
 impl Registry {
@@ -174,16 +177,31 @@ impl Registry {
         self.specs.insert(spec.name.clone(), spec);
         Ok(())
     }
-    pub fn get(&self, name: &str) -> Result<&ActionSpec> {
-        self.specs.get(name).ok_or_else(|| Error::UnknownAction(name.into()))
+    /// Ajoute une action au registre en service (voir [`Registry::late`]) ; refusée si le nom existe déjà.
+    pub fn register_late(&self, spec: ActionSpec) -> Result<()> {
+        let mut late = self.late.write().unwrap_or_else(|e| e.into_inner());
+        if self.specs.contains_key(&spec.name) || late.contains_key(&spec.name) {
+            return Err(Error::Other(format!("action déjà enregistrée : {}", spec.name)));
+        }
+        late.insert(spec.name.clone(), spec);
+        Ok(())
     }
-    pub fn names(&self) -> Vec<&str> {
-        self.specs.keys().map(String::as_str).collect()
+    pub fn get(&self, name: &str) -> Result<ActionSpec> {
+        if let Some(s) = self.specs.get(name) {
+            return Ok(s.clone());
+        }
+        self.late.read().unwrap_or_else(|e| e.into_inner()).get(name).cloned().ok_or_else(|| Error::UnknownAction(name.into()))
     }
-    /// Outils pour le LLM (les `.` des noms deviennent `__`).
+    pub fn names(&self) -> Vec<String> {
+        let late = self.late.read().unwrap_or_else(|e| e.into_inner());
+        self.specs.keys().chain(late.keys()).cloned().collect()
+    }
+    /// Outils pour le LLM (les `.` des noms deviennent `__`), actions montées à chaud comprises.
     pub fn tools(&self) -> Vec<ToolSpec> {
+        let late = self.late.read().unwrap_or_else(|e| e.into_inner());
         self.specs
             .values()
+            .chain(late.values())
             .filter(|s| s.expose_to_llm && s.available.as_ref().is_none_or(|f| f()))
             .map(|s| ToolSpec { name: s.name.replace('.', "__"), description: s.description.clone(), parameters: s.parameters.clone() })
             .collect()
@@ -330,7 +348,7 @@ impl ActionService {
 
     /// Demande une action. `tainted` : du contenu externe est entré dans la conversation.
     pub async fn request(&self, name: &str, params: Value, origin: &str, tainted: bool) -> Result<Outcome> {
-        let spec = self.registry.get(name)?.clone();
+        let spec = self.registry.get(name)?;
         let mut policy = (spec.policy)(&params);
         if tainted && !spec.read_only && !spec.taint_safe {
             policy = Policy::Approval;
@@ -387,7 +405,7 @@ impl ActionService {
     /// Action préparée par Alfred de lui-même (Vigile, corrélation) : toujours soumise à l'accord de Monsieur,
     /// valable `ttl_ms` ; carte durable avec aperçu. Renvoie l'identifiant de l'action en attente.
     pub async fn request_prepared(&self, name: &str, params: Value, detail: &str, ttl_ms: i64) -> Result<String> {
-        let spec = self.registry.get(name)?.clone();
+        let spec = self.registry.get(name)?;
         let summary = spec.describe(&params);
         let id = new_id();
         {
@@ -444,7 +462,7 @@ impl ActionService {
         let Some((name, before, origin)) = row else {
             return Ok(Outcome { status: Status::Noop, id: id.into(), summary: "Action introuvable, déjà traitée ou expirée.".into(), data: None, error: None });
         };
-        let spec = self.registry.get(&name)?.clone();
+        let spec = self.registry.get(&name)?;
         let mut params: Value = serde_json::from_str(&before)?;
         let (Some(obj), Some(changes)) = (params.as_object_mut(), patch.as_object()) else {
             return Err(Error::InvalidParams("modifications : un objet {champ: valeur} attendu".into()));
@@ -507,7 +525,7 @@ impl ActionService {
     /// Action qu'Alfred a le droit de faire seul (autonomie accordée par Monsieur) : exécutée tout de suite,
     /// notée comme telle.
     pub async fn run_granted(&self, name: &str, params: Value) -> Result<Outcome> {
-        let spec = self.registry.get(name)?.clone();
+        let spec = self.registry.get(name)?;
         let summary = spec.describe(&params);
         let id = new_id();
         let (i, n, p, sm) = (id.clone(), name.to_string(), params.to_string(), summary);
@@ -634,7 +652,7 @@ impl ActionService {
 
     /// Exécute ; l'issue est enregistrée sur la ligne `id` de `pending_actions` si `recorded`.
     async fn run(&self, id: &str, recorded: bool, name: &str, params: Value, summary: String) -> Result<Outcome> {
-        let spec = self.registry.get(name)?.clone();
+        let spec = self.registry.get(name)?;
         let (status, data, error) = match (spec.handler)(params).await {
             Ok(v) => (Status::Executed, Some(v), None),
             Err(e) => {
@@ -869,6 +887,22 @@ mod tests {
         let statuses = [a.unwrap().status, b.unwrap().status];
         assert!(statuses.contains(&Status::Executed) && statuses.contains(&Status::Noop));
         assert_eq!(s.reject(&o.id, "hud").await.unwrap().status, Status::Noop);
+    }
+
+    /// Compte relié moteur en marche : l'action montée à chaud est servie par le même service (copies comprises),
+    /// avec les mêmes règles d'accord ; un nom déjà pris est refusé.
+    #[tokio::test]
+    async fn late_actions_join_the_running_service() {
+        let s = service(Arc::new(AtomicUsize::new(0)));
+        let copy = s.clone();
+        assert!(s.request("gmail.search", json!({}), "alfred", false).await.is_err());
+        s.registry().register_late(ActionSpec::new("gmail.search", "", json!({}), |_| async { Ok(json!({"mails": 2})) }).read_only()).unwrap();
+        s.registry().register_late(ActionSpec::new("gmail.send", "", json!({}), |_| async { Ok(json!({})) })).unwrap();
+        assert!(s.registry().register_late(ActionSpec::new("mail.archive", "", json!({}), |_| async { Ok(json!({})) })).is_err(), "nom déjà pris au démarrage");
+        assert!(s.registry().register_late(ActionSpec::new("gmail.search", "", json!({}), |_| async { Ok(json!({})) })).is_err(), "nom déjà monté");
+        assert_eq!(copy.request("gmail.search", json!({}), "alfred", false).await.unwrap().status, Status::Executed);
+        assert_eq!(copy.request("gmail.send", json!({}), "alfred", false).await.unwrap().status, Status::Pending, "écriture : carte d'accord");
+        assert!(copy.registry().tools().iter().any(|t| t.name == "gmail__search"));
     }
 
     #[test]

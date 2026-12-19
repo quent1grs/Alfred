@@ -120,7 +120,7 @@ impl Engine {
     /// État résumé de tous les connecteurs (briefing, débrief).
     pub async fn snapshot(&self) -> Value {
         let mut v = json!({});
-        for c in &self.connectors {
+        for c in self.all_connectors() {
             v[c.name()] = c.snapshot().await;
         }
         if let Some(w) = &self.weather {
@@ -150,7 +150,8 @@ impl Engine {
                 None => None,
             }
         };
-        let snaps = futures::future::join_all(self.connectors.iter().filter(|c| matches!(c.name(), "calendar" | "markets" | "gmail")).map(|c| async move {
+        let all = self.all_connectors();
+        let snaps = futures::future::join_all(all.iter().filter(|c| matches!(c.name(), "calendar" | "markets" | "gmail")).map(|c| async move {
             timed(c.name(), tokio::time::timeout(MOMENT_SOURCE_LIMIT, c.snapshot())).await.ok().map(|v| (c.name(), v))
         }));
         let tasks = timed("taches", tokio::time::timeout(MOMENT_SOURCE_LIMIT, self.actions.request("tasks.list", json!({}), "moteur", false)));
@@ -198,6 +199,10 @@ impl Engine {
         if !alerts.is_empty() {
             external = true;
             lines.push(format!("Alertes pas encore vues par Monsieur :\n{}", alerts.join("\n")));
+        }
+        // services reliables en un clic mais pas encore reliés : une ligne (aucun outil de plus au catalogue)
+        if let Some(l) = connect::unconnected_line(&self.connected_services().await) {
+            lines.push(l);
         }
         (lines.join("\n"), external)
     }

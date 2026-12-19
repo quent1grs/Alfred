@@ -158,6 +158,11 @@ impl Remote {
 /// `127.0.0.1:SSO_CALLBACK_PORT`, demande l'adresse au noyau, l'ouvre avec `open`, attend le retour (5 min au plus)
 /// et le transmet au noyau. `purpose` : « compte » ou « mail ». Rend la réponse finale du noyau.
 pub async fn sso(remote: &Remote, provider: &str, purpose: &str, open: impl Fn(&str)) -> Result<Response, String> {
+    sso_within(remote, provider, purpose, open, std::time::Duration::from_secs(300)).await
+}
+
+/// Comme [`sso`], avec un délai choisi (3 min quand Monsieur l'a demandé à la voix et attend).
+pub async fn sso_within(remote: &Remote, provider: &str, purpose: &str, open: impl Fn(&str), within: std::time::Duration) -> Result<Response, String> {
     use crate::proto::SSO_CALLBACK_PORT;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", SSO_CALLBACK_PORT))
@@ -200,7 +205,7 @@ pub async fn sso(remote: &Remote, provider: &str, purpose: &str, open: impl Fn(&
             };
         }
     };
-    let code = tokio::time::timeout(std::time::Duration::from_secs(300), wait).await.map_err(|_| "Connexion abandonnée (5 minutes sans retour du navigateur).".to_string())??;
+    let code = tokio::time::timeout(within, wait).await.map_err(|_| format!("Connexion abandonnée ({} min sans retour du navigateur).", within.as_secs().div_ceil(60)))??;
     remote.call(crate::proto::Request::SsoFinish { state, code }).await
 }
 

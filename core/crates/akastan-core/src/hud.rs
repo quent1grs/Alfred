@@ -382,6 +382,10 @@ pub enum HudCommand {
     Learning { progress: f32, watching: bool },
     /// Persistance apprise des cartes (relue au démarrage, voir [`crate::linger`]).
     Linger(Linger),
+    /// Relier un service en un clic (demandé à la voix) : l'appareil ouvre la page du fournisseur dans le
+    /// navigateur du système (jamais celui d'Alfred), attend le retour sur 127.0.0.1 et le transmet au noyau,
+    /// puis répond par [`HudEvent::ConnectEnded`]. `provider` : `google` ; `purpose` : `mail` ou `mail_add`.
+    Connect { provider: String, purpose: String },
 }
 
 /// Retours de l'interface vers le moteur.
@@ -415,6 +419,9 @@ pub enum HudEvent {
     SettingsSaved,
     /// La persistance apprise des cartes a changé : à garder dans les préférences locales.
     Linger(Linger),
+    /// Fin d'une connexion en un clic lancée par [`HudCommand::Connect`] : `ok` faux si Monsieur a refusé ou fermé
+    /// la page, si le délai est passé ou si le retour a échoué (`error` : raison, jamais de code ni de jeton).
+    ConnectEnded { provider: String, ok: bool, error: String },
     Quit,
 }
 
@@ -538,7 +545,7 @@ impl HudState {
                 self.linger = l;
                 false
             }
-            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } | HudCommand::SettingsChanged => false,
+            HudCommand::OpenSettings | HudCommand::OpenSettingsAt { .. } | HudCommand::Preview { .. } | HudCommand::System(_) | HudCommand::Learning { .. } | HudCommand::SettingsChanged | HudCommand::Connect { .. } => false,
         }
     }
 

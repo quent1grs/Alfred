@@ -35,7 +35,13 @@ impl SettingsWindow {
                 this.inspect_google(GoogleView::Gmail); // l'inspecteur dit quoi régler d'abord
             }
         };
-        if !server {
+        if !server && accounts.is_empty() && !self.service_configured("gmail") {
+            // aucun compte Google : un seul bouton, Gmail et l'agenda ensemble, sans clé à saisir (la fenêtre de
+            // Google s'ouvre ; au retour, Alfred s'en sert tout de suite, sans redémarrer)
+            let busy = self.google_busy;
+            let text = if busy { "Connexion en cours : validez dans la fenêtre de Google." } else { "Gmail et l'agenda en un clic. Non connecté." };
+            catalog.push(self.catalog_card("google", app_logo("", true), "Google", text, (!busy).then(|| Box::new(connect_google) as Connect), cx));
+        } else if !server {
             // Gmail : les boîtes ; Google Agenda : les agendas (chacun ne règle que lui-même)
             let manual = self.service_configured("gmail");
             let mut tags: Vec<String> = accounts.iter().filter(|a| a.mail).map(|a| a.email.clone()).collect();
@@ -120,8 +126,8 @@ impl SettingsWindow {
         vec![div().grid().grid_cols(cols).gap(px(12.0)).children(active).into_any_element()]
     }
 
-    /// Relie un compte Google : la fenêtre de Google s'ouvre dans le navigateur ; au retour, le noyau reconstruit
-    /// le profil et les réglages sont relus.
+    /// Relie un compte Google : la fenêtre de Google s'ouvre dans le navigateur du système ; au retour, le noyau
+    /// monte le compte à chaud (même chemin qu'à la voix) et les réglages sont relus.
     pub(super) fn link_google(&mut self, cx: &mut Context<Self>) {
         let add = !self.draft.mail.google_accounts.is_empty();
         let fut = crate::live::link_google(self.remote.clone(), add);
@@ -133,14 +139,14 @@ impl SettingsWindow {
             let _ = this.update(cx, |w, cx| {
                 w.google_busy = false;
                 w.toast = Some(match r {
-                    Ok(email) => (format!("{email} relié. Alfred lit ses mails et son agenda d'ici quelques secondes."), false),
+                    Ok(email) => (format!("{email} connecté : Alfred s'en sert tout de suite."), false),
                     Err(e) => (e, true),
                 });
                 cx.notify();
             });
             if ok {
-                // le profil se reconstruit : réglages relus une fois la liaison rouverte
-                cx.background_executor().timer(std::time::Duration::from_secs(4)).await;
+                // compte monté à chaud : réglages relus (liste des comptes, état)
+                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
                 let _ = this.update(cx, |w, _| w.send(Request::Settings));
             }
         })

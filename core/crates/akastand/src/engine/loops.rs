@@ -147,7 +147,7 @@ impl Engine {
 
     /// Passe des événements au pipeline ; Ollama n'est réveillé que si le Vigile a du nouveau à trier (voir
     /// `Pipeline::with_wake`) : un relevé qui ne ramène que des événements déjà vus ne le lance plus.
-    async fn ingest(&self, events: Vec<Event>) {
+    pub(super) async fn ingest(&self, events: Vec<Event>) {
         if let Err(e) = self.pipeline.ingest(events).await {
             tracing::warn!(erreur = %e, "pipeline");
         }
@@ -160,7 +160,7 @@ impl Engine {
         }
     }
 
-    async fn poll_one(&self, c: &Arc<dyn Connector>) {
+    pub(super) async fn poll_one(&self, c: &Arc<dyn Connector>) {
         let t0 = std::time::Instant::now();
         let r = c.poll().await;
         self.status.lock().await.insert(c.name().to_string(), Status_ { ok: r.is_ok(), at: now_ms(), latency_ms: t0.elapsed().as_millis() as u32, error: r.as_ref().err().map(|e| e.to_string()).unwrap_or_default() });

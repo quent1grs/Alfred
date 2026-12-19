@@ -458,72 +458,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
         if name == "mcp.call" {
             continue;
         }
-        let a = actions.clone();
-        let n = name.clone();
-        let h = hud.clone();
-        let t = Tool::new(&spec.name, &spec.description, spec.parameters.clone(), move |v, ctx| {
-            let (a, n, h) = (a.clone(), n.clone(), h.clone());
-            async move {
-                match a.request(&n, v.clone(), "alfred", ctx.tainted).await {
-                    Ok(o) => {
-                        let out: Value = serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null);
-                        // ce qu'Alfred trouve s'affiche de soi-même (page, cours, trésorerie, agenda du mois)
-                        if let Some(m) = crate::shown::surface_for(&n, &v, &out) {
-                            let _ = h.send(HudCommand::Ui(m));
-                        }
-                        if n == "tasks.list"
-                            && let Some(c) = crate::shown::tasks_card(&out)
-                        {
-                            let _ = h.send(HudCommand::Show(c));
-                        }
-                        if n == "bank.summary"
-                            && let Some(c) = crate::shown::bank_card(&out)
-                        {
-                            let _ = h.send(HudCommand::Show(c));
-                        }
-                        if n == "calendar.ajouter" && out["status"].as_str() == Some("executed") {
-                            // petite carte éphémère : l'événement ajouté, puis elle s'efface
-                            let d = &out["data"];
-                            let hour = if v["journee"].as_bool() == Some(true) { "journée".to_string() } else { v["debut"].as_str().and_then(|x| x.get(11..16)).unwrap_or_default().replace(':', " h ") };
-                            let id = format!("ajoute-{}", akastan_core::store::now_ms());
-                            let _ = h.send(HudCommand::Show(
-                                Card::new(id.clone(), CardKind::Agenda, "Événement ajouté")
-                                    .meta(d["le"].as_str().unwrap_or_default())
-                                    .rows(vec![Row { label: hour, text: d["ajoute"].as_str().unwrap_or_default().into(), emphasis: true }]),
-                            ));
-                            let h2 = h.clone();
-                            tokio::spawn(async move {
-                                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-                                let _ = h2.send(HudCommand::Remove(id));
-                            });
-                        }
-                        if n == "calendar.list" && out["status"].as_str() == Some("executed") {
-                            // le mois entier du début demandé, pour le calendrier cliquable
-                            use chrono::Datelike;
-                            let today = chrono::Local::now().date_naive();
-                            let asked = v["start"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.date_naive()).unwrap_or(today);
-                            let first = asked.with_day(1).unwrap_or(asked);
-                            let off = chrono::Local::now().format("%:z").to_string();
-                            let span = json!({"start": format!("{}T00:00:00{off}", first.format("%Y-%m-%d")), "end": format!("{}T00:00:00{off}", (first + chrono::Duration::days(62)).format("%Y-%m-%d"))});
-                            let month = match a.request("calendar.list", span, "alfred", ctx.tainted).await {
-                                Ok(o) => serde_json::from_str::<Value>(&o.for_llm()).ok().map(|x| x["data"].clone()),
-                                Err(_) => None,
-                            };
-                            let _ = h.send(HudCommand::Show(crate::shown::calendar_card(&month.unwrap_or_else(|| out["data"].clone()), today)));
-                        }
-                        out
-                    }
-                    Err(e) if n == "web.chercher" && has_mcp => json!({"erreur": e.to_string(), "conseil": "cherche avec un serveur MCP de recherche (vois mcp__chercher)"}),
-                    Err(e) => json!({"erreur": e.to_string()}),
-                }
-            }
-        });
-        let t = if sensitive(&name) { t.sensitive() } else { t };
-        // lecture déclarée au registre : peut partir en même temps que les autres lectures du tour. Sauf le
-        // navigateur d'Alfred : « ouvrir » puis « lire » portent sur la même page, l'ordre compte
-        let parallel = actions.registry().get(&name).is_ok_and(|a| a.read_only) && !name.starts_with("navigateur.");
-        let t = if parallel { t.read_only() } else { t };
-        tools.push(if taints(&name) { t.tainting() } else { t });
+        tools.push(action_tool(&actions, &hud, has_mcp, &spec));
     }
     // outils MCP : appelés au travers de l'action générique « mcp.call » (accord de Monsieur selon l'outil)
     let call_mcp = |a: ActionService, server: String, tool: String, args: Value, tainted: bool| async move {
@@ -567,7 +502,89 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             }),
         );
     }
-    ToolBox::new(tools).with_gateway(domain, DOMAINS)
+    // compte relié en cours de conversation : ses outils, montés à chaud, répondent par la passerelle (la liste
+    // vue par le cerveau ne change pas), avec exactement le même chemin qu'un outil de départ
+    let (a, h) = (actions.clone(), hud.clone());
+    ToolBox::new(tools).with_gateway(domain, DOMAINS).with_late(move |n| {
+        let name = akastan_core::actions::Registry::decode_tool_name(n);
+        if name == "mcp.call" {
+            return None;
+        }
+        let spec = a.registry().tools().into_iter().find(|s| s.name == n)?;
+        Some(action_tool(&a, &h, has_mcp, &spec))
+    })
+}
+
+/// Outil d'une action du registre, appelée au nom de la conversation : accords, juge, affichage de ce qui est lu,
+/// pseudonymisation et contamination selon l'action.
+fn action_tool(actions: &ActionService, hud: &UnboundedSender<HudCommand>, has_mcp: bool, spec: &akastan_core::llm::ToolSpec) -> Tool {
+    let name = akastan_core::actions::Registry::decode_tool_name(&spec.name);
+    let a = actions.clone();
+    let n = name.clone();
+    let h = hud.clone();
+    let t = Tool::new(&spec.name, &spec.description, spec.parameters.clone(), move |v, ctx| {
+        let (a, n, h) = (a.clone(), n.clone(), h.clone());
+        async move {
+            match a.request(&n, v.clone(), "alfred", ctx.tainted).await {
+                Ok(o) => {
+                    let out: Value = serde_json::from_str(&o.for_llm()).unwrap_or(Value::Null);
+                    // ce qu'Alfred trouve s'affiche de soi-même (page, cours, trésorerie, agenda du mois)
+                    if let Some(m) = crate::shown::surface_for(&n, &v, &out) {
+                        let _ = h.send(HudCommand::Ui(m));
+                    }
+                    if n == "tasks.list"
+                        && let Some(c) = crate::shown::tasks_card(&out)
+                    {
+                        let _ = h.send(HudCommand::Show(c));
+                    }
+                    if n == "bank.summary"
+                        && let Some(c) = crate::shown::bank_card(&out)
+                    {
+                        let _ = h.send(HudCommand::Show(c));
+                    }
+                    if n == "calendar.ajouter" && out["status"].as_str() == Some("executed") {
+                        // petite carte éphémère : l'événement ajouté, puis elle s'efface
+                        let d = &out["data"];
+                        let hour = if v["journee"].as_bool() == Some(true) { "journée".to_string() } else { v["debut"].as_str().and_then(|x| x.get(11..16)).unwrap_or_default().replace(':', " h ") };
+                        let id = format!("ajoute-{}", akastan_core::store::now_ms());
+                        let _ = h.send(HudCommand::Show(
+                            Card::new(id.clone(), CardKind::Agenda, "Événement ajouté")
+                                .meta(d["le"].as_str().unwrap_or_default())
+                                .rows(vec![Row { label: hour, text: d["ajoute"].as_str().unwrap_or_default().into(), emphasis: true }]),
+                        ));
+                        let h2 = h.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            let _ = h2.send(HudCommand::Remove(id));
+                        });
+                    }
+                    if n == "calendar.list" && out["status"].as_str() == Some("executed") {
+                        // le mois entier du début demandé, pour le calendrier cliquable
+                        use chrono::Datelike;
+                        let today = chrono::Local::now().date_naive();
+                        let asked = v["start"].as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()).map(|d| d.date_naive()).unwrap_or(today);
+                        let first = asked.with_day(1).unwrap_or(asked);
+                        let off = chrono::Local::now().format("%:z").to_string();
+                        let span = json!({"start": format!("{}T00:00:00{off}", first.format("%Y-%m-%d")), "end": format!("{}T00:00:00{off}", (first + chrono::Duration::days(62)).format("%Y-%m-%d"))});
+                        let month = match a.request("calendar.list", span, "alfred", ctx.tainted).await {
+                            Ok(o) => serde_json::from_str::<Value>(&o.for_llm()).ok().map(|x| x["data"].clone()),
+                            Err(_) => None,
+                        };
+                        let _ = h.send(HudCommand::Show(crate::shown::calendar_card(&month.unwrap_or_else(|| out["data"].clone()), today)));
+                    }
+                    out
+                }
+                Err(e) if n == "web.chercher" && has_mcp => json!({"erreur": e.to_string(), "conseil": "cherche avec un serveur MCP de recherche (vois mcp__chercher)"}),
+                Err(e) => json!({"erreur": e.to_string()}),
+            }
+        }
+    });
+    let t = if sensitive(&name) { t.sensitive() } else { t };
+    // lecture déclarée au registre : peut partir en même temps que les autres lectures du tour. Sauf le
+    // navigateur d'Alfred : « ouvrir » puis « lire » portent sur la même page, l'ordre compte
+    let parallel = actions.registry().get(&name).is_ok_and(|a| a.read_only) && !name.starts_with("navigateur.");
+    let t = if parallel { t.read_only() } else { t };
+    if taints(&name) { t.tainting() } else { t }
 }
 
 /// Index de la passerelle : domaine, puis ce qu'on y trouve (une ligne chacun, dans la description d'outils_lister).

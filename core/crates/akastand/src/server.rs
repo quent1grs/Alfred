@@ -522,9 +522,13 @@ impl Core {
                 }
             })
             .await?;
-            tracing::info!(profil = %device.profile, "compte Google relié (mails et agenda) : profil reconstruit");
-            // les services se construisent au démarrage du profil : reconstruit, la réponse partie
-            hub.reload_soon();
+            // monté à chaud : ni redémarrage ni conversation fermée ; la demande vocale en attente reprend. Ce qui
+            // ne se monte pas à chaud (deuxième boîte, agenda d'une autre source) attend le calme pour reconstruire.
+            let rebuild = e.google_linked(&email).await;
+            tracing::info!(profil = %device.profile, reconstruction = rebuild, "compte Google relié (mails et agenda)");
+            if rebuild {
+                hub.reload_when_calm();
+            }
             return Ok((Response::MailLinked { email: tk.email }, false));
         }
         let outcome = self.accounts.sign_in(&who, |n| self.new_profile(n))?;

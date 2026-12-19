@@ -418,6 +418,10 @@ impl RemoteHome {
             };
             match cmd {
                 HomeCommand::Heard { text, wake } => {
+                    // « Stop » : une connexion en attente ne reprendra pas
+                    if akastan_voice::text::is_stop(&text) {
+                        self.engine.cancel_connect();
+                    }
                     let picked = Instant::now();
                     // Monsieur parle pendant que l'alarme sonne : il est réveillé, la sonnerie s'arrête (Alfred
                     // peut encore la reporter s'il le demande)
@@ -502,6 +506,7 @@ impl RemoteHome {
                     }
                 }
                 HomeCommand::Hush => {
+                    self.engine.cancel_connect();
                     self.voice.flush();
                     self.end(&mut conv, &mut hide_at).await;
                     self.hud(HudCommand::Clear);
@@ -941,11 +946,14 @@ impl RemoteHome {
                 _ = &mut work => break TurnEnd::Done,
                 m = rx.recv() => match m {
                     Some(HomeCommand::Interrupt) => { cancel.cancel(); self.voice.flush(); break TurnEnd::Interrupted }
-                    Some(HomeCommand::Hush) => { cancel.cancel(); self.voice.flush(); self.hud(HudCommand::Clear); break TurnEnd::Hushed }
+                    Some(HomeCommand::Hush) => { self.engine.cancel_connect(); cancel.cancel(); self.voice.flush(); self.hud(HudCommand::Clear); break TurnEnd::Hushed }
                     Some(HomeCommand::Stop) | None => { cancel.cancel(); self.voice.flush(); break TurnEnd::Hushed }
                     // Monsieur parle encore : sa phrase n'était pas finie (Alfred n'a rien dit), ou il passe à autre
                     // chose (Alfred parlait) ; dans les deux cas, une seule réponse, et jamais deux à la suite
                     Some(HomeCommand::Heard { text, .. }) if !text.trim().is_empty() && !self.voice.echo_of(&text) => {
+                        if akastan_voice::text::is_stop(&text) {
+                            self.engine.cancel_connect();
+                        }
                         cancel.cancel();
                         self.voice.flush();
                         let next = if started.load(std::sync::atomic::Ordering::Relaxed) {

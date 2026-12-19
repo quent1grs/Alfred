@@ -17,8 +17,8 @@ use serde_json::Value;
 
 use crate::accounts::{Client, Identity};
 
-/// Une connexion vaut 10 minutes, entre l'ouverture du navigateur et le retour.
-const FLOW_TTL: Duration = Duration::from_secs(600);
+/// Une connexion vaut 5 minutes, entre l'ouverture du navigateur et le retour (l'appareil n'attend pas plus).
+const FLOW_TTL: Duration = Duration::from_secs(300);
 
 /// Droits demandés pour se connecter.
 const GOOGLE_SIGN_IN: &str = "openid email profile";
@@ -304,5 +304,30 @@ mod tests {
         assert!(flows.take(&state, "mac").is_ok());
         assert!(flows.take(&state, "mac").is_err()); // une seule fois
         assert!(flows.start("discord", &c, Purpose::Mail, "mac", 1, "").is_err());
+    }
+
+    /// Retour du navigateur : un `state` inconnu ou trafiqué est refusé (et ne consomme pas la vraie connexion) ;
+    /// un retour après le délai est refusé et la connexion oubliée ; le `state` et le vérificateur PKCE sont
+    /// aléatoires à chaque fois et le défi est bien SHA-256 du vérificateur.
+    #[test]
+    fn wrong_or_late_state_is_refused() {
+        let flows = Flows::default();
+        let c = Client { client_id: "cid".into(), client_secret: String::new() };
+        let (url, state) = flows.start("google", &c, Purpose::Mail, "mac", 53682, "").unwrap();
+        let (_, other) = flows.start("google", &c, Purpose::Mail, "mac", 53682, "").unwrap();
+        assert_ne!(state, other);
+        assert!(state.len() >= 32, "state assez long : {}", state.len());
+        let q: HashMap<String, String> = reqwest::Url::parse(&url).unwrap().query_pairs().into_owned().collect();
+        assert_eq!(q["state"], state);
+        let f = { flows.flows.lock().unwrap().get(&state).cloned().unwrap() };
+        assert_eq!(q["code_challenge"], challenge(&f.verifier), "S256");
+        assert_ne!(q["code_challenge"], f.verifier);
+        let forged = format!("{}x", &state[..state.len() - 1]);
+        assert!(flows.take(&forged, "mac").is_err());
+        assert!(flows.take("", "mac").is_err());
+        flows.flows.lock().unwrap().get_mut(&state).unwrap().created = Instant::now() - FLOW_TTL - Duration::from_secs(1);
+        assert!(flows.take(&state, "mac").is_err(), "retour trop tard");
+        assert!(flows.take(&state, "mac").is_err(), "oubliée");
+        assert!(flows.take(&other, "mac").is_ok(), "la vraie connexion n'a pas été consommée par les essais");
     }
 }

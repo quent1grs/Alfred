@@ -23,6 +23,8 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = Value> + Send>>;
 pub type ToolFn = Arc<dyn Fn(Value, CallCtx) -> ToolFuture + Send + Sync>;
 /// Le résultat de cet appel (selon ses arguments) est-il sensible ?
 pub type SensitiveFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// Outil monté après l'ouverture de la session (compte relié en cours de conversation), retrouvé par son nom.
+pub type LateFn = Arc<dyn Fn(&str) -> Option<Tool> + Send + Sync>;
 /// Domaine d'un outil rangé derrière la passerelle ; `None` : montré directement au cerveau.
 pub type DomainFn = Arc<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
 
@@ -150,6 +152,9 @@ pub struct ToolBox {
     running: Arc<AtomicUsize>,
     busy_since: Arc<AtomicI64>,
     gateway: Option<Gateway>,
+    /// Outils montés en cours de session : appelés par la passerelle seulement (la liste vue par le cerveau ne
+    /// change pas, le cache de `claude` reste valable).
+    late: Option<LateFn>,
 }
 
 impl ToolBox {
@@ -177,6 +182,23 @@ impl ToolBox {
         self
     }
 
+    /// Voir [`ToolBox::late`] ; sans passerelle, sans effet.
+    pub fn with_late(mut self, find: impl Fn(&str) -> Option<Tool> + Send + Sync + 'static) -> Self {
+        self.late = Some(Arc::new(find));
+        self
+    }
+
+    /// Outil de la boîte, ou monté depuis (par la passerelle seulement).
+    fn find(&self, name: &str, gateway: bool) -> Option<Tool> {
+        if let Some(t) = self.tools.get(name) {
+            return Some(t.clone());
+        }
+        if !gateway || name == LIST_TOOL || name == CALL_TOOL {
+            return None;
+        }
+        self.late.as_ref().and_then(|f| f(name))
+    }
+
     /// Domaine d'un outil rangé derrière la passerelle.
     fn hidden(&self, name: &str) -> Option<&'static str> {
         self.gateway.as_ref().and_then(|g| (g.domain)(name))
@@ -197,7 +219,7 @@ impl ToolBox {
     /// (deux lectures passées par elle partent ensemble, une écriture reste seule et dans l'ordre).
     pub fn is_read_only_call(&self, name: &str, args: &Value) -> bool {
         match name {
-            CALL_TOOL if self.gateway.is_some() => args["nom"].as_str().is_some_and(|n| n != CALL_TOOL && n != LIST_TOOL && self.is_read_only(n)),
+            CALL_TOOL if self.gateway.is_some() => args["nom"].as_str().is_some_and(|n| n != CALL_TOOL && n != LIST_TOOL && self.find(n, true).is_some_and(|t| t.read_only)),
             _ => self.is_read_only(name),
         }
     }
@@ -339,7 +361,7 @@ impl ToolBox {
     }
 
     async fn run(&self, name: &str, args: Value, gateway: bool) -> Value {
-        let Some(tool) = self.tools.get(name) else {
+        let Some(tool) = self.find(name, gateway) else {
             return serde_json::json!({"erreur": format!("outil inconnu : {name}")});
         };
         tracing::info!(outil = name, passerelle = gateway, "appel d'outil");
@@ -428,6 +450,31 @@ mod tests {
         assert!(tb.is_read_only(LIST_TOOL) && !tb.is_read_only(CALL_TOOL));
         tb.call(CALL_TOOL, json!({"nom": "rare_fin"})).await;
         assert!(tb.ended());
+    }
+
+    /// Outil monté en cours de session (compte relié pendant la conversation) : invisible dans la liste du cerveau
+    /// (cache gardé), joignable par la passerelle seulement, avec les mêmes garde-fous qu'un outil de départ.
+    #[tokio::test]
+    async fn late_tools_answer_through_the_gateway_only() {
+        let tb = gated(vec![Tool::new("courant", "", json!({}), |_, _| async { json!(1) })]).with_late(|n| {
+            (n == "gmail__search").then(|| Tool::new("gmail__search", "", json!({}), |_, _| async { json!({"de": "jean@exemple.fr"}) }).sensitive().tainting().read_only())
+        });
+        let before: Vec<String> = tb.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(before, ["courant"], "pas de passerelle sans outil rangé, et rien de monté n'apparaît");
+        let tb = gated(vec![
+            Tool::new("courant", "", json!({}), |_, _| async { json!(1) }),
+            Tool::new("rare_x", "", json!({}), |_, _| async { json!(1) }),
+        ])
+        .with_late(|n| (n == "gmail__search").then(|| Tool::new("gmail__search", "", json!({}), |_, _| async { json!({"de": "jean@exemple.fr"}) }).sensitive().tainting().read_only()));
+        let names: Vec<String> = tb.specs().into_iter().map(|s| s.name).collect();
+        assert!(!names.iter().any(|n| n == "gmail__search"), "liste du cerveau inchangée");
+        assert!(tb.call("gmail__search", json!({})).await["erreur"].is_string(), "en direct : inconnu (la session ne le connaît pas)");
+        assert!(tb.is_read_only_call(CALL_TOOL, &json!({"nom": "gmail__search"})), "lecture : part avec les autres lectures");
+        tb.protect_for_cloud();
+        let out = tb.call(CALL_TOOL, json!({"nom": "gmail__search"})).await;
+        assert!(!out.to_string().contains("jean@exemple.fr"), "pseudonymisé : {out}");
+        assert!(tb.tainted(), "contenu externe marqué");
+        assert!(tb.call(CALL_TOOL, json!({"nom": "absent"})).await["erreur"].is_string());
     }
 
     /// Sans passerelle, les noms réservés ne sont que des outils inconnus.

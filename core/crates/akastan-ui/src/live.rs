@@ -30,6 +30,29 @@ pub fn link_google(remote: Remote, add: bool) -> Pending<String> {
     })
 }
 
+/// Connexion demandée à la voix (le noyau attend) : même chemin que les Réglages, page ouverte dans le navigateur
+/// du système, 3 minutes au plus ; la fin (réussie ou non, jamais de code ni de jeton) part au noyau par `done`.
+pub fn connect_for_voice(remote: Remote, provider: String, purpose: String, done: impl FnOnce(bool, String) + Send + 'static) {
+    let Some(rt) = RUNTIME.as_ref() else {
+        done(false, "exécuteur indisponible".into());
+        return;
+    };
+    // seul Google se relie ainsi pour l'instant ; l'appareil ne relaie rien d'autre
+    if provider != "google" || !matches!(purpose.as_str(), "mail" | "mail_add") {
+        done(false, "service non pris en charge".into());
+        return;
+    }
+    rt.spawn(async move {
+        let r = akastan_link::client::sso_within(&remote, &provider, &purpose, open_browser, std::time::Duration::from_secs(180)).await;
+        match r {
+            Ok(Response::MailLinked { .. }) => done(true, String::new()),
+            Ok(_) => done(false, "réponse inattendue du noyau".into()),
+            Err(e) => done(false, e.chars().take(160).collect()),
+        }
+    });
+}
+
+/// Navigateur du système (jamais celui d'Alfred) : la page du fournisseur et ses cookies restent chez Monsieur.
 fn open_browser(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
 }
