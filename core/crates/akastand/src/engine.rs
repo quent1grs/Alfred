@@ -785,6 +785,46 @@ mod lifecycle_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Taille d'un catalogue tel que le pont l'envoie à `claude` (nom, description, schéma, annotation).
+    fn catalogue_bytes(specs: &[akastan_core::llm::ToolSpec]) -> usize {
+        specs.iter().map(|t| serde_json::json!({"name": t.name, "description": t.description, "inputSchema": t.parameters, "annotations": {"readOnlyHint": false}}).to_string().len()).sum()
+    }
+
+    /// Catalogue de la conversation : les outils du quotidien en direct, les autres derrière la passerelle, chacun
+    /// joignable ; un outil appelé par la passerelle demande le même accord qu'en direct.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn conversation_catalogue_is_light_and_complete() {
+        use akastan_brain::tools::{CALL_TOOL, LIST_TOOL};
+        let (engine, dir, _rx) = test_engine("catalogue", |_| {}).await;
+        let tb = alfred::toolbox(engine.actions.clone(), engine.hud.clone(), engine.weather.clone(), engine.mcp_view().await, Some((engine.settings.clone(), engine.settings_path.clone())));
+        let (shown, hidden) = (tb.specs(), tb.hidden_specs());
+        let names: Vec<&str> = shown.iter().map(|t| t.name.as_str()).collect();
+        for n in ["terminer", "memoire__noter", "memoire__chercher", "calendar__list", "tasks__add", "rappel__ajouter", "alarme__ajouter", "web__chercher", "message__envoyer", "app__ouvrir", LIST_TOOL, CALL_TOOL] {
+            assert!(names.contains(&n), "{n} absent du catalogue direct");
+        }
+        assert!(!names.iter().any(|n| n.starts_with("navigateur__") || n.starts_with("veille__") || n.starts_with("chromecast__") || *n == "hud_composer"));
+        assert!(!names.iter().copied().chain(hidden.iter().map(|t| t.name.as_str())).any(|n| n.starts_with("litiere__")), "litière sans compte PetKit : absente");
+        let (before, after) = (catalogue_bytes(&[shown.clone(), hidden.clone()].concat()), catalogue_bytes(&shown));
+        eprintln!("catalogue : {} outils, {before} o → {} outils, {after} o", shown.len() - 2 + hidden.len(), shown.len());
+        assert!(shown.len() <= 30 && after * 2 < before, "{} outils, {after} o sur {before}", shown.len());
+        // chaque outil rangé se retrouve par son domaine
+        for t in &hidden {
+            let listed = tb.call(LIST_TOOL, serde_json::json!({"domaine": "x"})).await;
+            let domains: Vec<String> = serde_json::from_value(listed["domaines"].clone()).unwrap();
+            let mut found = false;
+            for d in &domains {
+                found |= tb.call(LIST_TOOL, serde_json::json!({"domaine": d})).await["outils"].as_array().unwrap().iter().any(|o| o["nom"] == t.name.as_str());
+            }
+            assert!(found, "{} introuvable par la passerelle", t.name);
+        }
+        // contenu externe lu : une commande Chromecast attend l'accord de Monsieur, en direct comme par la passerelle
+        tb.taint();
+        let via = tb.call(CALL_TOOL, serde_json::json!({"nom": "chromecast__commande", "arguments": {"commande": "pause"}})).await;
+        assert_eq!(via["status"], "pending", "{via}");
+        engine.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn shutdown_ends_every_loop_and_frees_the_engine() {
         let (engine, dir, _rx) = test_engine("arret", |_| {}).await;

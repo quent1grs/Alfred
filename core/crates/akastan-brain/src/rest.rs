@@ -167,7 +167,35 @@ fn base_url(doc: &Value, spec_url: &str, over: &str) -> Result<String> {
     Ok(u.as_str().trim_end_matches('/').to_string())
 }
 
-/// Lit les opérations de la description.
+/// Clés d'un schéma inutiles au cerveau pour appeler l'opération : exemples, documentation externe, XML.
+const NOISE: [&str; 6] = ["example", "examples", "externalDocs", "xml", "x-examples", "deprecated"];
+
+/// Schéma d'entrée allégé : sans exemples ni documentation annexe, descriptions imbriquées raccourcies (120
+/// caractères). Le cerveau garde les noms, types, valeurs permises et champs requis.
+fn compact(v: &Value) -> Value {
+    compact_in(v, false)
+}
+
+/// `fields` : `v` est la table `properties` d'un schéma, dont les clés sont des noms de champs (un champ nommé
+/// « example » y reste).
+fn compact_in(v: &Value, fields: bool) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.iter()
+                .filter(|(k, _)| fields || !NOISE.contains(&k.as_str()))
+                .map(|(k, x)| match (k.as_str(), x) {
+                    ("description", Value::String(d)) if !fields => (k.clone(), Value::String(d.chars().take(120).collect())),
+                    _ => (k.clone(), compact_in(x, !fields && k == "properties")),
+                })
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(|x| compact_in(x, false)).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// Lit les opérations de la description. Seules les entrées sont résolues (paramètres, corps) : les schémas de
+/// réponse, souvent les plus gros, ne sont jamais développés ni montrés au cerveau.
 pub fn parse(doc: &Value, spec_url: &str, base_override: &str) -> Result<Api> {
     let base = base_url(doc, spec_url, base_override)?;
     let mut ops = Vec::new();
@@ -180,10 +208,21 @@ pub fn parse(doc: &Value, spec_url: &str, base_override: &str) -> Result<Api> {
             total += METHODS.iter().filter(|m| item.get(**m).is_some()).count();
             continue;
         }
-        let item = resolve(doc, item, 0);
-        let shared: Vec<Value> = item["parameters"].as_array().cloned().unwrap_or_default();
+        // chemin décrit ailleurs (`$ref`) : suivi une fois
+        let item = match item.get("$ref") {
+            Some(_) => resolve(doc, item, 0),
+            None => item.clone(),
+        };
+        let shared: Vec<Value> = compact(&resolve(doc, &item["parameters"], 0)).as_array().cloned().unwrap_or_default();
         for m in METHODS {
-            let Some(op) = item.get(m).filter(|o| o.is_object()) else { continue };
+            let Some(raw) = item.get(m).filter(|o| o.is_object()) else { continue };
+            let mut entry = raw.clone();
+            if let Some(o) = entry.as_object_mut() {
+                for k in ["responses", "callbacks", "security", "servers"] {
+                    o.remove(k);
+                }
+            }
+            let op = &compact(&resolve(doc, &entry, 0));
             total += 1;
             if ops.len() >= MAX_OPS {
                 continue;
@@ -450,6 +489,34 @@ paths:
         let u = request_url(&api.base, get, &json!({"id": "a b/../c", "lang": "fr"}), Some(&Cred::Query("token".into(), "s3cr3t".into()))).unwrap();
         assert_eq!(u.as_str(), "https://api.eu.pets.example/v1/pets/a%20b%2F..%2Fc?lang=fr&token=s3cr3t");
         assert!(request_url(&api.base, get, &json!({}), None).is_err());
+    }
+
+    /// Les réponses (souvent énormes) ne sont jamais développées ni montrées ; les exemples et la documentation
+    /// annexe des entrées sont retirés, un champ nommé « example » reste.
+    #[test]
+    fn responses_and_examples_stay_out_of_tool_schemas() {
+        let big: Map<String, Value> = (0..300).map(|i| (format!("champ_{i}"), json!({"type": "string", "description": "x".repeat(200)}))).collect();
+        let doc = json!({
+            "openapi": "3.0.0", "servers": [{"url": "https://api.example"}],
+            "components": {"schemas": {"Gros": {"type": "object", "properties": big}, "Note": {"type": "object", "properties": {
+                "texte": {"type": "string", "example": "Bonjour", "description": "d".repeat(400)},
+                "example": {"type": "string"}
+            }, "example": {"texte": "Bonjour"}}}},
+            "paths": {"/notes": {"post": {
+                "operationId": "ajouter", "summary": "Ajouter une note",
+                "requestBody": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Note"}}}},
+                "responses": {"200": {"content": {"application/json": {"schema": {"$ref": "#/components/schemas/Gros"}}}}},
+                "externalDocs": {"url": "https://docs.example"}
+            }}}
+        });
+        let api = parse(&doc, "https://api.example/openapi.json", "").unwrap();
+        let op = &api.ops[0];
+        let text = op.schema.to_string();
+        assert!(!text.contains("champ_") && !text.contains("Bonjour") && !text.contains("docs.example"), "{text}");
+        let body = &op.schema["properties"]["body"]["properties"];
+        assert_eq!(body["texte"]["description"].as_str().unwrap().chars().count(), 120);
+        assert_eq!(body["example"]["type"], "string", "un champ nommé « example » reste");
+        assert!(text.len() < 400, "{} octets", text.len());
     }
 
     #[test]

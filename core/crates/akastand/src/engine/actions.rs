@@ -345,7 +345,7 @@ pub(super) fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLoc
         .taint_safe(),
         ActionSpec::new(
             "alarme.ajouter",
-            "Mettre une alarme à une heure (HH:MM, prochaine occurrence), une seule fois ou tous les jours. Elle sonne (Alfred parle) sur l'appareil où se trouve Monsieur ; sans appareil allumé, Alfred l'appelle.",
+            "Alarme à HH:MM (prochaine occurrence), une fois ou tous les jours. Elle sonne là où est Monsieur ; sans appareil allumé, Alfred l'appelle.",
             json!({"type": "object", "required": ["heure"], "properties": {"heure": {"type": "string", "description": "07:30"}, "texte": {"type": "string"}, "tous_les_jours": {"type": "boolean"}}}),
             move |p: Value| {
                 let (r, st, hud, al) = (r2.clone(), st2.clone(), hud2.clone(), al2.clone());
@@ -370,7 +370,7 @@ pub(super) fn tasks_actions(db: &Db, reminders: &Reminders, settings: &Arc<RwLoc
         .taint_safe(),
         ActionSpec::new(
             "rappels.lister",
-            "Rappels et alarmes à venir (avec leur identifiant, pour en annuler un), montrés aussi sur le HUD. Tous seulement si Monsieur demande toutes ses alarmes ou tous ses rappels ; sinon, `seulement` désigne celle qu'il veut voir (« 7 h », « le garage », un identifiant) et la carte ne montre qu'elle.",
+            "Rappels et alarmes à venir, avec identifiants, montrés sur le HUD. `seulement` : celle que Monsieur veut voir (« 7 h », « le garage », un id) ; tout seulement s'il demande tout.",
             json!({"type": "object", "properties": {"seulement": {"type": "string", "description": "l'alarme ou le rappel demandé ; vide pour tous"}}}),
             move |p: Value| {
                 let (r, st, hud) = (r3.clone(), st3.clone(), hud3.clone());

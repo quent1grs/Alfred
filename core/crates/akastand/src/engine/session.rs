@@ -297,7 +297,7 @@ impl Engine {
         let (me, fast) = (Arc::downgrade(self), fast.clone());
         Some(akastan_brain::tools::Tool::new(
             "cerveau_fort",
-            "Confie à un cerveau plus réfléchi (plus lent, quelques secondes) une tâche qui demande du raisonnement : rédiger un mail délicat, analyser un long document, planifier en plusieurs étapes, comparer des options, un calcul ou un problème difficile. Jamais pour une question simple, un affichage, un rappel ou un réglage : fais-les toi-même. Il a les mêmes outils que toi et agit lui-même ; tu dis ensuite son résultat, brièvement.",
+            "Confie à un cerveau plus réfléchi (quelques secondes) une tâche de raisonnement : mail délicat, long document, plan en plusieurs étapes, comparaison, calcul difficile. Jamais pour le simple (question, affichage, rappel, réglage). Il a tes outils et agit lui-même ; dis ensuite son résultat, brièvement.",
             serde_json::json!({"type": "object", "required": ["consigne"], "properties": {
                 "consigne": {"type": "string", "description": "la tâche complète, avec tout ce que Monsieur a précisé"}
             }}),

@@ -82,7 +82,8 @@ pub(crate) async fn run_calls(tools: &ToolBox, calls: &[ToolCall], cancel: &Canc
     let mut out = Vec::with_capacity(calls.len());
     let mut i = 0;
     while i < calls.len() {
-        let reads = calls[i..].iter().take_while(|c| tools.is_read_only(&c.name)).count();
+        // par la passerelle, c'est l'outil appelé qui décide
+        let reads = calls[i..].iter().take_while(|c| tools.is_read_only_call(&c.name, &serde_json::from_str(&c.arguments).unwrap_or(json!({})))).count();
         if reads > 1 {
             out.extend(futures_util::future::join_all(calls[i..i + reads].iter().map(one)).await);
             i += reads;

@@ -262,7 +262,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
     tools.push(
         Tool::new(
             "ecran_lire",
-            "Lit en entier ce que Monsieur regarde sur son Mac, texte d'un PDF compris (l'app, la fenêtre, la page et la sélection te sont déjà jointes à ses phrases quand elles changent). À appeler quand il parle de « ce contrat », « ce document » et qu'il te faut le contenu. Pour le contenu d'une page web : web__lire sur l'adresse.",
+            "Lit en entier ce que Monsieur regarde sur le Mac, PDF compris (app, fenêtre, page et sélection te sont déjà jointes quand elles changent) : pour « ce contrat », « ce document ». Page web : web__lire.",
             json!({"type": "object", "properties": {}}),
             |_, _| async {
                 match crate::screen::read_user_screen().await {
@@ -377,11 +377,11 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
     let h = hud.clone();
     tools.push(Tool::new(
         "hud_afficher",
-        "Affiche (ou met à jour, même id) une carte sur l'écran de Monsieur pendant que tu parles : informations courtes, jamais tes phrases.",
+        "Carte sur l'écran pendant que tu parles (même id : mise à jour) : informations courtes, jamais tes phrases.",
         json!({"type": "object", "required": ["id", "titre"], "properties": {
-            "id": {"type": "string", "description": "identifiant stable (meteo, agenda, solde…)"},
+            "id": {"type": "string", "description": "stable : meteo, agenda, solde…"},
             "type": {"type": "string", "enum": ["info", "weather", "agenda", "mail", "finance", "task", "alert", "github"]},
-            "titre": {"type": "string"}, "meta": {"type": "string", "description": "précision discrète à droite du titre"},
+            "titre": {"type": "string"}, "meta": {"type": "string", "description": "à droite du titre"},
             "lignes": {"type": "array", "items": {"type": "object", "properties": {"libelle": {"type": "string", "description": "heure, montant…"}, "texte": {"type": "string"}, "important": {"type": "boolean"}}}},
             "chiffre": {"type": "object", "properties": {"valeur": {"type": "string"}, "unite": {"type": "string"}, "legende": {"type": "string"}}},
             "courbe": {"type": "object", "properties": {"points": {"type": "array", "items": {"type": "number"}}, "libelles": {"type": "array", "items": {"type": "string"}}, "seuil": {"type": "number"}}},
@@ -398,12 +398,12 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
     let h = hud.clone();
     tools.push(Tool::new(
         "afficher_reponse",
-        "Montre sur l'écran la réponse à ce que Monsieur a demandé, seule et mise en forme (après une recherche web, une lecture de page, un calcul…) : la réponse courte en grand, un détail utile, la source. Pas de liste de résultats.",
+        "Montre la réponse seule, mise en forme (après une recherche web, une page, un calcul) : réponse courte en grand, un détail, la source. Pas de liste de résultats.",
         json!({"type": "object", "required": ["reponse"], "properties": {
-            "sujet": {"type": "string", "description": "titre de la carte (ex. « Musée des Confluences »)"},
-            "reponse": {"type": "string", "description": "la réponse, courte (ex. « Ouvert jusqu'à 18 h 30 »)"},
-            "detail": {"type": "string", "description": "une ou deux précisions utiles"},
-            "source": {"type": "string", "description": "domaine de la source (ex. museedesconfluences.fr)"}
+            "sujet": {"type": "string", "description": "titre de la carte"},
+            "reponse": {"type": "string", "description": "courte (ex. « Ouvert jusqu'à 18 h 30 »)"},
+            "detail": {"type": "string", "description": "une ou deux précisions"},
+            "source": {"type": "string", "description": "domaine (ex. museedesconfluences.fr)"}
         }}),
         move |v, _| {
             let h = h.clone();
@@ -567,7 +567,48 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             }),
         );
     }
-    ToolBox::new(tools)
+    ToolBox::new(tools).with_gateway(domain, DOMAINS)
+}
+
+/// Index de la passerelle : domaine, puis ce qu'on y trouve (une ligne chacun, dans la description d'outils_lister).
+const DOMAINS: &[(&str, &str)] = &[
+    ("memoire", "oublier, tout oublier sur quelqu'un, blocs, ce que tu sais de Monsieur"),
+    ("alarmes", "reporter, sauter, activer, suspendre ou reprendre les alarmes, historique des rappels"),
+    ("gmail", "envoyer, libellés, lus, fils sans réponse, ranger les pièces jointes"),
+    ("lieux", "trajets, adresses, lieux autour"),
+    ("mac", "piloter une app (lire, agir), fichiers, Aperçu, Raccourcis, contacts, liste des apps"),
+    ("navigateur", "ouvrir, lire, cliquer, saisir dans une page, ouvrir une adresse"),
+    ("maison", "Chromecast, litière"),
+    ("veilles", "surveiller un sujet ou une page"),
+    ("ecran", "cartes composées, voir et vérifier l'écran"),
+    ("apprentissage", "savoir-faire, apprentissage, autonomie"),
+    ("reglages", "réglages, connecteurs, horaires, manques, alertes non pertinentes, retouche d'action"),
+    ("finances", "comptes bancaires"),
+    ("services", "services connectés (MCP, API)"),
+];
+
+/// Domaine d'un outil rangé derrière la passerelle ; `None` : outil du quotidien, montré directement. La liste est
+/// fixe : elle ne dépend que du nom, jamais du moment (le cache du cerveau reste valable).
+fn domain(name: &str) -> Option<&'static str> {
+    let (head, tail) = name.split_once("__").unwrap_or((name, ""));
+    Some(match (head, tail) {
+        ("memoire", "bloc" | "oublier" | "oublier_tout_sur" | "ce_que_je_sais") => "memoire",
+        ("alarme", "activer" | "reporter" | "sauter") | ("alarmes", _) | ("rappels", "historique") => "alarmes",
+        ("gmail", "boucles" | "label" | "mark_read" | "pieces_ranger" | "send") => "gmail",
+        ("lieux" | "lieu" | "trajet", _) => "lieux",
+        ("mac" | "app" | "apercu" | "fichiers" | "raccourci" | "raccourcis" | "contacts", _) if name != "app__ouvrir" => "mac",
+        ("message", "contact_sms") => "mac",
+        ("navigateur" | "url", _) => "navigateur",
+        ("chromecast" | "litiere", _) => "maison",
+        ("veille", _) => "veilles",
+        ("hud_composer" | "hud_voir" | "hud_verifier", _) => "ecran",
+        ("savoir_faire" | "autonomie", _) => "apprentissage",
+        (h, _) if h.starts_with("apprentissage_") => "apprentissage",
+        ("reglage" | "horaire" | "alertes" | "action", _) | ("reglages_ouvrir" | "connecteur_ajouter" | "manque_signaler", "") => "reglages",
+        ("bank" | "bourse" | "markets", _) => "finances",
+        ("mcp", _) => "services",
+        _ => return None,
+    })
 }
 
 /// Clé du relevé des demandes sans outil : [{demande, n, le}].

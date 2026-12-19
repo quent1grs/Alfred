@@ -70,6 +70,8 @@ async fn one_litter(kit: &Petkit, p: &Value) -> Result<Result<Litter, Value>, Er
 }
 
 pub fn actions(kit: Arc<Petkit>) -> Vec<ActionSpec> {
+    // litière : montrée au cerveau seulement si un compte PetKit est enregistré (relu à chaque conversation)
+    let (c1, c2) = (kit.clone(), kit.clone());
     let (k1, k2) = (kit.clone(), kit);
     vec![
         ActionSpec::new(
@@ -141,7 +143,8 @@ pub fn actions(kit: Arc<Petkit>) -> Vec<ActionSpec> {
                 }
             },
         )
-        .read_only(),
+        .read_only()
+        .available_if(move || c1.configured()),
         ActionSpec::new(
             "litiere.commande",
             "Commander la litière PetKit : nettoyer (ramasser maintenant), desodoriser, niveler, pause, reprendre, arreter (le travail en cours), vider (jette TOUTE la litière), maintenance / fin_maintenance, allumer, eteindre.",
@@ -170,6 +173,7 @@ pub fn actions(kit: Arc<Petkit>) -> Vec<ActionSpec> {
             "eteindre" => "Éteindre la litière".to_string(),
             "maintenance" => "Passer la litière en mode maintenance".to_string(),
             c => format!("Litière : {c}"),
-        }),
+        })
+        .available_if(move || c2.configured()),
     ]
 }

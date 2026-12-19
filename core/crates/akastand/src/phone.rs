@@ -260,10 +260,10 @@ pub fn request_action(phone: Arc<Phone>) -> akastan_core::actions::ActionSpec {
     use serde_json::{Value, json};
     akastan_core::actions::ActionSpec::new(
         "appel.lancer",
-        "Appelle Monsieur au téléphone quand il le demande (« appelle-moi », « rappelle-moi dans 10 minutes »), par Linphone puis son portable. Après ton annonce, termine la conversation : l'appel part quelques secondes plus tard.",
+        "Alfred appelle Monsieur au téléphone quand il le demande (« appelle-moi », « rappelle-moi dans 10 minutes »). Après ton annonce, termine la conversation : l'appel part quelques secondes plus tard.",
         json!({"type": "object", "properties": {
-            "dans_minutes": {"type": "integer", "description": "0 (défaut) : tout de suite ; jusqu'à 240"},
-            "motif": {"type": "string", "description": "ce dont Monsieur veut parler, s'il l'a dit"},
+            "dans_minutes": {"type": "integer", "description": "0 (défaut) à 240"},
+            "motif": {"type": "string", "description": "sujet, s'il l'a dit"},
             "ligne": {"type": "string", "enum": ["auto", "linphone", "ovh"], "description": "auto (défaut) : Linphone puis le portable"}
         }}),
         move |p: Value| {

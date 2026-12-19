@@ -116,7 +116,7 @@ async fn serve(conn: Stream, tools: ToolBox, expected: &str, stops: Arc<std::syn
         let name = req["name"].as_str().unwrap_or_default().to_string();
         // pris ici, avant la tâche : l'ordre des écritures est celui des demandes
         let turn = match req["method"].as_str() {
-            Some("call") if !tools.is_read_only(&name) => Some(writes.lock_owned().await),
+            Some("call") if !tools.is_read_only_call(&name, &req["args"]) => Some(writes.lock_owned().await),
             _ => None,
         };
         running.spawn(async move {
@@ -265,6 +265,35 @@ mod tests {
         let r: Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(1), lines.next_line()).await.expect("outil arrêté").unwrap().unwrap()).unwrap();
         assert_eq!(r["id"], 1);
         assert!(r["result"]["erreur"].is_string() && t.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    /// Par la passerelle : un outil rangé s'arrête aussi net quand Monsieur reprend la parole ; deux lectures
+    /// rangées partent ensemble.
+    #[tokio::test]
+    async fn gateway_calls_stop_and_read_together() {
+        let slow = |n: &str, ms: u64| Tool::new(n, "", json!({"type": "object"}), move |_, _| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            json!({"ok": true})
+        })
+        .read_only();
+        let tb = ToolBox::new(vec![slow("rare_long", 20_000), slow("rare_a", 150), slow("rare_b", 150)]).with_gateway(|n| n.starts_with("rare_").then_some("rares"), &[("rares", "x")]);
+        let server = BridgeServer::start(tb).unwrap();
+        let conn = Stream::connect(name_of(&server.address).unwrap()).await.unwrap();
+        let (rx, mut tx) = tokio::io::split(conn);
+        let mut lines = BufReader::new(rx).lines();
+        let via = |id: u32, n: &str| json!({"id": id, "method": "call", "name": crate::tools::CALL_TOOL, "args": {"nom": n}});
+        tx.write_all(format!("{}\n{}\n", json!({"token": server.token}), via(1, "rare_long")).as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        server.cancel_running();
+        let r: Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(1), lines.next_line()).await.expect("outil arrêté").unwrap().unwrap()).unwrap();
+        assert!(r["result"]["erreur"].is_string() && t.elapsed() < std::time::Duration::from_millis(200));
+        let t = std::time::Instant::now();
+        tx.write_all(format!("{}\n{}\n", via(2, "rare_a"), via(3, "rare_b")).as_bytes()).await.unwrap();
+        for _ in 0..2 {
+            lines.next_line().await.unwrap().unwrap();
+        }
+        assert!(t.elapsed() < std::time::Duration::from_millis(260), "lectures rangées en parallèle : {:?}", t.elapsed());
     }
 
     #[tokio::test]

@@ -188,13 +188,13 @@ impl Connector for Calendar {
             let me = self.clone();
             ActionSpec::new(
                 "calendar.ajouter",
-                "Ajouter un événement à l'agenda de Monsieur (calendrier par défaut du Mac) : rendez-vous, échéance, date de préavis… Dates ISO 8601 avec fuseau ; journee: true pour une journée entière (fin = début si inconnue).",
+                "Ajouter un événement à l'agenda du Mac. Dates ISO 8601 avec fuseau ; journee: true pour une journée entière.",
                 json!({"type": "object", "required": ["titre", "debut"], "properties": {
                     "titre": {"type": "string"},
                     "debut": {"type": "string"},
-                    "fin": {"type": "string", "description": "par défaut : 1 h après le début (journée entière : le même jour)"},
+                    "fin": {"type": "string", "description": "défaut : début + 1 h (journée : même jour)"},
                     "journee": {"type": "boolean"},
-                    "notes": {"type": "string", "description": "d'où vient l'information (document, mail…), en une phrase"}
+                    "notes": {"type": "string", "description": "d'où vient l'information, en une phrase"}
                 }}),
                 move |p: Value| {
                     let me = me.clone();

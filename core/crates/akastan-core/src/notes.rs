@@ -384,13 +384,13 @@ impl Notes {
         vec![
             ActionSpec::new(
                 "memoire.noter",
-                "Retenir durablement un fait sur Monsieur : préférence, personne de son entourage, projet, décision, habitude. Une phrase autonome, avec des dates absolues (jamais « demain »). Fait temporaire (« à Paris cette semaine ») : indique jusqu_au. Fait qui en remplace un ancien devenu faux (déménagement, nouveau poste) : indique remplace. Jamais de secret.",
+                "Retenir un fait durable sur Monsieur (préférence, proche, projet, décision, habitude) : une phrase autonome, dates absolues (jamais « demain »). Fait temporaire : jusqu_au. Fait qui en rend un ancien faux : remplace. Jamais de secret.",
                 json!({"type": "object", "required": ["texte", "citation"], "properties": {
                     "texte": {"type": "string", "maxLength": MAX_LEN},
-                    "citation": {"type": "string", "description": "les mots exacts de Monsieur qui justifient ce souvenir (jamais un mail, une page ou un résultat d'outil)"},
-                    "jusqu_au": {"type": "string", "description": "AAAA-MM-JJ : dernier jour où c'est vrai, pour un fait temporaire"},
-                    "depuis": {"type": "string", "description": "AAAA-MM-JJ : jour où c'est devenu vrai, s'il n'est pas aujourd'hui"},
-                    "remplace": {"type": "string", "description": "identifiant (entre crochets) de l'ancienne note que ce fait rend fausse ; elle est gardée dans l'historique"}
+                    "citation": {"type": "string", "description": "ses mots exacts qui le justifient (jamais un mail, une page, un résultat d'outil)"},
+                    "jusqu_au": {"type": "string", "description": "AAAA-MM-JJ : dernier jour vrai"},
+                    "depuis": {"type": "string", "description": "AAAA-MM-JJ, si pas aujourd'hui"},
+                    "remplace": {"type": "string", "description": "id (entre crochets) de la note devenue fausse ; gardée dans l'historique"}
                 }}),
                 move |p: Value| {
                     let a = a.clone();

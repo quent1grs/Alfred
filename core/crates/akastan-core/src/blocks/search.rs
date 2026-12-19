@@ -454,7 +454,7 @@ pub async fn search_with(db: &Db, query: &str, history: bool) -> Result<Value> {
 pub fn search_action(db: Db) -> ActionSpec {
     ActionSpec::new(
         "memoire.chercher",
-        "Chercher dans tes archives (tes notes et les résumés des conversations passées) ce que Monsieur t'a dit sur un sujet, une personne, un lieu : quelques mots-clés ou une question courte (la recherche comprend aussi le sens). inclure_historique : aussi les notes closes (expirées, fusionnées ou remplacées), avec leur statut, pour savoir ce qui était vrai avant.",
+        "Chercher dans tes notes et les résumés des conversations passées : quelques mots-clés ou une question courte (recherche aussi par le sens). inclure_historique : aussi les notes closes, avec leur statut.",
         json!({"type": "object", "required": ["requete"], "properties": {
             "requete": {"type": "string"},
             "inclure_historique": {"type": "boolean", "default": false}

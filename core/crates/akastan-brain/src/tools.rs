@@ -23,6 +23,22 @@ pub type ToolFuture = Pin<Box<dyn Future<Output = Value> + Send>>;
 pub type ToolFn = Arc<dyn Fn(Value, CallCtx) -> ToolFuture + Send + Sync>;
 /// Le résultat de cet appel (selon ses arguments) est-il sensible ?
 pub type SensitiveFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
+/// Domaine d'un outil rangé derrière la passerelle ; `None` : montré directement au cerveau.
+pub type DomainFn = Arc<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
+
+/// Passerelle : liste les outils rangés d'un domaine (noms, rôles, paramètres).
+pub const LIST_TOOL: &str = "outils_lister";
+/// Passerelle : appelle un outil rangé, avec les mêmes règles qu'un outil direct.
+pub const CALL_TOOL: &str = "outils_appeler";
+
+/// Outils rares rangés par domaine : le cerveau voit les outils du quotidien et deux outils fixes pour les autres
+/// (la liste ne change jamais pendant une session : le cache de `claude` reste valable).
+#[derive(Clone)]
+struct Gateway {
+    domain: DomainFn,
+    /// Index d'une ligne par domaine : (domaine, ce qu'on y trouve).
+    summaries: Arc<Vec<(&'static str, &'static str)>>,
+}
 
 /// Contexte transmis à chaque appel d'outil.
 #[derive(Clone, Copy, Debug)]
@@ -133,6 +149,7 @@ pub struct ToolBox {
     /// haute quand un outil prend du temps.
     running: Arc<AtomicUsize>,
     busy_since: Arc<AtomicI64>,
+    gateway: Option<Gateway>,
 }
 
 impl ToolBox {
@@ -153,13 +170,71 @@ impl ToolBox {
         (since > 0).then(|| now_ms() - since)
     }
 
-    /// L'outil existe et ne fait que lire (voir [`Tool::read_only`]).
-    pub fn is_read_only(&self, name: &str) -> bool {
-        self.tools.get(name).is_some_and(|t| t.read_only)
+    /// Range les outils dont `domain` donne un domaine derrière [`LIST_TOOL`] et [`CALL_TOOL`] ; `summaries` :
+    /// une ligne par domaine pour l'index (domaines sans outil présent : omis).
+    pub fn with_gateway(mut self, domain: impl Fn(&str) -> Option<&'static str> + Send + Sync + 'static, summaries: &[(&'static str, &'static str)]) -> Self {
+        self.gateway = Some(Gateway { domain: Arc::new(domain), summaries: Arc::new(summaries.to_vec()) });
+        self
     }
 
+    /// Domaine d'un outil rangé derrière la passerelle.
+    fn hidden(&self, name: &str) -> Option<&'static str> {
+        self.gateway.as_ref().and_then(|g| (g.domain)(name))
+    }
+
+    /// Domaines présents, dans l'ordre de l'index.
+    fn domains(&self) -> Vec<(&'static str, &'static str)> {
+        let Some(g) = &self.gateway else { return Vec::new() };
+        g.summaries.iter().copied().filter(|(d, _)| self.tools.keys().any(|n| (g.domain)(n) == Some(*d))).collect()
+    }
+
+    /// L'outil existe et ne fait que lire (voir [`Tool::read_only`]) ; lister la passerelle aussi.
+    pub fn is_read_only(&self, name: &str) -> bool {
+        (name == LIST_TOOL && self.gateway.is_some()) || self.tools.get(name).is_some_and(|t| t.read_only)
+    }
+
+    /// Comme [`ToolBox::is_read_only`], paramètres compris : par la passerelle, c'est l'outil appelé qui compte
+    /// (deux lectures passées par elle partent ensemble, une écriture reste seule et dans l'ordre).
+    pub fn is_read_only_call(&self, name: &str, args: &Value) -> bool {
+        match name {
+            CALL_TOOL if self.gateway.is_some() => args["nom"].as_str().is_some_and(|n| n != CALL_TOOL && n != LIST_TOOL && self.is_read_only(n)),
+            _ => self.is_read_only(name),
+        }
+    }
+
+    /// Ce que voit le cerveau : les outils directs, et la passerelle s'il y a des outils rangés.
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools.values().map(|t| t.spec.clone()).collect()
+        let mut out: Vec<ToolSpec> = self.tools.values().filter(|t| self.hidden(&t.spec.name).is_none()).map(|t| t.spec.clone()).collect();
+        let domains = self.domains();
+        if !domains.is_empty() {
+            let index = domains.iter().map(|(d, what)| format!("{d} : {what}")).collect::<Vec<_>>().join(" ; ");
+            let names: Vec<&str> = domains.iter().map(|(d, _)| *d).collect();
+            out.push(ToolSpec {
+                name: LIST_TOOL.into(),
+                description: format!("Outils moins courants, rangés par domaine : outils_lister(domaine) donne leurs noms, rôles et paramètres, puis outils_appeler. Un outil cité ailleurs mais absent de ta liste est ici. Domaines — {index}."),
+                parameters: serde_json::json!({"type": "object", "required": ["domaine"], "properties": {"domaine": {"type": "string", "enum": names}}}),
+            });
+            out.push(ToolSpec {
+                name: CALL_TOOL.into(),
+                description: "Appelle un outil rangé (nom exact donné par outils_lister) avec ses paramètres : mêmes règles et mêmes accords de Monsieur qu'un outil direct.".into(),
+                parameters: serde_json::json!({"type": "object", "required": ["nom"], "properties": {"nom": {"type": "string"}, "arguments": {"type": "object"}}}),
+            });
+        }
+        out
+    }
+
+    /// Outils rangés derrière la passerelle (pour mesurer ce qu'elle épargne au cerveau).
+    pub fn hidden_specs(&self) -> Vec<ToolSpec> {
+        self.tools.values().filter(|t| self.hidden(&t.spec.name).is_some()).map(|t| t.spec.clone()).collect()
+    }
+
+    /// Outils rangés d'un domaine, avec leurs paramètres.
+    fn list_domain(&self, domain: &str) -> Value {
+        let tools: Vec<Value> = self.tools.values().filter(|t| self.hidden(&t.spec.name) == Some(domain)).map(|t| serde_json::json!({"nom": t.spec.name, "description": t.spec.description, "parametres": t.spec.parameters})).collect();
+        if tools.is_empty() {
+            return serde_json::json!({"erreur": format!("domaine inconnu : {domain}"), "domaines": self.domains().iter().map(|(d, _)| *d).collect::<Vec<_>>()});
+        }
+        serde_json::json!({"domaine": domain, "outils": tools})
     }
 
     pub fn tainted(&self) -> bool {
@@ -245,13 +320,29 @@ impl ToolBox {
 
     /// Appelle un outil ; renvoie toujours du JSON (une erreur devient `{"erreur": …}` pour le modèle).
     pub async fn call(&self, name: &str, args: Value) -> Value {
-        let Some(tool) = self.tools.get(name) else {
-            return serde_json::json!({"erreur": format!("outil inconnu : {name}")});
-        };
         let args = if args.is_object() { args } else { Value::Object(Default::default()) };
         // le modèle cloud ne connaît que les jetons : l'outil reçoit les vraies valeurs
         let args = if self.protected() { self.restore_value(args) } else { args };
-        tracing::info!(outil = name, "appel d'outil");
+        match name {
+            LIST_TOOL if self.gateway.is_some() => self.list_domain(args["domaine"].as_str().unwrap_or_default()),
+            // par la passerelle : exactement le même chemin qu'un appel direct (pseudonymisation, contamination,
+            // fin de conversation ; accords et juge vivent dans l'outil lui-même)
+            CALL_TOOL if self.gateway.is_some() => match args["nom"].as_str() {
+                Some(n) if n != CALL_TOOL && n != LIST_TOOL => {
+                    let inner = if args["arguments"].is_object() { args["arguments"].clone() } else { Value::Object(Default::default()) };
+                    self.run(n, inner, true).await
+                }
+                _ => serde_json::json!({"erreur": "nom d'outil manquant (voir outils_lister)"}),
+            },
+            _ => self.run(name, args, false).await,
+        }
+    }
+
+    async fn run(&self, name: &str, args: Value, gateway: bool) -> Value {
+        let Some(tool) = self.tools.get(name) else {
+            return serde_json::json!({"erreur": format!("outil inconnu : {name}")});
+        };
+        tracing::info!(outil = name, passerelle = gateway, "appel d'outil");
         let _busy = Busy::start(&self.running, &self.busy_since);
         let sensitive = tool.sensitive.as_ref().is_some_and(|f| f(&args));
         let mut out = (tool.run)(args, CallCtx { tainted: self.tainted() }).await;
@@ -291,6 +382,61 @@ mod tests {
         more.call("autre", json!({})).await;
         assert!(b.tainted());
         assert_eq!(more.specs().len(), 2);
+    }
+
+    fn gated(tools: Vec<Tool>) -> ToolBox {
+        ToolBox::new(tools).with_gateway(|n| n.starts_with("rare_").then_some("rares"), &[("rares", "outils rares"), ("vide", "aucun outil")])
+    }
+
+    /// Les outils rangés n'apparaissent plus, la passerelle oui (index sans domaine vide) ; lister puis appeler passe
+    /// par l'outil lui-même.
+    #[tokio::test]
+    async fn gateway_routes_hidden_tools() {
+        let tb = gated(vec![
+            Tool::new("courant", "", json!({}), |_, _| async { json!("direct") }),
+            Tool::new("rare_echo", "Renvoie ses paramètres.", json!({"type": "object", "properties": {"x": {"type": "integer"}}}), |v, _| async move { v }),
+        ]);
+        let names: Vec<String> = tb.specs().into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["courant", LIST_TOOL, CALL_TOOL]);
+        let index = &tb.specs()[1].description;
+        assert!(index.contains("rares : outils rares") && !index.contains("vide"), "{index}");
+        let listed = tb.call(LIST_TOOL, json!({"domaine": "rares"})).await;
+        assert_eq!(listed["outils"][0]["nom"], "rare_echo");
+        assert_eq!(listed["outils"][0]["parametres"]["properties"]["x"]["type"], "integer");
+        assert_eq!(tb.call(LIST_TOOL, json!({"domaine": "inconnu"})).await["domaines"][0], "rares");
+        assert_eq!(tb.call(CALL_TOOL, json!({"nom": "rare_echo", "arguments": {"x": 3}})).await, json!({"x": 3}));
+        assert!(tb.call(CALL_TOOL, json!({"nom": CALL_TOOL})).await["erreur"].is_string(), "jamais la passerelle par elle-même");
+        assert!(tb.call(CALL_TOOL, json!({"nom": "absent"})).await["erreur"].is_string());
+    }
+
+    /// Par la passerelle, mêmes garde-fous qu'en direct : pseudonymisation des résultats sensibles (et des
+    /// paramètres rendus en clair à l'outil), contamination, fin de conversation, lecture seule selon l'outil appelé.
+    #[tokio::test]
+    async fn gateway_keeps_every_guard() {
+        let tb = gated(vec![
+            Tool::new("rare_mails", "", json!({}), |_, _| async { json!({"de": "jean@exemple.fr"}) }).sensitive().tainting().read_only(),
+            Tool::new("rare_ecrire", "", json!({}), |v, c| async move { json!({"recu": v["a"], "contamine": c.tainted}) }),
+            Tool::new("rare_fin", "", json!({}), |_, _| async { json!({"ok": true}) }).ending(),
+        ]);
+        tb.protect_for_cloud();
+        assert!(!tb.tainted());
+        assert_eq!(tb.call(CALL_TOOL, json!({"nom": "rare_mails"})).await["de"], "[EMAIL_1]");
+        assert!(tb.tainted(), "contenu externe lu par la passerelle");
+        let out = tb.call(CALL_TOOL, json!({"nom": "rare_ecrire", "arguments": {"a": "[EMAIL_1]"}})).await;
+        assert_eq!(out, json!({"recu": "jean@exemple.fr", "contamine": true}));
+        assert!(tb.is_read_only_call(CALL_TOOL, &json!({"nom": "rare_mails"})) && !tb.is_read_only_call(CALL_TOOL, &json!({"nom": "rare_ecrire"})));
+        assert!(tb.is_read_only(LIST_TOOL) && !tb.is_read_only(CALL_TOOL));
+        tb.call(CALL_TOOL, json!({"nom": "rare_fin"})).await;
+        assert!(tb.ended());
+    }
+
+    /// Sans passerelle, les noms réservés ne sont que des outils inconnus.
+    #[tokio::test]
+    async fn no_gateway_without_hidden_tools() {
+        let tb = ToolBox::new(vec![Tool::new("a", "", json!({}), |_, _| async { json!(1) })]);
+        assert_eq!(tb.specs().len(), 1);
+        assert!(tb.call(CALL_TOOL, json!({"nom": "a"})).await["erreur"].is_string());
+        assert!(!tb.is_read_only(LIST_TOOL));
     }
 
     #[tokio::test]

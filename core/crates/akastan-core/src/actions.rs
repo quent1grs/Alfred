@@ -62,6 +62,9 @@ pub struct ActionSpec {
     pub quoted: bool,
     /// Irréversible selon les paramètres (bouton « Payer » d'une page…) : même plancher que `irreversible`.
     pub risky: Option<RiskFn>,
+    /// Montrée au cerveau seulement si ceci est vrai à l'ouverture de la conversation (appareil ou compte
+    /// configuré) : un connecteur inactif n'alourdit pas le catalogue.
+    pub available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 
 impl ActionSpec {
@@ -84,6 +87,7 @@ impl ActionSpec {
             outward: false,
             quoted: false,
             risky: None,
+            available: None,
         }
     }
     /// Voir [`ActionSpec::quoted`].
@@ -118,6 +122,11 @@ impl ActionSpec {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self.autonomous()
+    }
+    /// Voir [`ActionSpec::available`].
+    pub fn available_if(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        self.available = Some(Arc::new(f));
+        self
     }
     pub fn policy(mut self, f: impl Fn(&Value) -> Policy + Send + Sync + 'static) -> Self {
         self.policy = Arc::new(f);
@@ -167,7 +176,7 @@ impl Registry {
     pub fn tools(&self) -> Vec<ToolSpec> {
         self.specs
             .values()
-            .filter(|s| s.expose_to_llm)
+            .filter(|s| s.expose_to_llm && s.available.as_ref().is_none_or(|f| f()))
             .map(|s| ToolSpec { name: s.name.replace('.', "__"), description: s.description.clone(), parameters: s.parameters.clone() })
             .collect()
     }

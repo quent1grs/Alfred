@@ -94,10 +94,10 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
         .read_only(),
         ActionSpec::new(
             "telephone.appeler",
-            "Appeler quelqu'un pour Monsieur depuis le Mac (par son iPhone, ou FaceTime) : « appelle Marie », « appelle maman sur son fixe », « FaceTime avec Paul ». Pour qu'Alfred appelle Monsieur lui-même, c'est appel__lancer.",
+            "Appeler quelqu'un pour Monsieur depuis le Mac (iPhone ou FaceTime) : « appelle Marie », « FaceTime avec Paul ». Pour qu'Alfred appelle Monsieur : appel__lancer.",
             json!({"type": "object", "properties": {
                 "qui": {"type": "string", "description": "nom tel que dans les contacts"},
-                "numero": {"type": "string", "description": "si Monsieur le dicte, ou choisi parmi ceux de contacts__chercher"},
+                "numero": {"type": "string", "description": "dicté, ou donné par contacts__chercher"},
                 "libelle": {"type": "string", "description": "mobile, domicile, travail…"},
                 "facon": {"type": "string", "enum": ["telephone", "facetime_audio", "facetime_video"], "description": "telephone (défaut)"}
             }}),
@@ -120,11 +120,11 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
         .autonomous(),
         ActionSpec::new(
             "message.envoyer",
-            "Envoyer un message par l'app Messages du Mac à quelqu'un des contacts (ou à un numéro dicté) : iMessage par défaut ; SMS (sms: true) quand Monsieur le demande. Les contacts retenus sans iPhone (message__contact_sms) partent d'office en SMS. Monsieur valide toujours le texte avant l'envoi.",
+            "Envoyer un message par Messages du Mac à un contact ou un numéro dicté : iMessage par défaut, SMS si Monsieur le demande (contacts retenus sans iPhone : SMS d'office). Monsieur valide toujours le texte.",
             json!({"type": "object", "required": ["texte"], "properties": {
                 "qui": {"type": "string"}, "numero": {"type": "string", "description": "ou adresse iMessage"}, "libelle": {"type": "string"},
-                "sms": {"type": "boolean", "description": "envoyer en SMS (contact sans iPhone) plutôt qu'en iMessage"},
-                "texte": {"type": "string", "description": "le message exact, tel que Monsieur l'a voulu"}
+                "sms": {"type": "boolean", "description": "SMS plutôt qu'iMessage"},
+                "texte": {"type": "string", "description": "le message exact voulu par Monsieur"}
             }}),
             move |p: Value| {
                 let st = st_msg.clone();
