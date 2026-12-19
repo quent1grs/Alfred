@@ -229,6 +229,31 @@ fn short_reply_trusted(active: bool, shielded: bool, len: usize, steps: &[(std::
     active && !shielded && !crate::speaker::voiced_windows(len, steps, VOICED_PROB).iter().any(|w| w.len() >= crate::speaker::WINDOW_SAMPLES)
 }
 
+/// Refus d'« Alfred » qui compte comme voix étrangère (bouclier) : empreinte sous le seuil, mais jamais pendant
+/// que le Mac joue du son. La vidéo, la musique ou un reste d'écho ne sont pas un collègue (19/12, 13:37:57 : refus à
+/// −0,77 pendant une vidéo, VoxLock allumé pour la conversation suivante).
+fn wake_stranger(i: &crate::fusion::WakeInputs) -> bool {
+    !i.playing && i.bio.zip(i.bio_threshold).is_some_and(|(b, t)| b < t)
+}
+
+/// Score d'empreinte au-delà duquel Monsieur est reconnu sans doute possible (seuil 4,50).
+const RAW_RETRY_SCORE: f32 = 5.0;
+
+/// Parakeet relit-il le son brut ? Seulement si VoxLock était entre le micro et lui, qu'il n'a rien rendu et que
+/// l'empreinte a reconnu Monsieur nettement sur le son brut ; sinon la sortie de VoxLock reste (vrai open space).
+fn retry_on_raw(said: &str, shielded: bool, score: Option<f32>) -> bool {
+    said.trim().is_empty() && shielded && score.is_some_and(|s| s >= RAW_RETRY_SCORE)
+}
+
+/// Niveau d'un son en dBFS (RMS) ; −120 pour le silence.
+fn rms_db(pcm: &[f32]) -> f32 {
+    if pcm.is_empty() {
+        return -120.0;
+    }
+    let rms = (pcm.iter().map(|x| x * x).sum::<f32>() / pcm.len() as f32).sqrt();
+    (20.0 * rms.max(1e-6).log10()).max(-120.0)
+}
+
 /// Pourquoi une phrase acceptée ne part pas au noyau : rien de transcrit, mot seul que la transcription sort sur du
 /// bruit (« merci ») alors que la voix n'est pas vérifiée, ou conversation fermée pendant la transcription. Voix
 /// vérifiée : « merci », « bonne journée » sont de vraies réponses (19/12, 13:25:59 : 2,1 s, 9,20, jetée).
@@ -796,7 +821,7 @@ impl Ears {
                         trim_to_word(&mut seg);
                         transcript.reset();
                     }
-                    (Verdict::Reject, _) if i.bio.zip(i.bio_threshold).is_some_and(|(b, t)| b < t) => shield.stranger(std::time::Instant::now()),
+                    (Verdict::Reject, _) if wake_stranger(&i) => shield.stranger(std::time::Instant::now()),
                     _ => {}
                 }
             }
@@ -806,7 +831,7 @@ impl Ears {
                 let job = end_job.take().unwrap();
                 if let Ok((dtw, check)) = job.handle.await {
                     let (verdict, inputs) = self.wake_decision(dtw, job.cancelling, true, check.map(|c| c.1));
-                    if inputs.bio.zip(inputs.bio_threshold).is_some_and(|(b, t)| b < t) {
+                    if wake_stranger(&inputs) {
                         shield.stranger(std::time::Instant::now());
                     }
                     match verdict {
@@ -899,7 +924,7 @@ impl Ears {
                             trim_to_word(&mut seg);
                             transcript.reset();
                         }
-                        Some((Verdict::Reject, inputs)) if inputs.bio.zip(inputs.bio_threshold).is_some_and(|(b, t)| b < t) => shield.stranger(now),
+                        Some((Verdict::Reject, inputs)) if wake_stranger(&inputs) => shield.stranger(now),
                         _ => {}
                     }
                 }
@@ -975,7 +1000,8 @@ impl Ears {
                     let pause = Duration::from_secs_f32(seg.silence().min(rec.len()) as f32 / RATE as f32);
                     let ended = std::time::Instant::now().checked_sub(pause).unwrap_or_else(std::time::Instant::now);
                     let secs = rec.len() as f32 / RATE as f32;
-                    tracing::info!(parole_s = format!("{secs:.1}"), conversation = active, "minutage : fin de parole");
+                    // bouclier (VoxLock entre le micro et Parakeet) et niveau du micro brut ; jamais ce qui a été dit
+                    tracing::info!(parole_s = format!("{secs:.1}"), conversation = active, bouclier = if isolation.active() { "on" } else { "off" }, mic_rms_db = format!("{:.1}", rms_db(voice_of(&seg, &rec))), "minutage : fin de parole");
                     if !active && let Some(best) = spotter.as_mut().and_then(|s| s.take_best()) {
                         // la vraie distance du mot sur cette phrase (pendant une vidéo surtout), jamais ce qui a été dit
                         tracing::info!(mot = format!("{best:.3}"), mac_joue = echo.cancelling(), "mot « Alfred » : meilleure distance en flux sur la phrase");
@@ -994,15 +1020,17 @@ impl Ears {
                         } else if short {
                             tracing::info!(parole_s = format!("{secs:.1}"), "voix de Monsieur : réponse courte en conversation, empreinte non exigée");
                         }
-                        // (acceptée, voix vérifiée par l'empreinte ou à l'interruption)
+                        // (acceptée, voix vérifiée par l'empreinte ou à l'interruption, score de l'empreinte)
                         let mine = async {
                             if vouched_now {
-                                (true, true)
+                                (true, true, None)
                             } else if short {
-                                (true, false)
+                                (true, false, None)
                             } else {
-                                let ok = self.is_monsieur(&raw, &steps, "phrase", false).await;
-                                (ok, ok)
+                                match self.voice_check(&raw, &steps, "phrase", false).await {
+                                    Some((ok, bio)) => (ok, ok, Some(bio.0)),
+                                    None => (true, true, None),
+                                }
                             }
                         };
                         if self.scribe.load(Relaxed) {
@@ -1016,7 +1044,7 @@ impl Ears {
                             }
                             continue;
                         }
-                        let (said, (mine, verified)) = tokio::join!(self.finish(&mut transcript, &rec), mine);
+                        let (mut said, (mine, verified, score)) = tokio::join!(self.finish(&mut transcript, &rec), mine);
                         if !mine {
                             shield.stranger(std::time::Instant::now());
                             let _ = out.send(Heard::Hearing { active: false });
@@ -1025,6 +1053,13 @@ impl Ears {
                         }
                         if verified {
                             shield.monsieur(std::time::Instant::now());
+                        }
+                        // VoxLock a écrasé une voix que l'empreinte reconnaît nettement sur le son brut : Parakeet
+                        // relit le son brut (19/12, 13:42:15 : 1,3 s, 5,96, rien transcrit)
+                        if retry_on_raw(&said, isolation.active(), score) {
+                            let mut fresh = crate::transcript::Incremental::default();
+                            said = self.finish(&mut fresh, &raw).await;
+                            tracing::info!(parole_s = format!("{secs:.1}"), vide = said.trim().is_empty(), "transcription vide après VoxLock : relue sur le son brut");
                         }
                         match unsent(&said, verified, active, *conversation.borrow()) {
                             Some(cause) => {
@@ -1178,6 +1213,27 @@ mod barge_tests {
         let mode = shield.mode(false, t0 + Duration::from_secs(51));
         let short = (RATE as f32 * 0.7) as usize;
         assert!(short_reply_trusted(true, mode.on(), short, &[(0..short, 0.95)]));
+    }
+
+    /// Refus d'« Alfred » pendant que le Mac joue : jamais une voix étrangère ; sans son du Mac, oui.
+    #[test]
+    fn rejected_wake_during_mac_audio_is_not_a_stranger() {
+        let i = crate::fusion::WakeInputs { bio: Some(-0.77), bio_threshold: Some(3.0), playing: true, ..Default::default() };
+        assert!(!wake_stranger(&i));
+        assert!(wake_stranger(&crate::fusion::WakeInputs { playing: false, ..i }));
+        assert!(!wake_stranger(&crate::fusion::WakeInputs { bio: Some(6.0), playing: false, ..i }), "voix reconnue");
+        assert!(!wake_stranger(&crate::fusion::WakeInputs { bio: None, playing: false, ..i }), "sans empreinte");
+    }
+
+    /// Transcription vide sur la sortie de VoxLock : relue sur le son brut seulement si l'empreinte est nette.
+    #[test]
+    fn empty_voxlock_transcript_falls_back_to_raw() {
+        assert!(retry_on_raw(" ", true, Some(5.96)));
+        assert!(!retry_on_raw(" ", true, Some(4.8)), "reconnaissance de justesse : pas de relecture");
+        assert!(!retry_on_raw(" ", false, Some(9.0)), "sans VoxLock : Parakeet a déjà lu le son brut");
+        assert!(!retry_on_raw("et demain ?", true, Some(9.0)), "transcription normale : la sortie de VoxLock reste");
+        assert!(!retry_on_raw("", true, None), "empreinte non calculée");
+        assert!((rms_db(&[0.1; 160]) + 20.0).abs() < 0.01 && rms_db(&[]) == -120.0);
     }
 
     /// Phrase acceptée non envoyée : toujours une cause ; « merci » dit par Monsieur, voix vérifiée, part.

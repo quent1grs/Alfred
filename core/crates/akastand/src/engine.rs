@@ -721,7 +721,10 @@ impl akastan_core::actions::Judge for LocalJudge {
     async fn requested(&self, said: &[String], summary: &str) -> bool {
         use akastan_core::llm::{Ask, Message, Request};
         let work = async {
-            if !self.ollama.ensure().await {
+            // jamais de démarrage à froid sur le chemin vocal (7 s le 19/12 à 13:42) : modèle déjà chargé, sinon
+            // la carte d'accord tout de suite
+            if !self.ollama.warm(&self.model).await {
+                tracing::info!("juge : modèle local froid, accord demandé à Monsieur");
                 return false;
             }
             let req = Request {

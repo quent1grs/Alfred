@@ -227,6 +227,11 @@ impl Isolation {
         }
     }
 
+    /// L'extracteur est-il entre le micro et la détection de voix / Parakeet (conversation, bouclier allumé) ?
+    pub(super) fn active(&self) -> bool {
+        self.iso.is_some() && !self.idle
+    }
+
     /// Au repos (pas de conversation) : le bloc après annulation d'écho passe tel quel, sans découpage de 160 ms ni
     /// calcul. Silero, le détecteur du mot, l'empreinte et Parakeet lisent tous le son brut au repos ; VoxLock y
     /// bloquait la boucle ≈ 100 ms par bloc (retard du micro au-delà de 160 ms, secondes écartées par l'annulation

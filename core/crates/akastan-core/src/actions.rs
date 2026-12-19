@@ -65,6 +65,8 @@ pub struct ActionSpec {
     /// Montrée au cerveau seulement si ceci est vrai à l'ouverture de la conversation (appareil ou compte
     /// configuré) : un connecteur inactif n'alourdit pas le catalogue.
     pub available: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// Jamais soumise au juge local : sans contenu externe, elle passe seule ; après, la carte d'accord.
+    pub unjudged: bool,
 }
 
 impl ActionSpec {
@@ -88,6 +90,7 @@ impl ActionSpec {
             quoted: false,
             risky: None,
             available: None,
+            unjudged: false,
         }
     }
     /// Voir [`ActionSpec::quoted`].
@@ -122,6 +125,11 @@ impl ActionSpec {
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self.autonomous()
+    }
+    /// Voir [`ActionSpec::unjudged`].
+    pub fn unjudged(mut self) -> Self {
+        self.unjudged = true;
+        self
     }
     /// Voir [`ActionSpec::available`].
     pub fn available_if(mut self, f: impl Fn() -> bool + Send + Sync + 'static) -> Self {
@@ -336,7 +344,7 @@ impl ActionService {
             policy = Policy::Approval;
         }
         let irreversible = spec.irreversible || risky;
-        if policy == Policy::Approval && origin == "alfred" && !irreversible && !(spec.outward && tainted)
+        if policy == Policy::Approval && origin == "alfred" && !irreversible && !spec.unjudged && !(spec.outward && tainted)
             && let Some(j) = self.judge.get()
         {
             let said = self.recent_heard();
@@ -805,6 +813,19 @@ mod tests {
         assert_eq!(s.request("message.envoyer", json!({}), "alfred", true).await.unwrap().status, Status::Pending);
         // ni le Vigile ni une veille ne profitent du juge
         assert_eq!(s.request("mail.archive", json!({}), "veille", false).await.unwrap().status, Status::Pending);
+    }
+
+    /// Ouverture d'une page publique : sans juge ; seule sans contenu externe, la carte d'accord après (jamais le
+    /// juge, même s'il dirait oui).
+    #[tokio::test]
+    async fn unjudged_actions_skip_the_judge() {
+        let mut r = Registry::default();
+        r.register(ActionSpec::new("url.ouvrir", "Ouvre", json!({}), |_| async { Ok(json!(null)) }).autonomous().unjudged()).unwrap();
+        let s = ActionService::new(Db::memory().unwrap(), Arc::new(r));
+        s.set_judge(Arc::new(Yes));
+        s.heard("archive et ouvre leboncoin");
+        assert_eq!(s.request("url.ouvrir", json!({}), "alfred", false).await.unwrap().status, Status::Executed);
+        assert_eq!(s.request("url.ouvrir", json!({}), "alfred", true).await.unwrap().status, Status::Pending);
     }
 
     #[tokio::test]

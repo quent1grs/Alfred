@@ -121,6 +121,22 @@ impl OnDemand {
         http.get(format!("{}/api/version", self.base)).send().await.is_ok_and(|r| r.status().is_success())
     }
 
+    /// Ollama répond **et** `model` est déjà chargé en mémoire : une question part sans démarrage à froid. Ne
+    /// lance rien (chemin vocal : jamais plusieurs secondes de chargement) ; 300 ms au plus.
+    pub async fn warm(&self, model: &str) -> bool {
+        if self.external {
+            return true;
+        }
+        let http = akastan_connectors::reqwest::Client::builder().timeout(Duration::from_millis(300)).no_proxy().build().expect("client");
+        let Ok(r) = http.get(format!("{}/api/ps", self.base)).send().await else { return false };
+        let Ok(v) = r.json::<serde_json::Value>().await else { return false };
+        let loaded = loaded(&v, model);
+        if loaded {
+            self.state.lock().await.last_use = Some(Instant::now());
+        }
+        loaded
+    }
+
     /// Garantit qu'Ollama répond ; `false` s'il n'est pas installé.
     pub async fn ensure(&self) -> bool {
         if self.external {
@@ -168,6 +184,13 @@ async fn shutdown(mut c: Child) {
     let _ = c.kill().await;
 }
 
+/// `model` figure-t-il parmi les modèles chargés (`/api/ps`) ? « qwen3:8b » vaut « qwen3:8b » ou « qwen3:8b-… » ;
+/// sans étiquette, « :latest ».
+fn loaded(ps: &serde_json::Value, model: &str) -> bool {
+    let want = if model.contains(':') { model.to_string() } else { format!("{model}:latest") };
+    ps["models"].as_array().into_iter().flatten().any(|m| [&m["name"], &m["model"]].iter().any(|n| n.as_str().is_some_and(|n| n == want || n.starts_with(&format!("{want}-")))))
+}
+
 fn reqwest_lite() -> akastan_connectors::reqwest::Client {
     akastan_connectors::reqwest::Client::builder().timeout(Duration::from_secs(2)).no_proxy().build().expect("client")
 }
@@ -175,6 +198,20 @@ fn reqwest_lite() -> akastan_connectors::reqwest::Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Juge du chemin vocal : modèle chargé seulement ; Ollama arrêté (rien n'écoute) → non, sans rien lancer.
+    #[tokio::test]
+    async fn warm_never_starts_ollama() {
+        let ps = serde_json::json!({"models": [{"name": "qwen3:8b", "model": "qwen3:8b"}]});
+        assert!(loaded(&ps, "qwen3:8b") && !loaded(&ps, "qwen3:14b") && !loaded(&serde_json::json!({"models": []}), "qwen3:8b"));
+        assert!(loaded(&serde_json::json!({"models": [{"name": "mistral:latest"}]}), "mistral"));
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port(); // libéré : personne n'écoute
+        let o = OnDemand { base: format!("http://127.0.0.1:{port}"), external: false, state: Arc::default(), calm: Calm::default() };
+        let t = Instant::now();
+        assert!(!o.warm("qwen3:8b").await);
+        assert!(t.elapsed() < Duration::from_millis(400), "{:?}", t.elapsed());
+        assert!(o.state.lock().await.child.is_none(), "rien de lancé");
+    }
 
     /// Conversation ouverte : le travail de fond attend sa fin, puis le calme voulu ; la limite le libère quand même.
     #[tokio::test(start_paused = true)]

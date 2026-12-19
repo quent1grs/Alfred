@@ -274,7 +274,9 @@ pub fn actions(hud: &UnboundedSender<HudCommand>, settings: &Settings, settings_
                 }
             },
         )
-        .autonomous(),
+        // page publique (relais anti-SSRF) : sans juge ; après un contenu externe, la carte d'accord seule
+        .autonomous()
+        .unjudged(),
     ]
 }
 
