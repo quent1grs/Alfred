@@ -22,12 +22,12 @@ const VAD_STEP: usize = VAD_FRAME * 5;
 const PAUSE_FRAMES: usize = 7;
 /// Pendant qu'Alfred parle, il faut au moins cela de parole continue pour l'interrompre (un bruit, un reste
 /// d'écho ne suffisent pas).
-pub(super) const BARGE_IN_SPEECH: f32 = 0.5;
+pub(super) const BARGE_IN_SPEECH: f32 = 0.35;
 /// Interruption : la voix doit dépasser le bruit de fond mesuré de 12 dB (proche du micro, pas la télé ni l'écho).
 const BARGE_IN_DB: f32 = 12.0;
 /// Verrou biométrique (empreinte apprise, ou open space, sans casque) : parole continue exigée pour couper Alfred,
 /// authentifiée par ReDimNet2+ ; sinon « Alfred » dit par Monsieur (« Alfred, stop »).
-pub const STRICT_BARGE_SPEECH: f32 = 1.0;
+pub const STRICT_BARGE_SPEECH: f32 = 0.6;
 /// Verrou biométrique, pendant qu'Alfred parle : seuil de la voix de Monsieur relevé (cosinus brut).
 pub(super) const STRICT_VOICE_SHIFT: f32 = 0.06;
 /// Zones « actives » du détecteur de voix pour l'empreinte du locuteur.
@@ -312,7 +312,8 @@ mod tests {
         // Silero juge sur ses 224 dernières ms : une analyse silencieuse couvre déjà la pause minimale
         assert!(VAD_FRAME * PAUSE_FRAMES >= samples(MIN_PAUSE));
         assert_eq!(VAD_STEP * 1000 / RATE as usize, 160, "une analyse (et un avis de Smart Turn en pause) toutes les 160 ms");
-        const { assert!(COMPLETE_PROB >= 0.70 && STRICT_BARGE_SPEECH >= 1.0) };
+        // verrou biométrique : jamais sous 0,6 s (empreinte peu fiable plus court, 19/12), toujours plus exigeant que sans
+        const { assert!(COMPLETE_PROB >= 0.70 && STRICT_BARGE_SPEECH >= 0.6 && STRICT_BARGE_SPEECH > BARGE_IN_SPEECH) };
     }
 
     #[test]
@@ -324,10 +325,10 @@ mod tests {
         }
         // un début de parole ne suffit jamais
         assert!(!g.feed(&block(0.2), true));
-        for _ in 0..3 {
+        for _ in 0..2 {
             assert!(!g.feed(&block(0.2), true));
         }
-        assert!(g.feed(&block(0.2), true), "500 ms de voix proche : interruption");
+        assert!(g.feed(&block(0.2), true), "400 ms de voix proche (≥ 0,35 s) : interruption");
         // voix lointaine (télé, écho) : à peine au-dessus du fond, jamais d'interruption
         let mut g = BargeGate::default();
         for _ in 0..10 {
@@ -361,18 +362,16 @@ mod tests {
         for _ in 0..10 {
             g.feed(&block(0.01), false);
         }
-        // 0,5 s de voix proche : assez sans verrou biométrique, pas avec
-        for _ in 0..5 {
-            assert!(!g.feed(&block(0.2), true));
-        }
+        // 0,4 s de voix proche : assez sans verrou biométrique, pas avec
         for _ in 0..4 {
             assert!(!g.feed(&block(0.2), true));
         }
-        assert!(g.feed(&block(0.2), true), "1 s de voix proche : interruption");
-        // retour au mode habituel : 0,5 s suffit de nouveau
+        assert!(!g.feed(&block(0.2), true));
+        assert!(g.feed(&block(0.2), true), "0,6 s de voix proche : interruption");
+        // retour au mode habituel : 0,4 s suffit de nouveau
         g.set_strict(false);
         g.reset();
-        for _ in 0..4 {
+        for _ in 0..3 {
             assert!(!g.feed(&block(0.2), true));
         }
         assert!(g.feed(&block(0.2), true));

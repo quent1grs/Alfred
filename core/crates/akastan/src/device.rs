@@ -633,7 +633,23 @@ impl Device {
         };
         local_check(&self.local, "Micro", Health::Ok, None, if akastan_voice::audio::echo_available() { "à l'écoute de « Alfred », annulation d'écho du Mac" } else { "à l'écoute de « Alfred » (sans annulation d'écho : interruption au casque)" });
         local_check(&self.local, "Mot « Alfred »", if kws.is_some() { Health::Ok } else { Health::Warn }, None, if kws.is_some() { "détecteur dédié, appris sur votre voix, fusionné avec votre empreinte vocale" } else { "transcription Parakeet du début de phrase (apprenez votre « Alfred » : akastan apprendre-alfred)" });
-        if let Err(e) = ears.run(tx, self.conversation.subscribe()).await {
+        // l'écoute a ses propres fils : sa boucle enchaîne les blocs du micro sans rendre la main, et la tâche qu'elle
+        // réveillait (envoi d'une phrase au noyau) attendait sur le même fil Tokio, hors de portée des autres (0 à
+        // 775 ms mesurés le 19/12). La liaison, le HUD et les minuteries ne partagent plus ses fils.
+        let sub = self.conversation.subscribe();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let spawned = std::thread::Builder::new().name("akastan-ecoute".into()).spawn(move || {
+            let r = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("akastan-ecoute").enable_all().build() {
+                Ok(rt) => rt.block_on(ears.run(tx, sub)),
+                Err(e) => Err(akastan_voice::Error::Audio(format!("écoute : {e}"))),
+            };
+            let _ = done_tx.send(r);
+        });
+        let r = match spawned {
+            Ok(_) => done_rx.await.unwrap_or_else(|_| Err(akastan_voice::Error::Audio("écoute arrêtée".into()))),
+            Err(e) => Err(akastan_voice::Error::Audio(format!("écoute : {e}"))),
+        };
+        if let Err(e) = r {
             local_check(&self.local, "Micro", Health::Down, None, e.to_string());
         }
     }

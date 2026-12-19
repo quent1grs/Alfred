@@ -1055,12 +1055,20 @@ impl Ears {
             if barging && seg.current().len() >= confirm && gate.loud() {
                 barging = false;
                 // avec l'empreinte : seule la voix de Monsieur coupe Alfred (pas un collègue)
-                if self.speaker.pending_secs() > 0.05 && !self.is_monsieur(voice_of(&seg, seg.current()), seg.steps(), "interruption", strict).await {
-                    stranger = true;
-                    shield.stranger(std::time::Instant::now());
-                } else if self.speaker.pending_secs() > 0.05 {
-                    self.speaker.flush();
-                    let _ = out.send(Heard::Interrupt);
+                if self.speaker.pending_secs() > 0.05 {
+                    let check = self.voice_check(voice_of(&seg, seg.current()), seg.steps(), "interruption", strict).await;
+                    let mine = check.as_ref().is_none_or(|(ok, _)| *ok);
+                    // durée de parole et score au moment de couper (marge pour régler `STRICT_BARGE_SPEECH`) ; jamais
+                    // ce qui a été dit
+                    let parole = (seg.current().len() as f32 / RATE as f32 - PRE_ROLL).max(0.0);
+                    tracing::info!(parole_s = format!("{parole:.2}"), score = check.map(|(_, b)| format!("{:.2}", b.0)), strict, coupe = mine, "minutage : interruption");
+                    if !mine {
+                        stranger = true;
+                        shield.stranger(std::time::Instant::now());
+                    } else if self.speaker.pending_secs() > 0.05 {
+                        self.speaker.flush();
+                        let _ = out.send(Heard::Interrupt);
+                    }
                 }
             }
         }
