@@ -417,10 +417,12 @@ impl Ears {
             Some((_, x)) => (format!("{:.4}", x.rms), format!("{:.3}", x.peak), x.ms.to_string(), format!("{:.1}", x.gain)),
             None => ("—".into(), "—".into(), "—".into(), "—".into()),
         };
+        // jamais le texte entendu (le journal est écrit sur disque) : sa longueur seule
+        let texte_car = text.map_or(0, |t| t.chars().count());
         match (v, text) {
-            // réveil accordé : la raison, les scores et tout ce que Parakeet a entendu
-            (Verdict::Wake(_), _) => tracing::info!(decision = "accordé", raison = decision, voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte = text.unwrap_or("—"), parakeet_rms, parakeet_crete, parakeet_ms, gain, "réveil (fusion)"),
-            (_, Some(texte)) => tracing::info!(voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte, parakeet_rms, parakeet_crete, parakeet_ms, gain, decision, "réveil (fusion)"),
+            // réveil accordé : la raison, les scores et ce que Parakeet a reçu
+            (Verdict::Wake(_), _) => tracing::info!(decision = "accordé", raison = decision, voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte_car, parakeet_rms, parakeet_crete, parakeet_ms, gain, "réveil (fusion)"),
+            (_, Some(_)) => tracing::info!(voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, texte_car, parakeet_rms, parakeet_crete, parakeet_ms, gain, decision, "réveil (fusion)"),
             (_, None) => tracing::info!(voix, seuil_voix, mot, seuil_mot, plafond_mot, transcription = ?i.lexical, decision, "réveil (fusion)"),
         }
     }
@@ -559,6 +561,7 @@ impl Ears {
         let mut phrase_no: u64 = 0;
         let mut raw_total: u64 = 0;
         let mut was_active = false;
+        let mut was_talking = false;
         let mut want_voice = false;
         crate::headset::start();
         tracing::info!("écoute");
@@ -609,6 +612,11 @@ impl Ears {
                 }
             }
             let talking = self.speaker.pending_secs() > 0.05;
+            if talking != was_talking {
+                // horodatage seul : la voix d'Alfred commence ou finit de sortir du haut-parleur
+                tracing::info!(parle = talking, "minutage : son d'Alfred");
+                was_talking = talking;
+            }
             let active = *conversation.borrow();
             if active != was_active {
                 // fin de conversation : le son du Mac est rendu dès que le son discret du départ a fini de sortir

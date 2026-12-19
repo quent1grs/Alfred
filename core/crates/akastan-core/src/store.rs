@@ -250,6 +250,8 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
     /// Vecteurs de la recherche par le sens, en mémoire (voir [`crate::blocks::search`]).
     vectors: Arc<crate::blocks::search::Vectors>,
+    /// Noms à masquer avant le cloud, en mémoire (voir [`crate::anonymizer::NameBook`]).
+    names: Arc<crate::anonymizer::NameBook>,
 }
 
 impl Db {
@@ -309,7 +311,7 @@ impl Db {
         conn.execute_batch(SEARCH_SCHEMA)?;
         rebuild_fts(&conn, "notes_fts", "notes", notes)?;
         rebuild_fts(&conn, "episodes_fts", "episodes", episodes)?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)), vectors: Arc::default() })
+        Ok(Self { conn: Arc::new(Mutex::new(conn)), vectors: Arc::default(), names: Arc::default() })
     }
 
     /// Exécute `f` avec la connexion, sur un fil bloquant.
@@ -337,6 +339,10 @@ impl Db {
     }
 
     /// Vecteurs de la recherche par le sens propres à cette base.
+    pub fn names(&self) -> Arc<crate::anonymizer::NameBook> {
+        self.names.clone()
+    }
+
     pub fn vectors(&self) -> Arc<crate::blocks::search::Vectors> {
         self.vectors.clone()
     }

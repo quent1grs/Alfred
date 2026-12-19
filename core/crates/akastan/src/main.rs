@@ -10,6 +10,7 @@
 
 mod device;
 mod learn;
+mod logfile;
 mod screen_read;
 
 use std::sync::Arc;
@@ -21,10 +22,15 @@ use akastan_link::Identity;
 use akastan_link::proto::ProfileChoice;
 use tokio::sync::mpsc::unbounded_channel;
 
-/// Journal structuré : niveaux, durées, identifiants. Jamais de texte dicté ni généré (audit S6).
+/// Journal structuré : niveaux, durées, identifiants. Jamais de texte dicté ni généré (audit S6). Sur la sortie
+/// d'erreur et, sur Mac, dans `~/Library/Logs/alfred.log` (plafonné, voir [`logfile`]) : l'app lancée depuis le
+/// Finder n'a pas de sortie d'erreur lisible.
 fn logging() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     let filter = tracing_subscriber::EnvFilter::try_from_env("AKASTAN_LOG").unwrap_or_else(|_| "info,whisper_rs=warn,iroh=warn,noq=warn,swarm_discovery=warn".into());
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).with_target(false).try_init();
+    let file = logfile::CappedLog::default_path().map(|p| tracing_subscriber::fmt::layer().with_target(false).with_ansi(false).with_writer(std::sync::Mutex::new(logfile::CappedLog::open(p, logfile::CAP))));
+    let _ = tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer().with_target(false)).with(file).try_init();
 }
 
 fn main() {

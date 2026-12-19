@@ -230,7 +230,7 @@ impl LexicalQueue {
                 {
                     let v = std::time::Instant::now();
                     if let Some((again, heard)) = voxlock_retry(&mut vox, sample, &job.pcm, e).await {
-                        tracing::info!(texte_avant = %text, texte = %again, ms = v.elapsed().as_millis() as u64, entendu = heard == crate::fusion::Lexical::Heard, "mot « Alfred » : essai VoxLock après un refus");
+                        tracing::info!(texte_avant_car = text.chars().count(), texte_car = again.chars().count(), ms = v.elapsed().as_millis() as u64, entendu = heard == crate::fusion::Lexical::Heard, "mot « Alfred » : essai VoxLock après un refus");
                         if heard == crate::fusion::Lexical::Heard {
                             (text, lexical) = (again, heard);
                         }

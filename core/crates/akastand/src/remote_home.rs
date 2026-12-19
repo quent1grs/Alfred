@@ -449,8 +449,10 @@ impl RemoteHome {
                                 r
                             }
                         };
-                        c.session.note(&format!("[Akastan a répondu directement à « {said} » : {reply}]")).await;
-                        self.say_text(&reply).await;
+                        // la voix part tout de suite ; la note au cerveau s'écrit pendant qu'Alfred parle (la session
+                        // est empruntée par cette boucle, d'où `join!` plutôt qu'une tâche à part)
+                        let note = format!("[Akastan a répondu directement à « {said} » : {reply}]");
+                        tokio::join!(self.say_text(&reply), c.session.note(&note));
                         self.hud(HudCommand::Presence(Presence::Listening));
                         continue;
                     }

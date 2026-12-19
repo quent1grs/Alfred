@@ -14,21 +14,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use std::time::Duration;
 
-use akastan_core::anonymizer::{Tokenizer, restore};
+use akastan_core::anonymizer::{NameBook, Tokenizer, restore};
 use akastan_core::llm::ToolSpec;
 use serde_json::Value;
 
 pub type ToolFuture = Pin<Box<dyn Future<Output = Value> + Send>>;
 pub type ToolFn = Arc<dyn Fn(Value, CallCtx) -> ToolFuture + Send + Sync>;
-/// Reconnaissance d'entités par le modèle local : (texte trouvé, PERSON | ORG | ADDRESS).
-pub type NerFn = Arc<dyn Fn(String) -> Pin<Box<dyn Future<Output = Vec<(String, String)>> + Send>> + Send + Sync>;
 /// Le résultat de cet appel (selon ses arguments) est-il sensible ?
 pub type SensitiveFn = Arc<dyn Fn(&Value) -> bool + Send + Sync>;
-
-/// Au-delà, la reconnaissance d'entités est abandonnée pour ce résultat (les expressions régulières restent).
-const NER_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// Contexte transmis à chaque appel d'outil.
 #[derive(Clone, Copy, Debug)]
@@ -115,7 +109,8 @@ struct Guard {
     /// Une session cloud utilise cette boîte : les résultats sensibles sont pseudonymisés.
     on: AtomicBool,
     tok: Mutex<Tokenizer>,
-    ner: Mutex<Option<NerFn>>,
+    /// Noms connus à masquer (personnes relevées, profil) : recherche instantanée, sans modèle.
+    names: Mutex<Option<Arc<NameBook>>>,
 }
 
 /// Ensemble d'outils d'une conversation, avec son état de contamination.
@@ -162,9 +157,9 @@ impl ToolBox {
         self.tainted.store(true, Ordering::Relaxed);
     }
 
-    /// Reconnaissance d'entités locale pour la pseudonymisation (sans elle : expressions régulières seules).
-    pub fn set_ner(&self, ner: NerFn) {
-        *self.guard.ner.lock().unwrap_or_else(|e| e.into_inner()) = Some(ner);
+    /// Carnet des noms connus pour la pseudonymisation (sans lui : expressions régulières seules).
+    pub fn set_names(&self, names: Arc<NameBook>) {
+        *self.guard.names.lock().unwrap_or_else(|e| e.into_inner()) = Some(names);
     }
 
     /// Une session cloud s'ouvre sur cette boîte : pseudonymisation des résultats sensibles et des notes.
@@ -185,23 +180,27 @@ impl ToolBox {
         restore(text, tok.mapping())
     }
 
-    /// Pseudonymise un texte qui va vers le cloud (rien si aucune session cloud n'utilise cette boîte).
+    /// Pseudonymise un texte qui va vers le cloud (rien si aucune session cloud n'utilise cette boîte) :
+    /// expressions régulières puis noms connus, en local et sans attendre aucun modèle (moins d'une milliseconde ;
+    /// le modèle local expirait à chaque réveil et retardait la voix de 4 s).
     pub async fn protect(&self, text: &str) -> String {
+        self.shield(text, true)
+    }
+
+    fn shield(&self, text: &str, audit: bool) -> String {
         if !self.protected() || text.trim().is_empty() {
             return text.to_string();
         }
-        let ner = self.guard.ner.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let entities = match ner {
-            Some(f) => tokio::time::timeout(NER_TIMEOUT, f(text.to_string())).await.unwrap_or_else(|_| {
-                tracing::warn!("pseudonymisation : reconnaissance d'entités trop lente, expressions régulières seules");
-                Vec::new()
-            }),
-            None => Vec::new(),
-        };
+        let names = self.guard.names.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.index());
         let mut tok = self.guard.tok.lock().unwrap_or_else(|e| e.into_inner());
         let out = tok.regex_pass(text);
-        let out = tok.entity_pass(vec![out], entities).pop().unwrap_or_default();
-        tracing::info!(target: "akastan::audit", jetons = tok.mapping().len(), "contenu sensible pseudonymisé avant le cloud");
+        let out = match names {
+            Some(index) => tok.names_pass(&out, &index),
+            None => out,
+        };
+        if audit {
+            tracing::info!(target: "akastan::audit", jetons = tok.mapping().len(), "contenu sensible pseudonymisé avant le cloud");
+        }
         out
     }
 
@@ -214,13 +213,9 @@ impl ToolBox {
         }
     }
 
-    /// Passe déterministe seule (courriels, téléphones, IBAN, cartes), sans attendre le modèle local : pour la
-    /// consigne de la conversation, sur le chemin du premier mot d'Alfred.
+    /// Même pseudonymisation, sans ligne d'audit : pour la consigne de la conversation, à son ouverture.
     pub fn protect_quick(&self, text: &str) -> String {
-        if !self.protected() {
-            return text.to_string();
-        }
-        self.guard.tok.lock().unwrap_or_else(|e| e.into_inner()).regex_pass(text)
+        self.shield(text, false)
     }
 
     async fn protect_value(&self, v: Value) -> Value {
@@ -306,7 +301,9 @@ mod tests {
         // conversation locale : rien ne change
         assert_eq!(tb.call("mails", json!({})).await["de"], "jean@exemple.fr");
         tb.protect_for_cloud();
-        tb.set_ner(Arc::new(|t: String| Box::pin(async move { if t.contains("Jean") { vec![("Jean Dupont".into(), "PERSON".into())] } else { vec![] } })));
+        let book = Arc::new(NameBook::default());
+        book.set_people(["Jean Dupont".to_string()]);
+        tb.set_names(book);
         let out = tb.call("mails", json!({})).await;
         assert_eq!(out["de"], "[EMAIL_1]"); // « jean » minuscule dans l'adresse : déjà un jeton
         assert_eq!(out["objet"], "RDV");
@@ -315,5 +312,24 @@ mod tests {
         assert_eq!(tb.call("ecrire", json!({"a": "[EMAIL_1]"})).await["a"], "jean@exemple.fr");
         assert_eq!(tb.restore("Réponse à [EMAIL_1]."), "Réponse à jean@exemple.fr.");
         assert!(tb.protect("Jean Dupont a écrit").await.contains("[PERSON_1]"));
+    }
+
+    /// Pseudonymisation sans aucun modèle : noms connus (accents et casse ignorés), IBAN et courriels masqués en
+    /// moins de 5 ms, même sur un long texte.
+    #[tokio::test]
+    async fn protect_is_instant_without_a_model() {
+        let tb = ToolBox::new(vec![]);
+        tb.protect_for_cloud();
+        let book = Arc::new(NameBook::default());
+        book.set_people((0..500).map(|i| format!("Prénom{i} Nom{i}")).chain(["Hélène Martin".to_string()]));
+        tb.set_names(book);
+        let text = "Helene MARTIN écrit depuis helene@exemple.fr pour l'IBAN FR76 3000 6000 0112 3456 7890 189. ".repeat(40);
+        let t = std::time::Instant::now();
+        let out = tb.protect(&text).await;
+        let took = t.elapsed();
+        assert!(!out.contains("MARTIN") && !out.contains("helene@") && !out.contains("FR76"), "{}", &out[..200]);
+        assert!(out.starts_with("[PERSON_1] écrit depuis [EMAIL_1] pour l'IBAN [IBAN_1]."), "{}", &out[..120]);
+        assert!(took < std::time::Duration::from_millis(5), "{took:?}");
+        assert_eq!(tb.restore(&out), text);
     }
 }

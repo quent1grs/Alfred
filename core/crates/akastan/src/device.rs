@@ -387,9 +387,13 @@ impl Device {
                     });
                 }
                 Ok(Some(ToClient::Hud(cmd))) => {
+                    if let HudCommand::Presence(p) = &cmd {
+                        tracing::info!(etat = ?p, "minutage : HUD, présence d'Alfred");
+                    }
                     let _ = self.hud.send(cmd);
                 }
                 Ok(Some(ToClient::Conversation { active })) => {
+                    tracing::info!(active, "minutage : conversation");
                     let _ = self.conversation.send(active);
                 }
                 Ok(Some(ToClient::Flush { generation })) => {

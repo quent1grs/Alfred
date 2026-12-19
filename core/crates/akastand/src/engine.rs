@@ -94,8 +94,6 @@ pub struct Engine {
     /// Réglages personnels changés à la voix (et leur annulation) : un seul chemin, un verrou par profil.
     pub personal: Arc<crate::personal::Personal>,
     pub ollama: crate::ollama::OnDemand,
-    /// Reconnaissance d'entités locale, pour pseudonymiser ce qui part vers un cerveau cloud.
-    pub ner: akastan_brain::tools::NerFn,
     pub notes: Notes,
     /// Mémoire de travail en blocs (tenue par Alfred, rangée la nuit).
     pub blocks: akastan_core::blocks::Blocks,
@@ -322,7 +320,7 @@ impl Engine {
         let recent_alerts = akastan_core::proactive::RecentAlerts::default();
         let prepared: Prepared = Default::default();
         let escalation = Arc::new(Escalate { actions: actions.clone(), db: db.clone(), prepared: prepared.clone(), hud: hud.clone(), recent: recent_alerts.clone(), home: home.clone(), phone: phone.clone(), settings: settings.clone() });
-        let (judge_router, ner_router) = (router.clone(), router.clone());
+        let judge_router = router.clone();
         // Ollama à la demande, réveillé seulement quand le Vigile a du nouveau à trier
         let on_demand = if local.kind == akastan_core::settings::ProviderKind::Ollama { crate::ollama::OnDemand::new(&local.base_url) } else { crate::ollama::OnDemand::external(&local.base_url) };
         let wake = on_demand.clone();
@@ -371,14 +369,7 @@ impl Engine {
             mcp_catalog: Arc::new(RwLock::new(Vec::new())),
             mcp_read_only: RwLock::new(Default::default()),
             phone,
-            ollama: on_demand.clone(),
-            ner: {
-                let (router, ollama) = (ner_router, on_demand);
-                Arc::new(move |text: String| {
-                    let (router, ollama) = (router.clone(), ollama.clone());
-                    Box::pin(async move { if ollama.ensure().await { router.entities(&text).await } else { Vec::new() } })
-                })
-            },
+            ollama: on_demand,
             notes,
             blocks,
             journal,
@@ -397,6 +388,11 @@ impl Engine {
         engine.tasks.spawn(crate::embedder::indexer(engine.db.clone()));
         engine.phone.set_engine(&engine);
         engine.actions.set_judge(Arc::new(LocalJudge { router: judge_router, ollama: engine.ollama.clone(), model: local_model.clone() }));
+        // noms à masquer avant le cloud : fiches des personnes et profil, en mémoire (aucun modèle à attendre)
+        if let Err(e) = akastan_core::people::load_names(&engine.db).await {
+            tracing::warn!(erreur = %e, "carnet des noms");
+        }
+        engine.profile_names(&s);
         engine.clone().spawn_background();
         Ok(engine)
     }

@@ -357,7 +357,7 @@ impl Engine {
             return;
         }
         let tools = alfred::background_toolbox(self.actions.clone(), self.weather.clone());
-        tools.set_ner(self.ner.clone());
+        tools.set_names(self.db.names());
         let system = persona::watcher(Utc::now(), tz);
         let last = match (&w.last_at, w.last_said.is_empty()) {
             (Some(t), false) => format!("Ton dernier compte rendu ({}) : {}", t.with_timezone(&tz).format("%d/%m %H:%M"), w.last_said),

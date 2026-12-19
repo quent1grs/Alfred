@@ -86,7 +86,22 @@ pub async fn rebuild(db: &Db, observed: HashMap<String, Observed>, me: &str) -> 
         Ok(())
     })
     .await?;
+    load_names(db).await?;
     Ok(keys)
+}
+
+/// Recharge le carnet des noms à masquer avant le cloud ([`Db::names`]) depuis les fiches.
+pub async fn load_names(db: &Db) -> Result<usize> {
+    let names: Vec<String> = db
+        .call(|c| {
+            let mut st = c.prepare("SELECT name FROM people WHERE name <> ''")?;
+            let rows = st.query_map([], |r| r.get(0))?.collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(rows)
+        })
+        .await?;
+    let n = names.len();
+    db.names().set_people(names);
+    Ok(n)
 }
 
 pub async fn list(db: &Db, limit: usize) -> Result<Vec<Person>> {
@@ -112,7 +127,9 @@ pub async fn forget(db: &Db, who: &str) -> Result<usize> {
     if w.chars().count() < 2 {
         return Ok(0);
     }
-    db.call(move |c| {
+    // le carnet des noms en mémoire est purgé tout de suite, avant même la base
+    db.names().forget(&w);
+    let n = db.call(move |c| {
         let tx = c.transaction()?;
         let hits: Vec<String> = {
             let mut st = tx.prepare("SELECT address, name FROM people")?;
@@ -126,7 +143,10 @@ pub async fn forget(db: &Db, who: &str) -> Result<usize> {
         tx.commit()?;
         Ok(hits.len())
     })
-    .await
+    .await?;
+    // fiches oubliées par leur adresse : leur nom quitte aussi le carnet en mémoire
+    load_names(db).await?;
+    Ok(n)
 }
 
 /// Ce que Monsieur a demandé d'oublier (jamais réappris).
@@ -154,6 +174,26 @@ mod tests {
         assert!(colleague > 20.0);
         assert!(prospect < 3.0);
         assert!(automated("no-reply@sncf.fr"));
+    }
+
+    /// Noms des fiches masqués avant le cloud sans aucun modèle, en moins de 5 ms, avec IBAN et courriels ;
+    /// une fiche oubliée quitte aussitôt le carnet en mémoire.
+    #[tokio::test]
+    async fn people_names_are_masked_instantly() {
+        let db = Db::memory().unwrap();
+        let mut o = HashMap::new();
+        o.insert("andre@x.fr".to_string(), Observed { name: "André Lefèvre".into(), ..obs(5, 5, 1, &[30]) });
+        rebuild(&db, o, "moi@x.fr").await.unwrap();
+        let text = "Andre LEFEVRE demande un virement sur FR76 3000 6000 0112 3456 7890 189, réponse à andre@x.fr. Lefèvre attend.";
+        let t = std::time::Instant::now();
+        let mut tok = crate::anonymizer::Tokenizer::default();
+        let out = tok.regex_pass(text);
+        let out = tok.names_pass(&out, &db.names().index());
+        let took = t.elapsed();
+        assert_eq!(out, "[PERSON_1] demande un virement sur [IBAN_1], réponse à [EMAIL_1]. [PERSON_2] attend.");
+        assert!(took < std::time::Duration::from_millis(5), "{took:?}");
+        forget(&db, "andre@x.fr").await.unwrap();
+        assert!(db.names().index().is_empty(), "fiche oubliée par son adresse : nom retiré de la mémoire");
     }
 
     #[tokio::test]
