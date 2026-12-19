@@ -591,6 +591,9 @@ impl Device {
                     Heard::Noisy { dba } => {
                         remote.send(ToCore::Noisy { dba });
                     }
+                    Heard::Hearing { active } => {
+                        remote.send(ToCore::Hearing { active });
+                    }
                 }
             }
         });

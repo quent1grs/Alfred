@@ -66,6 +66,9 @@ pub enum HomeCommand {
     Act { text: String, speak: bool },
     /// Monsieur coupe la parole à Alfred (son appareil a déjà vidé le haut-parleur).
     Interrupt,
+    /// Monsieur commence une phrase (`true`) ou elle est écartée (`false`) : la conversation reste ouverte entre
+    /// les deux (voir [`Heard::Hearing`]).
+    Hearing(bool),
     /// Phrase fixe dite telle quelle, sans passer par le cerveau (« Débrief annulé. ») ; `note` est notée pour Alfred.
     Say { text: String, note: String },
     Stop,
@@ -212,6 +215,18 @@ pub enum Heard {
     Interrupt,
     /// Bruit ambiant continu depuis 5 minutes (dB(A) estimés) : le noyau peut proposer le mode open space.
     Noisy { dba: f32 },
+    /// Conversation ouverte : Monsieur commence une phrase (`true`), ou sa phrase est écartée sans être envoyée
+    /// (`false` : autre voix, rien de transcrit). Le noyau ne ferme pas la conversation pendant ce temps (19/12,
+    /// 11:25:44 : fermée 150 ms avant la fin de la transcription). Une phrase envoyée y met fin d'elle-même.
+    Hearing { active: bool },
+}
+
+/// Réponse courte (« oui », « merci », « et demain ? ») dans une conversation déjà ouverte par la voix de Monsieur,
+/// hors open space : trop courte pour une fenêtre d'empreinte entière (1,4 s), son score n'est pas fiable (19/12,
+/// 11:25:44 : 0,8 s, 3,26, Alfred muet) ; elle n'est pas rejetée. Le réveil, l'interruption et l'open space gardent
+/// la vérification.
+fn short_reply_trusted(active: bool, shielded: bool, len: usize, steps: &[(std::ops::Range<usize>, f32)]) -> bool {
+    active && !shielded && !crate::speaker::voiced_windows(len, steps, VOICED_PROB).iter().any(|w| w.len() >= crate::speaker::WINDOW_SAMPLES)
 }
 
 /// Écoute de l'appareil (voie rapide, temps réel) : micro → annulation de l'écho du Mac → détection de voix → fin
@@ -895,6 +910,9 @@ impl Ears {
                     barging = talking;
                     stranger = false;
                     vouched = false;
+                    if active {
+                        let _ = out.send(Heard::Hearing { active: true });
+                    }
                     // réveil d'une phrase précédente : oublié (celui du mot qui ouvre cette phrase reste)
                     if woke.is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(1)) {
                         woke = None;
@@ -924,10 +942,12 @@ impl Ears {
                             let _ = out.send(Heard::Interrupt);
                         }
                     }
+                    let _ = out.send(Heard::Hearing { active: false });
                 }
                 Seg::Done(_) if stranger => {
                     stranger = false;
                     transcript.reset();
+                    let _ = out.send(Heard::Hearing { active: false });
                     tracing::info!("phrase d'une autre voix pendant qu'Alfred parlait : ignorée");
                 }
                 Seg::Done(rec) => {
@@ -949,16 +969,20 @@ impl Ears {
                         // (la conversation reste ouverte). L'empreinte tourne pendant la fin de la transcription.
                         let steps = seg.steps().to_vec();
                         let raw = voice_of(&seg, &rec).to_vec();
+                        let short = short_reply_trusted(active, mode.on(), raw.len(), &steps);
                         if vouched_now {
                             tracing::info!("voix de Monsieur : déjà vérifiée à l'interruption");
+                        } else if short {
+                            tracing::info!(parole_s = format!("{secs:.1}"), "voix de Monsieur : réponse courte en conversation, empreinte non exigée");
                         }
-                        let mine = async { vouched_now || self.is_monsieur(&raw, &steps, "phrase", false).await };
+                        let mine = async { vouched_now || short || self.is_monsieur(&raw, &steps, "phrase", false).await };
                         if self.scribe.load(Relaxed) {
                             transcript.reset();
                             if mine.await {
                                 self.send(&out, Heard::Audio { pcm: rec, wake: !active }, ended, pause);
                             } else {
                                 shield.stranger(std::time::Instant::now());
+                                let _ = out.send(Heard::Hearing { active: false });
                                 tracing::info!("phrase d'une autre voix : ignorée");
                             }
                             continue;
@@ -966,10 +990,13 @@ impl Ears {
                         let (said, mine) = tokio::join!(self.finish(&mut transcript, &rec), mine);
                         if !mine {
                             shield.stranger(std::time::Instant::now());
+                            let _ = out.send(Heard::Hearing { active: false });
                             tracing::info!("phrase d'une autre voix : ignorée");
                             continue;
                         }
-                        if !said.trim().is_empty() {
+                        if said.trim().is_empty() {
+                            let _ = out.send(Heard::Hearing { active: false });
+                        } else {
                             self.send(&out, Heard::Utterance { text: said, wake: !active }, ended, pause);
                         }
                         continue;
@@ -1091,6 +1118,19 @@ impl Ears {
 #[cfg(test)]
 mod barge_tests {
     use super::*;
+
+    /// Réponse courte en conversation, hors open space : acceptée sans empreinte ; au réveil, en open space ou dès
+    /// qu'une fenêtre entière de 1,4 s existe, l'empreinte reste exigée.
+    #[test]
+    fn short_replies_in_conversation_skip_the_voice_print() {
+        let voiced = |len: usize| vec![(0..len, 0.95_f32)];
+        let short = (RATE as f32 * 0.8) as usize; // « et demain ? »
+        assert!(short_reply_trusted(true, false, short, &voiced(short)), "conversation ouverte, pièce calme");
+        assert!(!short_reply_trusted(false, false, short, &voiced(short)), "réveil : toujours vérifié");
+        assert!(!short_reply_trusted(true, true, short, &voiced(short)), "open space : toujours vérifié");
+        let long = (RATE as f32 * 1.6) as usize;
+        assert!(!short_reply_trusted(true, false, long, &voiced(long)), "fenêtre entière disponible : vérifiée");
+    }
 
     /// Reste d'écho d'une vidéo (0,0015 RMS) : jamais de la parole ; la voix de Monsieur après annulation (0,006) :
     /// oui.

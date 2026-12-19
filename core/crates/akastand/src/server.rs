@@ -294,6 +294,7 @@ impl Core {
                     tokio::spawn(async move { hub.heard_audio(&id, &pcm16, wake).await });
                 }
                 ToCore::Interrupt => hub.interrupt(),
+                ToCore::Hearing { active } => hub.hearing(active),
                 ToCore::Activity { idle_secs } => hub.activity(&device.id, idle_secs),
                 ToCore::Noisy { dba } => {
                     let engine = hub.engine.clone();

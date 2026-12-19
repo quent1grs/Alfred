@@ -16,12 +16,21 @@ use regex::Regex;
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
-use crate::imap::{Imap, quote};
+use crate::imap::{Imap, Untagged, quote};
 use crate::{Connector, Error, Result};
 
 const HOST: &str = "imap.gmail.com";
 const QUERY: &str = "in:inbox is:unread newer_than:2d -category:promotions -category:social";
 const PEEK: usize = 65536;
+/// Début du texte rapatrié pour un extrait (recherche d'Alfred, ≈ 400 caractères rendus) : 8 Ko au lieu de 64.
+const BRIEF_TEXT: usize = 8192;
+/// Au-delà, un appel Gmail est noté avec la durée de chaque étape (jamais la recherche ni les mails).
+const SLOW_CALL: Duration = Duration::from_secs(1);
+/// Connexion de commande gardée ouverte au plus ceci sans servir : au-delà, une nouvelle (Gmail ferme les sessions
+/// inactives, et une connexion morte sans fermeture ferait attendre jusqu'à `REUSE_CHECK`).
+const KEEP_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Sélection du dossier sur une connexion gardée : au-delà, elle est tenue pour morte et rouverte.
+const REUSE_CHECK: Duration = Duration::from_secs(5);
 /// En-têtes du relevé des personnes ; `LIST-ID` et `LIST-UNSUBSCRIBE` signalent un envoi de masse.
 const PEOPLE_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO DATE LIST-ID LIST-UNSUBSCRIBE)]";
 
@@ -55,6 +64,82 @@ pub struct Mail {
 static INVOICE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\b(factures?|invoices?|avis d.[ée]ch[ée]ance|[ée]ch[ée]ancier|[àa] payer|montant d[ûu]|re[çc]u de paiement|quittance|relev[ée] de compte|pr[ée]l[èe]vement)\b").unwrap()
 });
+
+/// Message d'une réponse FETCH : le littéral unique, ou l'en-tête suivi du début du texte (extrait borné, voir
+/// [`BRIEF_TEXT`]), dans l'ordre où le serveur les a rendus.
+fn fetched_message(u: &Untagged) -> Option<std::borrow::Cow<'_, [u8]>> {
+    match u.literals.as_slice() {
+        [] => None,
+        [one] => Some(std::borrow::Cow::Borrowed(one.as_slice())),
+        [a, b, ..] => {
+            let header_first = match (u.line.find("BODY[HEADER]"), u.line.find("BODY[TEXT]")) {
+                (Some(h), Some(t)) => h < t,
+                _ => true,
+            };
+            let (head, text) = if header_first { (a, b) } else { (b, a) };
+            Some(std::borrow::Cow::Owned([head.as_slice(), text.as_slice()].concat()))
+        }
+    }
+}
+
+/// Erreur qui laisse la connexion dans un état inconnu (réseau, délai, fermeture) : elle n'est pas gardée. Un refus
+/// du serveur (`NO`, `BAD`) ou une valeur refusée avant l'envoi la laisse utilisable.
+fn broken(e: &Error) -> bool {
+    matches!(e, Error::Imap(t) if !(t.starts_with("NO") || t.starts_with("BAD") || t.contains("refus")))
+}
+
+/// Voie d'une commande Gmail : celles d'Alfred (Monsieur attend la réponse) ne passent jamais derrière un relevé de
+/// fond (19/12, 11:25:09 : `gmail.search` 20,4 s, probablement derrière le relevé des nouveaux mails et des boucles
+/// ouvertes, borné à 20 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Interactive,
+    Background,
+}
+
+impl Lane {
+    fn label(self) -> &'static str {
+        match self {
+            Lane::Interactive => "alfred",
+            Lane::Background => "fond",
+        }
+    }
+}
+
+/// Une connexion de commande gardée par voie (l'IDLE a la sienne) : trois sessions au plus chez Gmail. Une commande
+/// à la fois par voie.
+struct Lanes<C> {
+    interactive: Mutex<Option<C>>,
+    background: Mutex<Option<C>>,
+}
+
+impl<C> Default for Lanes<C> {
+    fn default() -> Self {
+        Self { interactive: Mutex::new(None), background: Mutex::new(None) }
+    }
+}
+
+impl<C> Lanes<C> {
+    /// La voie, et le temps passé à l'attendre.
+    async fn take(&self, lane: Lane) -> (tokio::sync::MutexGuard<'_, Option<C>>, Duration) {
+        let t0 = std::time::Instant::now();
+        let g = match lane {
+            Lane::Interactive => self.interactive.lock().await,
+            Lane::Background => self.background.lock().await,
+        };
+        (g, t0.elapsed())
+    }
+}
+
+/// Connexion de commande gardée ouverte.
+struct Kept {
+    imap: Imap,
+    used: std::time::Instant,
+}
+
+async fn quiet_logout(c: Imap) {
+    let _ = tokio::time::timeout(Duration::from_secs(3), c.logout()).await;
+}
 
 /// Analyse une réponse UID FETCH (méta dans la ligne, message dans le littéral).
 pub fn parse_fetch(line: &str, raw: &[u8]) -> Option<Mail> {
@@ -158,8 +243,8 @@ pub struct Gmail {
     loops: Mutex<(Option<std::time::Instant>, Vec<Value>)>,
     /// État de la surveillance en temps réel (IDLE), pour Alfred Medic.
     health: std::sync::Mutex<WatchHealth>,
-    /// Une seule session de commande à la fois (l'IDLE a sa propre connexion).
-    lock: Mutex<()>,
+    /// Connexions de commande gardées ouvertes, une pour Alfred et une pour les relevés de fond (l'IDLE a la sienne).
+    lanes: Lanes<Kept>,
 }
 
 impl Gmail {
@@ -176,7 +261,7 @@ impl Gmail {
             unread: Mutex::new(Vec::new()),
             loops: Mutex::new((None, Vec::new())),
             health: Default::default(),
-            lock: Mutex::new(()),
+            lanes: Lanes::default(),
         })
     }
 
@@ -201,22 +286,62 @@ impl Gmail {
         self.folders.lock().await.iter().find(|(u, _)| u == use_).map(|(_, n)| n.clone()).unwrap_or_else(|| default.into())
     }
 
-    /// Ouvre une session sur « Tous les messages », exécute `f`, ferme.
-    async fn with<T, F>(&self, readonly: bool, f: F) -> Result<T>
+    /// Exécute `f` sur « Tous les messages », sur la connexion gardée de la voie (sélection refaite à chaque appel :
+    /// la boîte vue est toujours à jour) ; une connexion fermée par le serveur est rouverte sans erreur. Au-delà de
+    /// [`SLOW_CALL`], la durée de chaque étape est notée.
+    async fn with<T, F>(&self, lane: Lane, readonly: bool, f: F) -> Result<T>
     where
         F: for<'a> FnOnce(&'a mut Imap) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
     {
-        let _g = self.lock.lock().await;
-        let mut c = self.open().await?;
-        let all = self.folder("\\All", "\"[Gmail]/All Mail\"").await;
-        c.command(&format!("{} {all}", if readonly { "EXAMINE" } else { "SELECT" })).await?;
-        let r = f(&mut c).await;
-        c.logout().await;
+        let t0 = std::time::Instant::now();
+        let (mut slot, waited) = self.lanes.take(lane).await;
+        let verb = if readonly { "EXAMINE" } else { "SELECT" };
+        let mut kept = match slot.take() {
+            Some(k) if k.used.elapsed() < KEEP_IDLE => Some(k),
+            Some(k) => {
+                tokio::spawn(quiet_logout(k.imap));
+                None
+            }
+            None => None,
+        };
+        let t1 = std::time::Instant::now();
+        if let Some(k) = kept.as_mut() {
+            let all = self.folder("\\All", "\"[Gmail]/All Mail\"").await;
+            if !matches!(tokio::time::timeout(REUSE_CHECK, k.imap.command(&format!("{verb} {all}"))).await, Ok(Ok(_))) {
+                kept = None; // fermée par le serveur ou muette : une nouvelle
+            }
+        }
+        let reused = kept.is_some();
+        let select = t1.elapsed();
+        let t2 = std::time::Instant::now();
+        let mut k = match kept {
+            Some(k) => k,
+            None => {
+                let mut c = self.open().await?;
+                let all = self.folder("\\All", "\"[Gmail]/All Mail\"").await;
+                c.command(&format!("{verb} {all}")).await?;
+                Kept { imap: c, used: std::time::Instant::now() }
+            }
+        };
+        let connect = t2.elapsed();
+        let t3 = std::time::Instant::now();
+        let r = f(&mut k.imap).await;
+        let request = t3.elapsed();
+        if !r.as_ref().err().is_some_and(broken) {
+            k.used = std::time::Instant::now();
+            *slot = Some(k);
+        }
+        if t0.elapsed() > SLOW_CALL {
+            let ms = |d: Duration| d.as_millis() as u64;
+            tracing::info!(voie = lane.label(), attente_ms = ms(waited), selection_ms = ms(select), connexion_ms = ms(connect), requete_ms = ms(request), reprise = reused, "Gmail : appel lent");
+        }
         r
     }
 
-    async fn search_in(c: &mut Imap, query: &str, limit: usize) -> Result<Vec<Mail>> {
-        Self::fetch_matching(c, query, limit, &format!("BODY.PEEK[]<0.{PEEK}>")).await
+    /// `brief` : en-tête et début du texte seulement ([`BRIEF_TEXT`]), pour un extrait ; sinon 64 Ko du message.
+    async fn search_in(c: &mut Imap, query: &str, limit: usize, brief: bool) -> Result<Vec<Mail>> {
+        let body = if brief { format!("BODY.PEEK[HEADER] BODY.PEEK[TEXT]<0.{BRIEF_TEXT}>") } else { format!("BODY.PEEK[]<0.{PEEK}>") };
+        Self::fetch_matching(c, query, limit, &body).await
     }
 
     /// Mails de la recherche Gmail `query` (les `limit` plus récents), avec la partie `body` (`BODY.PEEK[…]`).
@@ -227,14 +352,20 @@ impl Gmail {
             return Ok(vec![]);
         }
         let resp = c.command(&format!("UID FETCH {} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS {body})", uids.join(","))).await?;
-        let mut out: Vec<Mail> = resp.iter().filter(|u| u.line.contains("FETCH")).filter_map(|u| parse_fetch(&u.line, u.literals.first()?)).collect();
+        let mut out: Vec<Mail> = resp.iter().filter(|u| u.line.contains("FETCH")).filter_map(|u| parse_fetch(&u.line, &fetched_message(u)?)).collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.uid.parse::<u64>().unwrap_or(0)));
         Ok(out)
     }
 
+    /// Recherche de fond (relevé, Alfred Medic) : 64 Ko de chaque message.
     pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<Mail>> {
+        self.search_on(Lane::Background, query, limit, false).await
+    }
+
+    /// Recherche sur la voie `lane` ; `brief` : extrait seulement (voir [`Gmail::search_in`]).
+    pub async fn search_on(&self, lane: Lane, query: &str, limit: usize, brief: bool) -> Result<Vec<Mail>> {
         let q = query.to_string();
-        self.with(true, move |c| Box::pin(async move { Self::search_in(c, &q, limit).await })).await
+        self.with(lane, true, move |c| Box::pin(async move { Self::search_in(c, &q, limit, brief).await })).await
     }
 
     /// Comme [`Gmail::search`], mais seulement les en-têtes nécessaires au relevé des personnes : expéditeur,
@@ -242,7 +373,7 @@ impl Gmail {
     /// `subject` et `attachments` restent vides.
     pub async fn headers(&self, query: &str, limit: usize) -> Result<Vec<Mail>> {
         let q = query.to_string();
-        let mut out = self.with(true, move |c| Box::pin(async move { Self::fetch_matching(c, &q, limit, PEOPLE_HEADERS).await })).await?;
+        let mut out = self.with(Lane::Background, true, move |c| Box::pin(async move { Self::fetch_matching(c, &q, limit, PEOPLE_HEADERS).await })).await?;
         for m in &mut out {
             m.subject.clear(); // non demandé au serveur : pas de « (sans objet) » trompeur
         }
@@ -251,8 +382,8 @@ impl Gmail {
 
     /// Boucles ouvertes : mails envoyés il y a 3 à 21 jours dont le fil n'a rien reçu depuis (le dernier message
     /// du fil est encore de Monsieur). Envois de masse et adresses « no-reply » exclus.
-    pub async fn open_loops(&self) -> Result<Vec<Value>> {
-        let sent = self.search("in:sent newer_than:21d", 40).await?;
+    pub async fn open_loops(&self, lane: Lane) -> Result<Vec<Value>> {
+        let sent = self.search_on(lane, "in:sent newer_than:21d", 40, false).await?;
         let mine: std::collections::HashSet<String> = sent.iter().map(|m| m.uid.clone()).collect();
         let candidates: Vec<Mail> = sent
             .into_iter()
@@ -264,7 +395,7 @@ impl Gmail {
             candidates.into_iter().filter(|m| seen.insert(m.thread_id.clone())).map(|m| (m.thread_id.clone(), m)).take(20).collect()
         };
         let open = self
-            .with(true, move |c| {
+            .with(lane, true, move |c| {
                 Box::pin(async move {
                     let mut out = Vec::new();
                     for (tid, m) in threads {
@@ -289,7 +420,7 @@ impl Gmail {
     /// l'ouverture d'une conversation).
     async fn refresh_loops(&self) {
         let fresh = self.loops.lock().await.0.is_some_and(|t| t.elapsed() < Duration::from_secs(6 * 3600));
-        if !fresh && let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), self.open_loops()).await {
+        if !fresh && let Ok(Err(e)) = tokio::time::timeout(Duration::from_secs(20), self.open_loops(Lane::Background)).await {
             tracing::warn!(erreur = %e, "Gmail : boucles ouvertes");
         }
     }
@@ -299,7 +430,7 @@ impl Gmail {
     pub async fn save_attachments(&self, msgid: &str, folder: &str) -> Result<Vec<String>> {
         let id = msgid.to_string();
         let raw = self
-            .with(true, move |c| {
+            .with(Lane::Interactive, true, move |c| {
                 Box::pin(async move {
                     let uid = Self::uid_for(c, &id).await?;
                     let resp = c.command(&format!("UID FETCH {uid} (BODY.PEEK[])")).await?;
@@ -419,7 +550,7 @@ impl Gmail {
 
     async fn original(&self, p: &Value) -> Result<Option<Mail>> {
         let Some(id) = p["reply_to_message_id"].as_str().filter(|s| !s.is_empty()).map(String::from) else { return Ok(None) };
-        self.with(true, move |c| {
+        self.with(Lane::Interactive, true, move |c| {
             Box::pin(async move {
                 let uid = Self::uid_for(c, &id).await?;
                 let resp = c.command(&format!("UID FETCH {uid} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS BODY.PEEK[]<0.{PEEK}>)")).await?;
@@ -491,7 +622,7 @@ impl Connector for Gmail {
         vec![
             ActionSpec::new("gmail.boucles", "Boucles ouvertes : mails que Monsieur a envoyés il y a 3 à 21 jours et restés sans réponse (pour proposer une relance).", json!({"type": "object", "properties": {}}), move |_| {
                 let g = f.clone();
-                async move { Ok(json!(g.open_loops().await?)) }
+                async move { Ok(json!(g.open_loops(Lane::Interactive).await?)) }
             })
             .read_only(),
             ActionSpec::new("gmail.pieces_ranger", "Enregistrer les pièces jointes d'un mail dans un dossier de Documents (« Impôts/2026 », « Factures »…).", json!({"type": "object", "required": ["message_id", "dossier"], "properties": {"message_id": {"type": "string"}, "dossier": {"type": "string", "description": "sous-dossier de Documents"}}}), move |p: Value| {
@@ -505,8 +636,10 @@ impl Connector for Gmail {
             ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail).", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "complet": {"type": "boolean", "description": "corps jusqu'à 1 500 caractères au lieu d'un extrait de 400"}}}), move |p: Value| {
                 let g = a.clone();
                 async move {
-                    let msgs = g.search(p["query"].as_str().unwrap_or("in:inbox"), 10).await?;
-                    let cap = if p["complet"].as_bool().unwrap_or(false) { 1500 } else { 400 };
+                    let full = p["complet"].as_bool().unwrap_or(false);
+                    // Monsieur attend : voie d'Alfred ; un extrait ne rapatrie que le début du texte
+                    let msgs = g.search_on(Lane::Interactive, p["query"].as_str().unwrap_or("in:inbox"), 10, !full).await?;
+                    let cap = if full { 1500 } else { 400 };
                     Ok(json!(msgs.iter().map(|m| json!({"id": m.id, "fil": m.thread_id, "de": m.from, "objet": m.subject, "date": m.date, "facture": m.invoice, "pieces_jointes": m.attachments, "extrait": m.snippet.chars().take(cap).collect::<String>()})).collect::<Vec<_>>()))
                 }
             })
@@ -515,7 +648,7 @@ impl Connector for Gmail {
                 let g = b.clone();
                 async move {
                     let (id, label, archive) = (p["message_id"].as_str().unwrap_or_default().to_string(), p["label"].as_str().unwrap_or_default().to_string(), p["archive"].as_bool().unwrap_or(false));
-                    g.with(false, move |c| Box::pin(async move {
+                    g.with(Lane::Interactive, false, move |c| Box::pin(async move {
                         let uid = Gmail::uid_for(c, &id).await?;
                         c.command(&format!("UID STORE {uid} +X-GM-LABELS ({})", quote(&label)?)).await?;
                         if archive {
@@ -532,7 +665,7 @@ impl Connector for Gmail {
                 let g = c.clone();
                 async move {
                     let id = p["message_id"].as_str().unwrap_or_default().to_string();
-                    g.with(false, move |c| Box::pin(async move {
+                    g.with(Lane::Interactive, false, move |c| Box::pin(async move {
                         let uid = Gmail::uid_for(c, &id).await?;
                         c.command(&format!("UID STORE {uid} +FLAGS (\\Seen)")).await?;
                         Ok(())
@@ -547,7 +680,7 @@ impl Connector for Gmail {
                     let original = g.original(&p).await?;
                     let msg = g.build(&p, original.as_ref())?.formatted();
                     let drafts = g.folder("\\Drafts", "\"[Gmail]/Drafts\"").await;
-                    g.with(false, move |c| Box::pin(async move { c.append(&drafts, "\\Draft", &msg).await })).await?;
+                    g.with(Lane::Interactive, false, move |c| Box::pin(async move { c.append(&drafts, "\\Draft", &msg).await })).await?;
                     Ok(json!({"ok": true}))
                 }
             })
@@ -582,6 +715,58 @@ impl Connector for Gmail {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Une recherche d'Alfred ne reste jamais derrière un relevé de fond long ; deux relevés de fond, eux, passent
+    /// l'un après l'autre.
+    #[tokio::test]
+    async fn interactive_never_waits_behind_background() {
+        let lanes: Arc<Lanes<u32>> = Arc::default();
+        let (held, ready) = tokio::sync::oneshot::channel();
+        let l = lanes.clone();
+        let survey = tokio::spawn(async move {
+            let (mut g, _) = l.take(Lane::Background).await;
+            *g = Some(1);
+            let _ = held.send(());
+            tokio::time::sleep(Duration::from_secs(20)).await; // relevé de fond qui dure
+        });
+        ready.await.unwrap();
+        let (g, waited) = tokio::time::timeout(Duration::from_millis(50), lanes.take(Lane::Interactive)).await.expect("la voie d'Alfred attend le relevé de fond");
+        assert!(waited < Duration::from_millis(50));
+        assert!(g.is_none(), "chaque voie a sa propre connexion");
+        drop(g);
+        assert!(tokio::time::timeout(Duration::from_millis(50), lanes.take(Lane::Background)).await.is_err(), "une commande de fond à la fois");
+        survey.abort();
+    }
+
+    /// Extrait : en-tête et début du texte recollés dans l'ordre du serveur, analysés comme un message entier.
+    #[test]
+    fn brief_fetch_joins_header_and_text() {
+        let head = b"From: Claire <claire@example.com>\r\nSubject: Rendez-vous\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n".to_vec();
+        let text = b"Bonjour, demain 10 h ?\r\n".to_vec();
+        for (line, literals) in [
+            ("* 3 FETCH (UID 9 X-GM-MSGID 77 X-GM-THRID 70 BODY[HEADER] {98} BODY[TEXT]<0> {24})", vec![head.clone(), text.clone()]),
+            ("* 3 FETCH (UID 9 X-GM-MSGID 77 X-GM-THRID 70 BODY[TEXT]<0> {24} BODY[HEADER] {98})", vec![text.clone(), head.clone()]),
+        ] {
+            let u = Untagged { line: line.into(), literals };
+            let m = parse_fetch(&u.line, &fetched_message(&u).unwrap()).unwrap();
+            assert_eq!((m.uid.as_str(), m.subject.as_str(), m.from_address.as_str()), ("9", "Rendez-vous", "claire@example.com"));
+            assert_eq!(m.snippet, "Bonjour, demain 10 h ?");
+        }
+        let flags_only = Untagged { line: "* 4 FETCH (FLAGS (\\Seen))".into(), literals: vec![] };
+        assert!(fetched_message(&flags_only).is_none(), "notification sans message : ignorée");
+    }
+
+    /// Une connexion n'est gardée qu'après un refus du serveur, jamais après une erreur de transport.
+    #[test]
+    fn only_transport_errors_drop_the_connection() {
+        for gone in ["connexion fermée", "deadline has elapsed", "Connection reset by peer (os error 54)"] {
+            assert!(broken(&Error::Imap(gone.into())), "{gone}");
+        }
+        for fine in ["NO [NONEXISTENT] Unknown Mailbox", "BAD Could not parse command", "caractère de contrôle refusé dans une valeur IMAP"] {
+            assert!(!broken(&Error::Imap(fine.into())), "{fine}");
+        }
+        assert!(!broken(&Error::Remote("message 12 introuvable".into())));
+    }
 
     #[test]
     fn parses_fetch_response() {

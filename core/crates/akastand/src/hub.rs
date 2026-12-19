@@ -259,6 +259,11 @@ impl Hub {
         let _ = self.home.send(HomeCommand::Interrupt);
     }
 
+    /// Monsieur commence une phrase, ou elle est écartée (voir [`akastan_link::proto::ToCore::Hearing`]).
+    pub fn hearing(&self, active: bool) {
+        let _ = self.home.send(HomeCommand::Hearing(active));
+    }
+
     pub async fn event(&self, id: &str, ev: HudEvent) {
         match ev {
             HudEvent::Summon => {

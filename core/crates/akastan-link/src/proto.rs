@@ -41,6 +41,9 @@ pub enum ToCore {
     UtteranceAudio { pcm16: String, wake: bool },
     /// Monsieur coupe la parole à Alfred (le client a déjà vidé son haut-parleur).
     Interrupt,
+    /// Conversation ouverte : Monsieur commence une phrase (`true`), ou elle est écartée sans être envoyée
+    /// (`false`). La conversation ne se ferme pas pendant qu'il parle ou que sa phrase est transcrite.
+    Hearing { active: bool },
     /// Voix d'Alfred encore en attente de lecture sur le client (ms).
     Playback { pending_ms: u32 },
     /// Secondes depuis la dernière action de Monsieur sur cet appareil (clavier, souris) ; `None` : inconnu.
@@ -71,6 +74,7 @@ impl ToCore {
             Self::Utterance { .. } => "utterance",
             Self::UtteranceAudio { .. } => "utterance_audio",
             Self::Interrupt => "interrupt",
+            Self::Hearing { .. } => "hearing",
             Self::Playback { .. } => "playback",
             Self::Activity { .. } => "activity",
             Self::Noisy { .. } => "noisy",

@@ -36,6 +36,15 @@ const ACK_AFTER_MS: i64 = 350;
 /// Écoute après une réponse simple ; après une question d'Alfred ou une carte de confirmation, celle du réglage
 /// (25 s par défaut).
 const SHORT_WINDOW: Duration = Duration::from_secs(7);
+/// Monsieur parle (ou sa phrase est transcrite) : la conversation ne se ferme pas, au plus ceci après le début de sa
+/// phrase (la plus longue phrase, 15 s, et sa transcription ; borne si la fin de phrase n'arrive jamais).
+const HEARING_MAX: Duration = Duration::from_secs(20);
+
+/// Fin de la conversation : fenêtre d'écoute passée, Alfred muet, et Monsieur ne parle pas (19/12, 11:25:44 : fermée
+/// pendant sa phrase, 150 ms avant la fin de la transcription). `hearing` : depuis le début de sa phrase en cours.
+fn should_close(quiet: Duration, window: Duration, pending_secs: f32, hearing: Option<Duration>) -> bool {
+    quiet >= window && pending_secs <= 0.05 && !hearing.is_some_and(|h| h < HEARING_MAX)
+}
 
 /// Durée d'écoute après ce qu'Alfred vient de dire : longue s'il a posé une question (ou si une carte attend une
 /// décision, ou s'il n'a encore rien dit : Monsieur l'a appelé), courte après une réponse simple.
@@ -333,6 +342,8 @@ struct Conversation {
     tools: ToolBox,
     started: Instant,
     last_activity: Instant,
+    /// Monsieur parle depuis ceci (sa phrase n'est pas encore arrivée ni écartée).
+    hearing: Option<Instant>,
     /// Dernière alerte d'Alfred déjà rappelée à cette conversation (rang dans `Engine::recent_alerts`).
     alerts_seen: u64,
 }
@@ -394,7 +405,7 @@ impl RemoteHome {
                     _ = tick.tick() => {
                         // fenêtre d'écoute selon ce qu'Alfred vient de dire (7 s, ou 25 s après une question)
                         let window = conv.as_ref().map(|c| listen_window(self.voice.last_said(c.started).as_deref(), self.engine.confirm_visible(), self.idle));
-                        if conv.as_ref().zip(window).is_some_and(|(c, w)| c.last_activity.elapsed() >= w && self.voice.pending_secs() <= 0.05) {
+                        if conv.as_ref().zip(window).is_some_and(|(c, w)| should_close(c.last_activity.elapsed(), w, self.voice.pending_secs(), c.hearing.map(|t| t.elapsed()))) {
                             self.end(&mut conv, &mut hide_at).await;
                         }
                         if hide_at.is_some_and(|t| Instant::now() >= t) {
@@ -426,6 +437,7 @@ impl RemoteHome {
                         text
                     };
                     let Some(c) = conv.as_mut() else { continue };
+                    c.hearing = None;
                     if said.trim().is_empty() {
                         continue;
                     }
@@ -496,6 +508,13 @@ impl RemoteHome {
                     hide_at = None;
                 }
                 HomeCommand::Interrupt => self.voice.flush(),
+                HomeCommand::Hearing(on) => {
+                    // phrase écartée (autre voix, rien de transcrit) : la fenêtre n'est pas rallongée, une voix
+                    // étrangère ne garde pas la conversation ouverte
+                    if let Some(c) = conv.as_mut() {
+                        c.hearing = on.then(Instant::now);
+                    }
+                }
                 HomeCommand::Say { text, note } => {
                     if let Some(c) = conv.as_mut() {
                         c.session.note(&note).await;
@@ -668,7 +687,7 @@ impl RemoteHome {
                 if self.engine.settings.read().await.voice.open_space {
                     session.note("[Note d'Akastan] Mode open space : Monsieur est dans un bureau partagé. À voix haute, une phrase courte au plus ; le détail va sur le HUD.").await;
                 }
-                Some(Conversation { session, tools, started: Instant::now(), last_activity: Instant::now(), alerts_seen: 0 })
+                Some(Conversation { session, tools, started: Instant::now(), last_activity: Instant::now(), hearing: None, alerts_seen: 0 })
             }
             Err(e) => {
                 tracing::warn!(erreur = %e, "cerveau indisponible");
@@ -938,6 +957,8 @@ impl RemoteHome {
                         break TurnEnd::Superseded(next);
                     }
                     Some(HomeCommand::Heard { .. }) => {}
+                    // pendant le tour, Alfred tient la conversation ouverte ; la fenêtre repart à sa fin
+                    Some(HomeCommand::Hearing(_)) => {}
                     Some(other) => queue.push(other),
                 }
             }
@@ -955,6 +976,7 @@ impl RemoteHome {
             }
         }
         c.last_activity = Instant::now();
+        c.hearing = None;
         self.hud(HudCommand::Presence(Presence::Listening));
         end
     }
@@ -982,6 +1004,18 @@ mod echo_tests {
         assert_eq!(listen_window(Some("C'est prêt."), true, long), long, "carte de confirmation à l'écran");
         assert_eq!(listen_window(None, false, long), long, "appelé sans réponse encore : Monsieur va parler");
         assert_eq!(listen_window(Some("C'est fait."), false, Duration::from_secs(5)), Duration::from_secs(5), "jamais plus long que le réglage");
+    }
+
+    /// La conversation ne se ferme jamais pendant que Monsieur parle ou que sa phrase est transcrite (19/12, 11:25:44 :
+    /// fermée 150 ms avant la fin de la transcription) ; une phrase qui ne finit jamais ne la garde pas ouverte.
+    #[test]
+    fn never_closes_while_monsieur_speaks() {
+        let (w, s) = (SHORT_WINDOW, Duration::from_secs(1));
+        assert!(should_close(w, w, 0.0, None), "fenêtre passée, Alfred muet, personne ne parle");
+        assert!(!should_close(w - s, w, 0.0, None), "fenêtre pas encore passée");
+        assert!(!should_close(w, w, 0.5, None), "Alfred parle encore");
+        assert!(!should_close(w + s, w, 0.0, Some(Duration::from_millis(1300))), "phrase en cours ou en transcription");
+        assert!(should_close(w + s, w, 0.0, Some(HEARING_MAX)), "fin de phrase jamais arrivée : borne");
     }
 
     #[test]
