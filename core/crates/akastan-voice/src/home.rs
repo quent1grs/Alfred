@@ -519,6 +519,10 @@ impl Ears {
         let mut gate = BargeGate::default();
         // interruption refusée (autre voix que celle de Monsieur) : la phrase en cours est ignorée
         let mut stranger = false;
+        // interruption acceptée sur l'empreinte : la suite de la même phrase est de Monsieur. La phrase entière garde
+        // le pré-enregistrement et le chevauchement avec la voix d'Alfred, et son empreinte tombait sous le seuil (19/12,
+        // 11:25:37 : 4,96 à la coupure, 3,48 sur la phrase, ignorée)
+        let mut vouched = false;
         // parole exigée pour couper Alfred, pré-enregistrement compris
         let confirm_of = |strict: bool| ((PRE_ROLL + if strict { STRICT_BARGE_SPEECH } else { BARGE_IN_SPEECH }) * RATE as f32) as usize;
         // ⌥ Espace maintenu, et bruit ambiant continu
@@ -890,6 +894,7 @@ impl Ears {
                     }
                     barging = talking;
                     stranger = false;
+                    vouched = false;
                     // réveil d'une phrase précédente : oublié (celui du mot qui ouvre cette phrase reste)
                     if woke.is_some_and(|(t, _)| t.elapsed() > Duration::from_secs(1)) {
                         woke = None;
@@ -938,14 +943,19 @@ impl Ears {
                     }
                     let woke_now = woke.take();
                     let candidate = alfred.take().filter(|(t, _)| t.elapsed().as_secs_f32() < secs + 1.0).map(|(_, s)| s);
+                    let vouched_now = std::mem::take(&mut vouched);
                     if active || !wake_word {
                         // chaque phrase, pas seulement le mot « Alfred » : la voix d'un collègue est ignorée en silence
                         // (la conversation reste ouverte). L'empreinte tourne pendant la fin de la transcription.
                         let steps = seg.steps().to_vec();
                         let raw = voice_of(&seg, &rec).to_vec();
+                        if vouched_now {
+                            tracing::info!("voix de Monsieur : déjà vérifiée à l'interruption");
+                        }
+                        let mine = async { vouched_now || self.is_monsieur(&raw, &steps, "phrase", false).await };
                         if self.scribe.load(Relaxed) {
                             transcript.reset();
-                            if self.is_monsieur(&raw, &steps, "phrase", false).await {
+                            if mine.await {
                                 self.send(&out, Heard::Audio { pcm: rec, wake: !active }, ended, pause);
                             } else {
                                 shield.stranger(std::time::Instant::now());
@@ -953,7 +963,7 @@ impl Ears {
                             }
                             continue;
                         }
-                        let (said, mine) = tokio::join!(self.finish(&mut transcript, &rec), self.is_monsieur(&raw, &steps, "phrase", false));
+                        let (said, mine) = tokio::join!(self.finish(&mut transcript, &rec), mine);
                         if !mine {
                             shield.stranger(std::time::Instant::now());
                             tracing::info!("phrase d'une autre voix : ignorée");
@@ -1066,6 +1076,8 @@ impl Ears {
                         stranger = true;
                         shield.stranger(std::time::Instant::now());
                     } else if self.speaker.pending_secs() > 0.05 {
+                        // empreinte passée (pas seulement absente) : la suite de cette phrase n'est pas revérifiée
+                        vouched = check.is_some();
                         self.speaker.flush();
                         let _ = out.send(Heard::Interrupt);
                     }

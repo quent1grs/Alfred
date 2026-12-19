@@ -278,9 +278,6 @@ impl Core {
             };
             // minutage (genre et durée seulement) : un message qui occupe la boucle retarde tous les suivants
             let (kind, t0) = (msg.kind(), std::time::Instant::now());
-            if kind == "utterance" {
-                tracing::info!("minutage : phrase lue sur la liaison");
-            }
             let _slow = SlowGuard(kind, t0);
             match msg {
                 // validation ou geste : peut attendre une réponse de cet appareil (`mac.agir` → `ToCore::Acted`), que

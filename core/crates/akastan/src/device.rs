@@ -347,9 +347,9 @@ impl Device {
                 if transport::send(&mut send, &m).await.is_err() {
                     break;
                 }
-                // minutage (genre et durée seulement) : la phrase écrite sur la liaison ; tout envoi lent aussi
+                // minutage (genre et durée seulement) : tout envoi lent sur la liaison
                 let ms = t0.elapsed().as_millis() as u64;
-                if matches!(m, ToCore::Utterance { .. }) || ms > 50 {
+                if ms > 50 {
                     tracing::info!(genre = m.kind(), ms, "minutage : écrit sur la liaison");
                 }
             }
@@ -577,7 +577,6 @@ impl Device {
             while let Some(h) = rx.recv().await {
                 match h {
                     Heard::Utterance { text, wake } => {
-                        tracing::info!("minutage : phrase confiée à la liaison");
                         remote.send(ToCore::Utterance { text, wake });
                     }
                     Heard::Audio { pcm, wake } => {
