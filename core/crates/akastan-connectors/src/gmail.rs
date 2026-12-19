@@ -665,7 +665,7 @@ impl Connector for Gmail {
                 }
             })
             .summary(|p| format!("Ranger les pièces jointes dans Documents/{}", p["dossier"].as_str().unwrap_or("?"))),
-            ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail).", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "complet": {"type": "boolean", "description": "corps jusqu'à 1 500 caractères au lieu d'un extrait de 400"}}}), move |p: Value| {
+            ActionSpec::new("gmail.search", "Chercher des mails (syntaxe de recherche Gmail). Toujours cibler : from:, subject: ou newer_than:30d, jamais toute la boîte.", json!({"type": "object", "required": ["query"], "properties": {"query": {"type": "string"}, "complet": {"type": "boolean", "description": "corps jusqu'à 1 500 caractères au lieu d'un extrait de 400"}}}), move |p: Value| {
                 let g = a.clone();
                 async move {
                     let full = p["complet"].as_bool().unwrap_or(false);

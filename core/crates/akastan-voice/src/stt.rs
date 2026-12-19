@@ -181,6 +181,19 @@ fn trim_repeats(t: &str) -> String {
 }
 
 pub fn clean_hallucinations(t: &str) -> String {
+    let t = clean_hallucinations_lenient(t);
+    if noise_word(&t) { String::new() } else { t }
+}
+
+/// Mots seuls que la transcription sort sur du bruit (« merci », « bonne journée »…) : jetés seulement si la voix
+/// n'a pas été vérifiée ; dits par Monsieur, voix confirmée, ce sont de vraies réponses.
+pub fn noise_word(t: &str) -> bool {
+    const ALONE: [&str; 9] = ["merci", "merci beaucoup", "musique", "applaudissements", "rires", "silence", "bruit", "fin", "bonne journee"];
+    ALONE.contains(&crate::text::normalize(t).as_str())
+}
+
+/// Comme [`clean_hallucinations`], sans écarter les mots seuls ([`noise_word`]).
+pub fn clean_hallucinations_lenient(t: &str) -> String {
     // annotations : [Musique], (Applaudissements), *rires*, ♪ …
     static NOTES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| regex::Regex::new(r"\[[^\]]*\]|\([^)]*\)|\*[^*]*\*|[♪♫🎵🎶]").unwrap());
     let t = NOTES.replace_all(t, " ");
@@ -194,9 +207,7 @@ pub fn clean_hallucinations(t: &str) -> String {
         "sous titre", "amara", "merci d avoir regarde", "merci de votre attention", "abonnez vous", "n oubliez pas de vous abonner",
         "generique", "st 501", "radio canada", "a la prochaine pour une nouvelle video", "like et abonne", "cliquez sur la cloche",
     ];
-    // mots seuls qu'il sort sur du bruit
-    const ALONE: [&str; 9] = ["merci", "merci beaucoup", "musique", "applaudissements", "rires", "silence", "bruit", "fin", "bonne journee"];
-    if ANYWHERE.iter().any(|b| n.contains(b)) || ALONE.contains(&n.as_str()) || loops(&n) {
+    if ANYWHERE.iter().any(|b| n.contains(b)) || loops(&n) {
         return String::new();
     }
     t

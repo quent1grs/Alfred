@@ -229,6 +229,21 @@ fn short_reply_trusted(active: bool, shielded: bool, len: usize, steps: &[(std::
     active && !shielded && !crate::speaker::voiced_windows(len, steps, VOICED_PROB).iter().any(|w| w.len() >= crate::speaker::WINDOW_SAMPLES)
 }
 
+/// Pourquoi une phrase acceptée ne part pas au noyau : rien de transcrit, mot seul que la transcription sort sur du
+/// bruit (« merci ») alors que la voix n'est pas vérifiée, ou conversation fermée pendant la transcription. Voix
+/// vérifiée : « merci », « bonne journée » sont de vraies réponses (19/12, 13:25:59 : 2,1 s, 9,20, jetée).
+fn unsent(said: &str, verified: bool, was_active: bool, active_now: bool) -> Option<&'static str> {
+    if said.trim().is_empty() {
+        Some("transcription_vide")
+    } else if !verified && crate::stt::noise_word(said) {
+        Some("filtree")
+    } else if was_active && !active_now {
+        Some("session_fermee")
+    } else {
+        None
+    }
+}
+
 /// Écoute de l'appareil (voie rapide, temps réel) : micro → annulation de l'écho du Mac → détection de voix → fin
 /// de parole (Smart Turn, toutes les 160 ms pendant une pause) → réveil par fusion de la voix et du mot « Alfred »
 /// ([`crate::fusion`]) → transcription en un seul passage (Parakeet TDT v3, [`crate::transcript`]). Seul le
@@ -640,6 +655,10 @@ impl Ears {
             if active != was_active {
                 // fin de conversation : le son du Mac est rendu dès que le son discret du départ a fini de sortir
                 crate::audio::echo_release(!active);
+                if active {
+                    // réveil accordé : un refus de justesse juste avant était sa voix (bouclier en veille)
+                    shield.monsieur(std::time::Instant::now());
+                }
                 was_active = active;
             }
             if (talking || active) != want_voice {
@@ -975,10 +994,20 @@ impl Ears {
                         } else if short {
                             tracing::info!(parole_s = format!("{secs:.1}"), "voix de Monsieur : réponse courte en conversation, empreinte non exigée");
                         }
-                        let mine = async { vouched_now || short || self.is_monsieur(&raw, &steps, "phrase", false).await };
+                        // (acceptée, voix vérifiée par l'empreinte ou à l'interruption)
+                        let mine = async {
+                            if vouched_now {
+                                (true, true)
+                            } else if short {
+                                (true, false)
+                            } else {
+                                let ok = self.is_monsieur(&raw, &steps, "phrase", false).await;
+                                (ok, ok)
+                            }
+                        };
                         if self.scribe.load(Relaxed) {
                             transcript.reset();
-                            if mine.await {
+                            if mine.await.0 {
                                 self.send(&out, Heard::Audio { pcm: rec, wake: !active }, ended, pause);
                             } else {
                                 shield.stranger(std::time::Instant::now());
@@ -987,17 +1016,23 @@ impl Ears {
                             }
                             continue;
                         }
-                        let (said, mine) = tokio::join!(self.finish(&mut transcript, &rec), mine);
+                        let (said, (mine, verified)) = tokio::join!(self.finish(&mut transcript, &rec), mine);
                         if !mine {
                             shield.stranger(std::time::Instant::now());
                             let _ = out.send(Heard::Hearing { active: false });
                             tracing::info!("phrase d'une autre voix : ignorée");
                             continue;
                         }
-                        if said.trim().is_empty() {
-                            let _ = out.send(Heard::Hearing { active: false });
-                        } else {
-                            self.send(&out, Heard::Utterance { text: said, wake: !active }, ended, pause);
+                        if verified {
+                            shield.monsieur(std::time::Instant::now());
+                        }
+                        match unsent(&said, verified, active, *conversation.borrow()) {
+                            Some(cause) => {
+                                let _ = out.send(Heard::Hearing { active: false });
+                                // durée seulement, jamais ce qui a été dit
+                                tracing::info!(cause, parole_s = format!("{secs:.1}"), verifiee = verified, "phrase de Monsieur non envoyée");
+                            }
+                            None => self.send(&out, Heard::Utterance { text: said, wake: !active }, ended, pause),
                         }
                         continue;
                     }
@@ -1130,6 +1165,30 @@ mod barge_tests {
         assert!(!short_reply_trusted(true, true, short, &voiced(short)), "open space : toujours vérifié");
         let long = (RATE as f32 * 1.6) as usize;
         assert!(!short_reply_trusted(true, false, long, &voiced(long)), "fenêtre entière disponible : vérifiée");
+    }
+
+    /// 19/12, 13:25 : « Alfred » refusé de justesse (4,44) puis accordé ; la réponse de 0,7 s qui suit passe sans
+    /// empreinte (le refus ne laisse plus le bouclier allumé).
+    #[test]
+    fn short_reply_after_a_near_miss_wake_passes() {
+        let t0 = std::time::Instant::now();
+        let mut shield = crate::shield::Shield::default();
+        shield.stranger(t0);
+        shield.monsieur(t0 + Duration::from_millis(600)); // conversation ouverte
+        let mode = shield.mode(false, t0 + Duration::from_secs(51));
+        let short = (RATE as f32 * 0.7) as usize;
+        assert!(short_reply_trusted(true, mode.on(), short, &[(0..short, 0.95)]));
+    }
+
+    /// Phrase acceptée non envoyée : toujours une cause ; « merci » dit par Monsieur, voix vérifiée, part.
+    #[test]
+    fn unsent_phrases_have_a_cause() {
+        assert_eq!(unsent("  ", true, true, true), Some("transcription_vide"));
+        assert_eq!(unsent("Merci beaucoup.", false, true, true), Some("filtree"));
+        assert_eq!(unsent("Merci beaucoup.", true, true, true), None);
+        assert_eq!(unsent("Bonne journée", true, true, true), None);
+        assert_eq!(unsent("et demain ?", false, true, true), None);
+        assert_eq!(unsent("et demain ?", true, true, false), Some("session_fermee"));
     }
 
     /// Reste d'écho d'une vidéo (0,0015 RMS) : jamais de la parole ; la voix de Monsieur après annulation (0,006) :

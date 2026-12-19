@@ -62,6 +62,8 @@ impl Incremental {
     }
 
     /// Fin de la phrase : attend le morceau en cours, décode le reste, et rend la phrase entière (nettoyée).
+    /// Texte de la phrase, nettoyé sans écarter les mots seuls (« merci ») : à l'appelant de le faire si la voix
+    /// n'est pas vérifiée ([`crate::stt::noise_word`]).
     pub async fn finish(&mut self, engine: &Engine, phrase: &[f32]) -> String {
         if let Some(t) = self.pending.take() {
             self.done.push(t.await.unwrap_or_default());
@@ -75,7 +77,7 @@ impl Incremental {
         let joined = self.done.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ");
         self.done.clear();
         self.committed = 0;
-        crate::stt::clean_hallucinations(&joined)
+        crate::stt::clean_hallucinations_lenient(&joined)
     }
 }
 

@@ -139,13 +139,14 @@ impl Engine {
     /// Situation du moment, pour le cerveau à l'ouverture d'une conversation : météo, agenda proche, tâches,
     /// alertes en cours, mails non lus (nombre seulement). Rend aussi `true` si elle contient du texte venu de
     /// l'extérieur (titres de rendez-vous ou d'alertes) : la conversation part alors « contaminée ».
-    /// Données en cache seulement, sauf la météo (bornée à 1,5 s).
+    /// Données en cache seulement, météo comprise.
     pub async fn moment(&self) -> (String, bool) {
         // toutes les sources en même temps, chacune bornée : la plus lente ne retarde plus l'ouverture que de
         // `MOMENT_SOURCE_LIMIT` (en série, leurs délais s'additionnaient)
         let weather = async {
             match &self.weather {
-                Some(w) => timed("meteo", tokio::time::timeout(MOMENT_SOURCE_LIMIT, w.forecast(0))).await.ok().and_then(Result::ok),
+                // jamais le réseau au réveil : dernière prévision relevée (toutes les 20 min, voir `spawn_background`)
+                Some(w) => timed("meteo", w.forecast_cached()).await,
                 None => None,
             }
         };

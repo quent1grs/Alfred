@@ -23,6 +23,15 @@ impl Engine {
                 tokio::time::sleep(Duration::from_secs(24 * 3600)).await;
             }
         });
+        // météo relevée d'avance toutes les 20 min : la situation du moment ne l'attend jamais au réveil
+        if let Some(w) = self.weather.clone() {
+            self.tasks.spawn(async move {
+                loop {
+                    let _ = w.forecast(0).await;
+                    tokio::time::sleep(Duration::from_secs(20 * 60)).await;
+                }
+            });
+        }
         // session prête d'avance (si le réglage est actif) : renouvelée toutes les 10 minutes au besoin
         let me = self.clone();
         self.tasks.spawn(async move {

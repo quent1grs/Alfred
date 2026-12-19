@@ -164,46 +164,87 @@ impl Weather {
 
     /// Prévision d'un jour (0 = aujourd'hui … 6), résumée pour être dite et montrée.
     pub async fn forecast(&self, day: i64) -> Result<Value> {
-        let day = day.clamp(0, 6) as usize;
         let d = self.raw().await?;
         let name = self.geocode().await?.2;
-        let daily = &d["daily"];
-        let target = daily["time"][day].as_str().unwrap_or_default().to_string();
-        let hours: Vec<usize> = d["hourly"]["time"]
-            .as_array()
-            .map(|a| a.iter().enumerate().filter(|(_, t)| t.as_str().is_some_and(|t| t.starts_with(&target))).map(|(i, _)| i).collect())
-            .unwrap_or_default();
-        let hourly_temp: Vec<f64> = hours.iter().filter_map(|&i| d["hourly"]["temperature_2m"][i].as_f64()).collect();
-        let periods: Vec<Value> = [("matin", 7..12), ("après-midi", 12..18), ("soirée", 18..23)]
-            .into_iter()
-            .filter_map(|(label, range)| {
-                let idx: Vec<usize> = hours.iter().copied().filter(|&i| range.contains(&(i % 24))).collect();
-                if idx.is_empty() {
-                    return None;
-                }
-                let rain = idx.iter().filter_map(|&i| d["hourly"]["precipitation_probability"][i].as_i64()).max().unwrap_or(0);
-                let code = idx.iter().filter_map(|&i| d["hourly"]["weather_code"][i].as_i64()).max().unwrap_or(-1);
-                Some(json!({"periode": label, "pluie_max_pct": rain, "temps": wmo(code)}))
-            })
-            .collect();
-        Ok(json!({
-            "ville": name,
-            "date": target,
-            "temps": wmo(daily["weather_code"][day].as_i64().unwrap_or(-1)),
-            "min_c": daily["temperature_2m_min"][day].as_f64().map(|x| x.round() + 0.0),
-            "max_c": daily["temperature_2m_max"][day].as_f64().map(|x| x.round() + 0.0),
-            "pluie_mm": daily["precipitation_sum"][day].as_f64().map(|x| (x * 10.0).round() / 10.0),
-            "pluie_proba_max_pct": daily["precipitation_probability_max"][day],
-            "vent_max_kmh": daily["wind_speed_10m_max"][day].as_f64().map(f64::round),
-            "periodes": periods,
-            "temperatures_horaires": hourly_temp.iter().step_by(2).skip(3).take(9).map(|t| t.round()).collect::<Vec<_>>(),
-        }))
+        Ok(summarize(&d, &name, day))
     }
+
+    /// Prévision du jour sans jamais attendre le réseau (situation du moment, au réveil) : la dernière relevée si
+    /// elle date de moins de 3 h et du même jour, sinon rien. Absente ou vieillie : relevée en arrière-plan.
+    pub async fn forecast_cached(self: &Arc<Self>) -> Option<Value> {
+        let cached = self.cache.lock().await.clone();
+        let name = self.geo.lock().await.as_ref().map(|g| g.2.clone());
+        let now = Utc::now();
+        if cached.as_ref().is_none_or(|(at, _)| now - *at >= Duration::minutes(30)) {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let _ = me.raw().await;
+            });
+        }
+        let (at, d) = cached?;
+        let today = now.with_timezone(&self.tz).date_naive();
+        (now - at < Duration::hours(3) && at.with_timezone(&self.tz).date_naive() == today).then(|| summarize(&d, &name.unwrap_or_else(|| self.city.clone()), 0))
+    }
+}
+
+/// Résumé d'un jour (0 = aujourd'hui … 6) de la prévision brute d'Open-Meteo.
+fn summarize(d: &Value, name: &str, day: i64) -> Value {
+    let day = day.clamp(0, 6) as usize;
+    let daily = &d["daily"];
+    let target = daily["time"][day].as_str().unwrap_or_default().to_string();
+    let hours: Vec<usize> = d["hourly"]["time"]
+        .as_array()
+        .map(|a| a.iter().enumerate().filter(|(_, t)| t.as_str().is_some_and(|t| t.starts_with(&target))).map(|(i, _)| i).collect())
+        .unwrap_or_default();
+    let hourly_temp: Vec<f64> = hours.iter().filter_map(|&i| d["hourly"]["temperature_2m"][i].as_f64()).collect();
+    let periods: Vec<Value> = [("matin", 7..12), ("après-midi", 12..18), ("soirée", 18..23)]
+        .into_iter()
+        .filter_map(|(label, range)| {
+            let idx: Vec<usize> = hours.iter().copied().filter(|&i| range.contains(&(i % 24))).collect();
+            if idx.is_empty() {
+                return None;
+            }
+            let rain = idx.iter().filter_map(|&i| d["hourly"]["precipitation_probability"][i].as_i64()).max().unwrap_or(0);
+            let code = idx.iter().filter_map(|&i| d["hourly"]["weather_code"][i].as_i64()).max().unwrap_or(-1);
+            Some(json!({"periode": label, "pluie_max_pct": rain, "temps": wmo(code)}))
+        })
+        .collect();
+    json!({
+        "ville": name,
+        "date": target,
+        "temps": wmo(daily["weather_code"][day].as_i64().unwrap_or(-1)),
+        "min_c": daily["temperature_2m_min"][day].as_f64().map(|x| x.round() + 0.0),
+        "max_c": daily["temperature_2m_max"][day].as_f64().map(|x| x.round() + 0.0),
+        "pluie_mm": daily["precipitation_sum"][day].as_f64().map(|x| (x * 10.0).round() / 10.0),
+        "pluie_proba_max_pct": daily["precipitation_probability_max"][day],
+        "vent_max_kmh": daily["wind_speed_10m_max"][day].as_f64().map(f64::round),
+        "periodes": periods,
+        "temperatures_horaires": hourly_temp.iter().step_by(2).skip(3).take(9).map(|t| t.round()).collect::<Vec<_>>(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Au réveil : la prévision relevée d'avance, sans attendre le réseau ; trop vieille ou d'un autre jour : rien
+    /// (la relève part en arrière-plan).
+    #[tokio::test]
+    async fn cached_forecast_never_waits() {
+        let tz: Tz = "Europe/Paris".parse().unwrap();
+        let w = Weather::new(reqwest::Client::new(), "Lyon", tz);
+        *w.geo.lock().await = Some((45.76, 4.84, "Lyon".into()));
+        let t = std::time::Instant::now();
+        assert!(w.forecast_cached().await.is_none(), "rien en cache");
+        let today = Utc::now().with_timezone(&tz).date_naive().to_string();
+        let raw = json!({"daily": {"time": [today], "weather_code": [0], "temperature_2m_min": [3.2], "temperature_2m_max": [9.6]}, "hourly": {"time": []}});
+        *w.cache.lock().await = Some((Utc::now() - Duration::minutes(10), raw.clone()));
+        let v = w.forecast_cached().await.expect("prévision du jour en cache");
+        assert_eq!((v["ville"].as_str(), v["max_c"].as_f64(), v["temps"].as_str()), (Some("Lyon"), Some(10.0), Some("ciel dégagé")));
+        assert!(t.elapsed() < std::time::Duration::from_millis(50), "{:?}", t.elapsed());
+        *w.cache.lock().await = Some((Utc::now() - Duration::hours(4), raw));
+        assert!(w.forecast_cached().await.is_none(), "trop vieille");
+    }
     #[test]
     fn codes() {
         assert_eq!(wmo(0), "ciel dégagé");

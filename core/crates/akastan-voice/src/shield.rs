@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 pub const BABBLE_DBA: f32 = 52.0;
 /// Voix étrangères (phrases ou « Alfred » refusés par l'empreinte) prises en compte sur cette durée.
 const STRANGER_WINDOW: Duration = Duration::from_secs(120);
+/// Refus d'empreinte repris quand la voix de Monsieur est confirmée juste après (sa propre voix, de peu sous le
+/// seuil : 19/12, 13:25:05, 4,44 pour 4,50, puis réveil accordé à 6,68 une demi-seconde plus tard).
+pub const RECANT: Duration = Duration::from_secs(15);
 /// Maintien après la dernière raison d'être allumé.
 pub const HOLD: Duration = Duration::from_secs(180);
 
@@ -67,6 +70,15 @@ impl Shield {
         self.last_stranger = Some(now);
     }
 
+    /// La voix de Monsieur vient d'être confirmée (réveil accordé, phrase vérifiée) : les refus des [`RECANT`]
+    /// dernières secondes étaient sans doute lui, ils n'allument plus le bouclier.
+    pub fn monsieur(&mut self, now: Instant) {
+        self.strangers.retain(|t| now.duration_since(*t) > RECANT);
+        if self.last_stranger.is_some_and(|t| now.duration_since(t) <= RECANT) {
+            self.last_stranger = self.strangers.back().copied();
+        }
+    }
+
     /// Le mode du moment ; `forced` : réglage open space.
     pub fn mode(&mut self, forced: bool, now: Instant) -> Mode {
         while self.strangers.front().is_some_and(|t| now.duration_since(*t) > STRANGER_WINDOW) {
@@ -103,6 +115,20 @@ mod tests {
         s.noise(40.0, t0 + Duration::from_secs(20));
         assert!(s.mode(false, t0 + Duration::from_secs(150)).on());
         assert_eq!(s.mode(false, t0 + Duration::from_secs(10) + HOLD + Duration::from_secs(1)), Mode::Standby);
+    }
+
+    /// Refus de justesse puis réveil accordé dans la foulée : c'était Monsieur, le bouclier reste en veille ; une
+    /// vraie voix étrangère plus ancienne compte toujours.
+    #[test]
+    fn monsieur_confirmed_right_after_recants_the_refusal() {
+        let t0 = Instant::now();
+        let mut s = Shield::default();
+        s.stranger(t0);
+        s.monsieur(t0 + Duration::from_millis(600));
+        assert_eq!(s.mode(false, t0 + Duration::from_secs(50)), Mode::Standby);
+        s.stranger(t0 + Duration::from_secs(60));
+        s.monsieur(t0 + Duration::from_secs(90));
+        assert_eq!(s.mode(false, t0 + Duration::from_secs(91)), Mode::AutoStranger, "voix étrangère d'il y a 30 s : gardée");
     }
 
     #[test]
