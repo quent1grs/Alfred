@@ -6,12 +6,14 @@
 //! aucun autre programme ne peut s'y brancher utilement. Aucun port réseau n'est ouvert.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use interprocess::local_socket::tokio::{Stream, prelude::*};
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ListenerOptions, Name};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::tools::ToolBox;
 use crate::{Error, Result};
@@ -24,6 +26,8 @@ pub struct BridgeServer {
     pub token: String,
     task: JoinHandle<()>,
     _dir: Option<tempfile::TempDir>,
+    /// Arrêt des outils en cours (tour annulé) ; remplacé après chaque arrêt.
+    stop: Arc<std::sync::Mutex<CancellationToken>>,
 }
 
 impl Drop for BridgeServer {
@@ -66,21 +70,32 @@ impl BridgeServer {
             .create_tokio()
             .map_err(|e| Error::Bridge(e.to_string()))?;
         let expected = token.clone();
+        let stop: Arc<std::sync::Mutex<CancellationToken>> = Arc::default();
+        let stops = stop.clone();
         let task = tokio::spawn(async move {
             while let Ok(conn) = listener.accept().await {
-                let (tools, expected) = (tools.clone(), expected.clone());
+                let (tools, expected, stops) = (tools.clone(), expected.clone(), stops.clone());
                 tokio::spawn(async move {
-                    if let Err(e) = serve(conn, tools, &expected).await {
+                    if let Err(e) = serve(conn, tools, &expected, stops).await {
                         tracing::debug!(erreur = %e, "connexion du pont fermée");
                     }
                 });
             }
         });
-        Ok(Self { address, token, task, _dir: dir })
+        Ok(Self { address, token, task, _dir: dir, stop })
+    }
+
+    /// Tour annulé (Monsieur a repris la parole) : les outils en cours s'arrêtent sur-le-champ et rendent une erreur
+    /// à `claude` (19/12, 12:44 : une recherche Gmail continuait 34 s après le tour et bloquait la suivante). Les
+    /// demandes suivantes ne sont pas touchées.
+    pub fn cancel_running(&self) {
+        let mut s = self.stop.lock().unwrap_or_else(|e| e.into_inner());
+        s.cancel();
+        *s = CancellationToken::new();
     }
 }
 
-async fn serve(conn: Stream, tools: ToolBox, expected: &str) -> std::io::Result<()> {
+async fn serve(conn: Stream, tools: ToolBox, expected: &str, stops: Arc<std::sync::Mutex<CancellationToken>>) -> std::io::Result<()> {
     let (rx, tx) = tokio::io::split(conn);
     let mut lines = BufReader::new(rx).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
@@ -97,6 +112,7 @@ async fn serve(conn: Stream, tools: ToolBox, expected: &str) -> std::io::Result<
     while let Some(line) = lines.next_line().await? {
         let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
         let (tools, tx, writes) = (tools.clone(), tx.clone(), writes.clone());
+        let stop = stops.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let name = req["name"].as_str().unwrap_or_default().to_string();
         // pris ici, avant la tâche : l'ordre des écritures est celui des demandes
         let turn = match req["method"].as_str() {
@@ -109,7 +125,11 @@ async fn serve(conn: Stream, tools: ToolBox, expected: &str) -> std::io::Result<
                     let ro = tools.is_read_only(&t.name);
                     json!({"name": t.name, "description": t.description, "inputSchema": t.parameters, "annotations": {"readOnlyHint": ro}})
                 }).collect::<Vec<_>>()),
-                Some("call") => tools.call(&name, req["args"].clone()).await,
+                // tour annulé : l'outil est abandonné (sa connexion, son verrou lâchés), `claude` reçoit une erreur
+                Some("call") => tokio::select! {
+                    r = tools.call(&name, req["args"].clone()) => r,
+                    _ = stop.cancelled() => json!({"erreur": "outil arrêté : Monsieur a repris la parole"}),
+                },
                 _ => json!({"erreur": "méthode inconnue"}),
             };
             drop(turn);
@@ -227,6 +247,26 @@ mod tests {
     }
 
     /// Deux lectures de 150 ms demandées ensemble : deux réponses en ~150 ms ; la liste déclare `readOnlyHint`.
+    #[tokio::test]
+    async fn cancelled_turn_stops_running_tools() {
+        let tb = ToolBox::new(vec![Tool::new("gmail", "", json!({"type": "object"}), |_, _| async {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            json!({"ok": true})
+        })
+        .read_only()]);
+        let server = BridgeServer::start(tb).unwrap();
+        let conn = Stream::connect(name_of(&server.address).unwrap()).await.unwrap();
+        let (rx, mut tx) = tokio::io::split(conn);
+        let mut lines = BufReader::new(rx).lines();
+        tx.write_all(format!("{}\n{}\n", json!({"token": server.token}), json!({"id": 1, "method": "call", "name": "gmail", "args": {}})).as_bytes()).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let t = std::time::Instant::now();
+        server.cancel_running();
+        let r: Value = serde_json::from_str(&tokio::time::timeout(std::time::Duration::from_secs(1), lines.next_line()).await.expect("outil arrêté").unwrap().unwrap()).unwrap();
+        assert_eq!(r["id"], 1);
+        assert!(r["result"]["erreur"].is_string() && t.elapsed() < std::time::Duration::from_millis(200));
+    }
+
     #[tokio::test]
     async fn reads_are_served_together() {
         let slow = |n: &str| Tool::new(n, "", json!({"type": "object"}), |_, _| async {

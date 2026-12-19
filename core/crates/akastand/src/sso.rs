@@ -259,6 +259,34 @@ impl akastan_connectors::google::AccessToken for VaultToken {
 
 #[cfg(test)]
 mod tests {
+    /// Essai réel, jamais en CI : recherches accentuées sur la vraie boîte du profil principal, par la voie
+    /// d'Alfred (littéral UTF-8, plafond de 9 s). Seuls le nombre de mails et la durée sont affichés.
+    /// `cargo test -p akastand live_gmail -- --ignored --nocapture`
+    #[tokio::test]
+    #[ignore]
+    async fn live_gmail_accented_search() {
+        use akastan_connectors::gmail::{Auth, Gmail, Lane};
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = tracing_subscriber::fmt().with_target(false).try_init();
+        let layout = akastan_core::profiles::Layout::system().unwrap();
+        let vault = akastan_core::secrets::Vault::for_profile(&layout, akastan_core::profiles::MAIN).unwrap();
+        let settings = akastan_core::settings::Settings::load(&layout.settings_path(akastan_core::profiles::MAIN)).unwrap();
+        // comme le moteur : le compte Google relié dont les mails sont suivis, sinon le mot de passe d'application
+        let g = match settings.mail.google_accounts.iter().find(|a| a.mail && vault.get(&akastan_core::secrets::google_key(&a.email)).is_some()) {
+            Some(a) => {
+                let token = std::sync::Arc::new(VaultToken { vault: vault.clone(), key: akastan_core::secrets::google_key(&a.email), core_dir: layout.core_dir(), lock: Default::default() });
+                Gmail::with_auth(&a.email, Auth::Google(token), vec![])
+            }
+            None => Gmail::new(&settings.mail.gmail_address, vault.get(akastan_core::secrets::names::GMAIL_APP_PASSWORD).expect("aucune boîte Gmail reliée"), vec![]),
+        };
+        for q in ["Hélène", "café", "réunion newer_than:30d", "from:me facture", "Hélène"] {
+            let t = std::time::Instant::now();
+            let r = g.search_on(Lane::Interactive, q, 10, true).await;
+            println!("{q:?} → {} en {} ms", r.as_ref().map(|m| format!("{} mails", m.len())).unwrap_or_else(|e| e.to_string()), t.elapsed().as_millis());
+            assert!(r.is_ok(), "{q} : {r:?}");
+        }
+    }
+
     use super::*;
 
     #[test]

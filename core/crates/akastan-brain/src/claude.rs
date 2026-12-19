@@ -28,7 +28,7 @@ pub struct ClaudeSession {
     child: Child,
     stdin: ChildStdin,
     stdout: Lines<BufReader<ChildStdout>>,
-    _bridge: Option<BridgeServer>,
+    bridge: Option<BridgeServer>,
     /// Délais du tour ([`TURN_LIMIT`], [`STOP_GRACE`]) ; plus courts dans les tests.
     limits: (std::time::Duration, std::time::Duration),
     _dir: tempfile::TempDir,
@@ -124,7 +124,7 @@ impl ClaudeSession {
     fn with_child(mut child: Child, bridge: Option<BridgeServer>, dir: tempfile::TempDir, tools: ToolBox) -> Result<Self> {
         let stdin = child.stdin.take().ok_or_else(|| Error::Provider("stdin".into()))?;
         let stdout = BufReader::new(child.stdout.take().ok_or_else(|| Error::Provider("stdout".into()))?).lines();
-        Ok(Self { child, stdin, stdout, _bridge: bridge, limits: (TURN_LIMIT, STOP_GRACE), _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
+        Ok(Self { child, stdin, stdout, bridge, limits: (TURN_LIMIT, STOP_GRACE), _dir: dir, next_request: 0, notes: Vec::new(), tools, last_total_usd: 0.0, usage: crate::Usage::default() })
     }
 
     /// `claude` ne répond plus : arrêté (la session est perdue, la suivante en rouvre une).
@@ -167,6 +167,10 @@ impl Session for ClaudeSession {
             let line = tokio::select! {
                 _ = cancel.cancelled(), if !interrupted => {
                     interrupted = true;
+                    // outils en cours (recherche Gmail…) : arrêtés tout de suite, ils ne bloquent pas le tour suivant
+                    if let Some(b) = &self.bridge {
+                        b.cancel_running();
+                    }
                     self.interrupt().await;
                     deadline = deadline.min(tokio::time::Instant::now() + grace);
                     continue;

@@ -31,6 +31,20 @@ const SLOW_CALL: Duration = Duration::from_secs(1);
 const KEEP_IDLE: Duration = Duration::from_secs(10 * 60);
 /// Sélection du dossier sur une connexion gardée : au-delà, elle est tenue pour morte et rouverte.
 const REUSE_CHECK: Duration = Duration::from_secs(5);
+/// Une demande d'Alfred (Monsieur attend, à voix haute) est abandonnée au-delà : connexion jetée, voie libérée
+/// (19/12, 12:44 : une recherche de 50 s).
+const INTERACTIVE_LIMIT: Duration = Duration::from_secs(9);
+const TOO_SLOW: &str = "Gmail met trop de temps à répondre";
+
+/// Travail sur une voie, borné à `limit` : au-delà, il est abandonné. Ce qu'il tenait (verrou de la voie, connexion
+/// sortie de sa case) est lâché sur-le-champ : la connexion n'est jamais rendue (flux IMAP dans un état inconnu), et
+/// la demande suivante en ouvre une neuve. Une annulation (tour interrompu) fait de même.
+async fn bounded<T>(limit: Option<Duration>, work: impl std::future::Future<Output = Result<T>>) -> Result<T> {
+    match limit {
+        Some(l) => tokio::time::timeout(l, work).await.unwrap_or_else(|_| Err(Error::Remote(format!("{TOO_SLOW} ({} s)", l.as_secs())))),
+        None => work.await,
+    }
+}
 /// En-têtes du relevé des personnes ; `LIST-ID` et `LIST-UNSUBSCRIBE` signalent un envoi de masse.
 const PEOPLE_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO DATE LIST-ID LIST-UNSUBSCRIBE)]";
 
@@ -288,7 +302,8 @@ impl Gmail {
 
     /// Exécute `f` sur « Tous les messages », sur la connexion gardée de la voie (sélection refaite à chaque appel :
     /// la boîte vue est toujours à jour) ; une connexion fermée par le serveur est rouverte sans erreur. Au-delà de
-    /// [`SLOW_CALL`], la durée de chaque étape est notée.
+    /// [`SLOW_CALL`], la durée de chaque étape est notée. Abandonné en cours (délai, tour annulé), la connexion est
+    /// jetée et la voie libérée (voir [`bounded`]).
     async fn with<T, F>(&self, lane: Lane, readonly: bool, f: F) -> Result<T>
     where
         F: for<'a> FnOnce(&'a mut Imap) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>,
@@ -345,15 +360,24 @@ impl Gmail {
     }
 
     /// Mails de la recherche Gmail `query` (les `limit` plus récents), avec la partie `body` (`BODY.PEEK[…]`).
+    /// Au-delà de [`SLOW_CALL`], note la durée de la recherche et de la lecture, le nombre de mails correspondants et
+    /// celui des mails lus (une recherche trop large se voit tout de suite) ; jamais la recherche elle-même.
     async fn fetch_matching(c: &mut Imap, query: &str, limit: usize, body: &str) -> Result<Vec<Mail>> {
-        let uids = c.uid_search(&format!("X-GM-RAW {}", quote(query)?)).await?;
-        let uids: Vec<String> = uids.iter().rev().take(limit).map(u32::to_string).collect();
+        let t0 = std::time::Instant::now();
+        let all = c.uid_search_raw(query).await?;
+        let searched = t0.elapsed();
+        let uids: Vec<String> = all.iter().rev().take(limit).map(u32::to_string).collect();
         if uids.is_empty() {
             return Ok(vec![]);
         }
+        let t1 = std::time::Instant::now();
         let resp = c.command(&format!("UID FETCH {} (UID X-GM-MSGID X-GM-THRID X-GM-LABELS {body})", uids.join(","))).await?;
         let mut out: Vec<Mail> = resp.iter().filter(|u| u.line.contains("FETCH")).filter_map(|u| parse_fetch(&u.line, &fetched_message(u)?)).collect();
         out.sort_by_key(|m| std::cmp::Reverse(m.uid.parse::<u64>().unwrap_or(0)));
+        if t0.elapsed() > SLOW_CALL {
+            let ms = |d: Duration| d.as_millis() as u64;
+            tracing::info!(recherche_ms = ms(searched), lecture_ms = ms(t1.elapsed()), correspondances = all.len(), lus = out.len(), "Gmail : recherche lente");
+        }
         Ok(out)
     }
 
@@ -362,10 +386,18 @@ impl Gmail {
         self.search_on(Lane::Background, query, limit, false).await
     }
 
-    /// Recherche sur la voie `lane` ; `brief` : extrait seulement (voir [`Gmail::search_in`]).
+    /// Recherche sur la voie `lane` ; `brief` : extrait seulement (voir [`Gmail::search_in`]). Celle d'Alfred est
+    /// bornée à [`INTERACTIVE_LIMIT`] : Monsieur attend la réponse à voix haute.
     pub async fn search_on(&self, lane: Lane, query: &str, limit: usize, brief: bool) -> Result<Vec<Mail>> {
         let q = query.to_string();
-        self.with(lane, true, move |c| Box::pin(async move { Self::search_in(c, &q, limit, brief).await })).await
+        let bound = (lane == Lane::Interactive).then_some(INTERACTIVE_LIMIT);
+        let r = bounded(bound, self.with(lane, true, move |c| Box::pin(async move { Self::search_in(c, &q, limit, brief).await }))).await;
+        if let Err(Error::Remote(m)) = &r
+            && m.starts_with(TOO_SLOW)
+        {
+            tracing::warn!(voie = lane.label(), limite_s = INTERACTIVE_LIMIT.as_secs(), "Gmail : recherche abandonnée, connexion jetée");
+        }
+        r
     }
 
     /// Comme [`Gmail::search`], mais seulement les en-têtes nécessaires au relevé des personnes : expéditeur,
@@ -736,6 +768,37 @@ mod tests {
         drop(g);
         assert!(tokio::time::timeout(Duration::from_millis(50), lanes.take(Lane::Background)).await.is_err(), "une commande de fond à la fois");
         survey.abort();
+    }
+
+    /// Demande d'Alfred expirée ou annulée : la voie est libre aussitôt, et sa connexion n'est pas rendue (le
+    /// flux IMAP est dans un état inconnu) ; la suivante en ouvre une neuve.
+    #[tokio::test]
+    async fn abandoned_request_frees_the_lane_at_once() {
+        let lanes: Arc<Lanes<u32>> = Arc::default();
+        *lanes.take(Lane::Interactive).await.0 = Some(7); // connexion gardée
+        // comme `with` : la connexion sort de sa case pendant le travail, et n'y revient qu'en cas de succès
+        let work = |l: Arc<Lanes<u32>>| async move {
+            let (mut slot, _) = l.take(Lane::Interactive).await;
+            let conn = slot.take();
+            tokio::time::sleep(Duration::from_secs(20)).await; // Gmail muet
+            *slot = conn;
+            Ok::<(), Error>(())
+        };
+        let t = std::time::Instant::now();
+        let r = bounded(Some(Duration::from_millis(50)), work(lanes.clone())).await;
+        assert!(matches!(&r, Err(Error::Remote(m)) if m.starts_with(TOO_SLOW)), "{r:?}");
+        let (slot, waited) = tokio::time::timeout(Duration::from_millis(20), lanes.take(Lane::Interactive)).await.expect("voie libérée");
+        assert!(slot.is_none() && waited < Duration::from_millis(20) && t.elapsed() < Duration::from_millis(200), "connexion jetée, sans attendre");
+        drop(slot);
+
+        // tour annulé : la tâche est abandonnée (comme l'outil par le pont), même effet
+        *lanes.take(Lane::Interactive).await.0 = Some(8);
+        let task = tokio::spawn(bounded(None, work(lanes.clone())));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        task.abort();
+        let _ = task.await;
+        let (slot, _) = tokio::time::timeout(Duration::from_millis(20), lanes.take(Lane::Interactive)).await.expect("voie libérée après annulation");
+        assert!(slot.is_none());
     }
 
     /// Extrait : en-tête et début du texte recollés dans l'ordre du serveur, analysés comme un message entier.

@@ -42,6 +42,26 @@ pub fn quote(s: &str) -> Result<String> {
     Ok(format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\"")))
 }
 
+/// Recherche Gmail (`X-GM-RAW`), sans étiquette : entre guillemets si elle est en ASCII ; sinon en littéral UTF-8
+/// avec `CHARSET UTF-8` (une chaîne entre guillemets n'admet aucun octet hors ASCII : Gmail répondait `BAD Could not
+/// parse command` sur une recherche accentuée, 19/12, 12:44). Rend la ligne et, s'il y a lieu, les octets du
+/// littéral à envoyer après la continuation `+`. Jamais `ENABLE UTF8=ACCEPT` en plus : les deux ne se combinent pas.
+pub fn gm_raw_search(query: &str) -> Result<(String, Option<Vec<u8>>)> {
+    if query.contains(forbidden) {
+        return Err(Error::Imap("caractère de contrôle refusé dans une valeur IMAP".into()));
+    }
+    if query.is_ascii() {
+        return Ok((format!("UID SEARCH X-GM-RAW {}", quote(query)?), None));
+    }
+    let bytes = query.as_bytes().to_vec();
+    Ok((format!("UID SEARCH CHARSET UTF-8 X-GM-RAW {{{}}}", bytes.len()), Some(bytes)))
+}
+
+/// UIDs d'une réponse `UID SEARCH`.
+fn search_uids(resp: &[Untagged]) -> Vec<u32> {
+    resp.iter().filter_map(|u| u.line.strip_prefix("* SEARCH")).flat_map(|rest| rest.split_whitespace().filter_map(|x| x.parse::<u32>().ok())).collect()
+}
+
 /// Réponse étiquetée à une connexion (`NO …`) : vrai refus des identifiants ? Les codes passagers (serveur
 /// indisponible, limite de connexions, autre session en cours) ne le sont pas ; un `NO` sans code ou avec
 /// `AUTHENTICATIONFAILED`, `AUTHORIZATIONFAILED`, `EXPIRED`… l'est. Une erreur de transport n'a pas de `NO`.
@@ -210,13 +230,40 @@ impl Imap {
     }
 
     pub async fn uid_search(&mut self, criteria: &str) -> Result<Vec<u32>> {
-        let mut uids = Vec::new();
-        for u in self.command(&format!("UID SEARCH {criteria}")).await? {
-            if let Some(rest) = u.line.strip_prefix("* SEARCH") {
-                uids.extend(rest.split_whitespace().filter_map(|x| x.parse::<u32>().ok()));
+        Ok(search_uids(&self.command(&format!("UID SEARCH {criteria}")).await?))
+    }
+
+    /// Recherche Gmail (`X-GM-RAW`), accents compris (voir [`gm_raw_search`]).
+    pub async fn uid_search_raw(&mut self, query: &str) -> Result<Vec<u32>> {
+        let resp = match gm_raw_search(query)? {
+            (cmd, None) => self.command(&cmd).await?,
+            (cmd, Some(bytes)) => self.command_literal(&cmd, &bytes).await?,
+        };
+        Ok(search_uids(&resp))
+    }
+
+    /// Commande terminée par un littéral synchronisant : la ligne, la continuation `+` du serveur, puis les octets
+    /// (sans `LITERAL+` : la continuation est toujours attendue). Un refus à la place (`NO`, `BAD`) est rendu tel quel.
+    async fn command_literal(&mut self, cmd: &str, data: &[u8]) -> Result<Vec<Untagged>> {
+        let tag = self.next_tag();
+        let line = command_line(&tag, cmd)?;
+        self.send(line.as_bytes()).await?;
+        loop {
+            let l = self.read_line().await?;
+            if l.starts_with('+') {
+                break;
             }
+            if let Some(rest) = l.strip_prefix(tag.as_str()) {
+                return Err(Error::Imap(rest.trim_start().chars().take(200).collect()));
+            }
+            if !l.starts_with("* ") {
+                return Err(Error::Imap("continuation attendue".into()));
+            }
+            // notification du serveur (`* 12 EXISTS`…) avant la continuation : ignorée
         }
-        Ok(uids)
+        self.send(data).await?;
+        self.send(b"\r\n").await?;
+        self.collect(&tag).await
     }
 
     pub async fn append(&mut self, folder: &str, flags: &str, message: &[u8]) -> Result<()> {
@@ -288,6 +335,22 @@ mod tests {
             assert!(matches!(login_result(Err(Error::Imap(refused.into())), "refus"), Err(Error::Denied(_))), "{refused}");
         }
         assert!(login_result(Ok(()), "refus").is_ok());
+    }
+
+    /// Recherche accentuée : littéral UTF-8 avec `CHARSET UTF-8`, longueur en octets (pas en caractères) ; en ASCII,
+    /// une seule ligne entre guillemets, comme avant.
+    #[test]
+    fn accented_search_goes_as_utf8_literal() {
+        let (cmd, lit) = gm_raw_search("from:Hélène café").unwrap();
+        assert_eq!(cmd, "UID SEARCH CHARSET UTF-8 X-GM-RAW {19}");
+        assert_eq!(lit.as_deref(), Some("from:Hélène café".as_bytes()));
+        assert_eq!("from:Hélène café".len(), 19);
+        assert!(!cmd.contains("ENABLE") && command_line("A0001", &cmd).is_ok());
+        let (cmd, lit) = gm_raw_search("from:claire facture").unwrap();
+        assert_eq!((cmd.as_str(), lit), ("UID SEARCH X-GM-RAW \"from:claire facture\"", None));
+        assert!(gm_raw_search("Hélène\r\nA0002 SELECT INBOX").is_err(), "fin de ligne refusée, même en littéral");
+        let resp = [Untagged { line: "* SEARCH 4 17 230".into(), literals: vec![] }, Untagged { line: "* 3 EXISTS".into(), literals: vec![] }];
+        assert_eq!(search_uids(&resp), [4, 17, 230]);
     }
 
     /// Injection : une recherche ou un label contenant une fin de ligne ou un octet nul ne produit jamais une
