@@ -276,6 +276,12 @@ impl Core {
                 Ok(Some(m)) => m,
                 _ => break,
             };
+            // minutage (genre et durée seulement) : un message qui occupe la boucle retarde tous les suivants
+            let (kind, t0) = (msg.kind(), std::time::Instant::now());
+            if kind == "utterance" {
+                tracing::info!("minutage : phrase lue sur la liaison");
+            }
+            let _slow = SlowGuard(kind, t0);
             match msg {
                 // validation ou geste : peut attendre une réponse de cet appareil (`mac.agir` → `ToCore::Acted`), que
                 // seule cette boucle lit ; traité à part pour ne bloquer ni la réponse ni l'interruption d'Alfred
@@ -1165,6 +1171,18 @@ pub(crate) fn copy_server(layout: &Layout, from: &str, to: &str) -> Result<bool,
         changed = true;
     }
     Ok(changed)
+}
+
+/// Journalise un message de l'appareil dont le traitement dans la boucle de lecture a dépassé 50 ms.
+struct SlowGuard(&'static str, std::time::Instant);
+
+impl Drop for SlowGuard {
+    fn drop(&mut self) {
+        let ms = self.1.elapsed().as_millis() as u64;
+        if ms > 50 {
+            tracing::info!(genre = self.0, ms, "minutage : message lent dans la boucle du noyau");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -343,8 +343,14 @@ impl Device {
         self.remote.set_link(Some(tx));
         let writer = tokio::spawn(async move {
             while let Some(m) = rx.recv().await {
+                let t0 = std::time::Instant::now();
                 if transport::send(&mut send, &m).await.is_err() {
                     break;
+                }
+                // minutage (genre et durée seulement) : la phrase écrite sur la liaison ; tout envoi lent aussi
+                let ms = t0.elapsed().as_millis() as u64;
+                if matches!(m, ToCore::Utterance { .. }) || ms > 50 {
+                    tracing::info!(genre = m.kind(), ms, "minutage : écrit sur la liaison");
                 }
             }
         });
@@ -571,6 +577,7 @@ impl Device {
             while let Some(h) = rx.recv().await {
                 match h {
                     Heard::Utterance { text, wake } => {
+                        tracing::info!("minutage : phrase confiée à la liaison");
                         remote.send(ToCore::Utterance { text, wake });
                     }
                     Heard::Audio { pcm, wake } => {

@@ -61,6 +61,28 @@ pub enum ToCore {
     SystemDone { id: u64, result: Result<serde_json::Value, String> },
 }
 
+impl ToCore {
+    /// Nom du genre de message, pour les journaux (jamais son contenu).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Hello { .. } => "hello",
+            Self::Pair { .. } => "pair",
+            Self::Event(_) => "event",
+            Self::Utterance { .. } => "utterance",
+            Self::UtteranceAudio { .. } => "utterance_audio",
+            Self::Interrupt => "interrupt",
+            Self::Playback { .. } => "playback",
+            Self::Activity { .. } => "activity",
+            Self::Noisy { .. } => "noisy",
+            Self::Request { .. } => "request",
+            Self::Screen { .. } => "screen",
+            Self::Learned { .. } => "learned",
+            Self::Acted { .. } => "acted",
+            Self::SystemDone { .. } => "system_done",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum ProfileChoice {
