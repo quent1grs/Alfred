@@ -47,3 +47,7 @@ argon2 = { version = "0.6", features = ["getrandom"] }
 akastan-voice = { version = "0.2.0", path = "../akastan-voice", features = ["device-audio"] }
 # micro et caméra en usage par une autre app (conscience de l'attention), sans permission
 block2 = "0.6"
+
+[dev-dependencies]
+# horloge mise en pause dans les tests (attentes de plusieurs minutes simulées)
+tokio = { version = "1.54.1", features = ["test-util"] }

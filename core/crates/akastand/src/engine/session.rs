@@ -5,6 +5,8 @@ use super::*;
 
 /// Délai laissé à chaque source de la situation du moment (météo, agenda, bourse, mails, tâches, alertes).
 const MOMENT_SOURCE_LIMIT: Duration = Duration::from_millis(1000);
+/// Calme voulu avant de résumer les conversations finies (groupées).
+const SUMMARY_CALM: Duration = Duration::from_secs(600);
 
 pub(super) struct Warm {
     pub(super) session: Box<dyn akastan_brain::Session>,
@@ -28,9 +30,7 @@ struct Journaled {
 #[async_trait]
 impl akastan_brain::Session for Journaled {
     async fn say(&mut self, user: &str, out: mpsc::UnboundedSender<String>, cancel: tokio_util::sync::CancellationToken) -> akastan_brain::Result<()> {
-        if !user.starts_with("[Consigne d'Akastan]") {
-            let _ = self.journal.record(&self.conv, self.channel, "monsieur", user).await;
-        }
+        let prep = std::time::Instant::now();
         // le texte d'Alfred part vers la voix au fil de l'eau, et une copie est gardée pour le journal
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let t0 = std::time::Instant::now();
@@ -68,7 +68,16 @@ impl akastan_brain::Session for Journaled {
             Some(g) => Some(format!("[Écran de Monsieur — {}]\n{user}", crate::screen::guard_glance(g, &self.tools).await)),
             None => None,
         };
-        let r = self.inner.say(with_screen.as_deref().unwrap_or(user), tx, cancel).await;
+        // minutage (durées seulement) : ce qui précède l'envoi au cerveau
+        tracing::info!(ms = prep.elapsed().as_millis() as u64, ecran = with_screen.is_some(), "minutage : tour prêt, envoi au cerveau");
+        // la phrase de Monsieur s'écrit au journal pendant que le cerveau réfléchit (une écriture chiffrée de moins
+        // avant le premier mot) ; finie avant la réponse d'Alfred, l'ordre du journal ne change pas
+        let record = async {
+            if !user.starts_with("[Consigne d'Akastan]") {
+                let _ = self.journal.record(&self.conv, self.channel, "monsieur", user).await;
+            }
+        };
+        let (_, r) = tokio::join!(record, self.inner.say(with_screen.as_deref().unwrap_or(user), tx, cancel));
         let u = self.inner.take_usage();
         let tz = self.engine.settings.read().await.tz();
         let _ = akastan_core::usage::record(&self.engine.db, tz, self.channel, None, akastan_core::usage::Turn { input_tokens: u.input_tokens, output_tokens: u.output_tokens, cost_usd: u.cost_usd }).await;
@@ -335,12 +344,17 @@ impl Engine {
         (persona::knowledge(&self.blocks_with_style().await, &self.notes.prompt().await, &history, &self.journal.questions().await, &moment), external)
     }
 
-    /// Fin d'une conversation : mémoire courte tout de suite (résumé local 30 s après, transcription effacée), sans
-    /// rien dire ni afficher. Coût : un appel au modèle local par conversation.
+    /// Fin d'une conversation : mémoire courte (résumé local, transcription effacée), sans rien dire ni afficher.
+    /// Les résumés sont groupés après `SUMMARY_CALM` sans conversation : un seul réveil d'Ollama (≈ 5 Go) pour
+    /// plusieurs conversations rapprochées, jamais pendant qu'Alfred écoute.
     pub fn session_ended(self: &Arc<Self>) {
+        if self.summary_pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return; // une tâche attend déjà le calme : elle résumera aussi celle-ci
+        }
         let me = self.clone();
         self.tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_secs(30)).await;
+            me.ollama.calm.wait(SUMMARY_CALM, None).await;
+            me.summary_pending.store(false, std::sync::atomic::Ordering::SeqCst);
             let s = me.settings.read().await.clone();
             if me.ollama.ensure().await
                 && let Ok(llm) = local_llm(&s, &me.vault, Duration::from_secs(s.brain.timeout_secs.max(60)))

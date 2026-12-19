@@ -59,6 +59,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct Engine {
     /// Boucles de fond du profil (moteur et hub) : arrêtées ensemble par [`Engine::shutdown`].
     pub tasks: crate::tasks::Tasks,
+    /// Une tâche attend le calme pour résumer les conversations finies (voir `session_ended`).
+    pub summary_pending: std::sync::atomic::AtomicBool,
     pub settings: Arc<RwLock<Settings>>,
     pub vault: Vault,
     pub db: Db,
@@ -328,7 +330,11 @@ impl Engine {
             Pipeline::new(db.clone(), memory.clone(), Vigile::new(router, Some(local_model.clone())), escalation, presence.clone(), settings.clone())
                 .with_wake(Arc::new(move || {
                     let w = wake.clone();
-                    Box::pin(async move { w.ensure().await })
+                    // pas pendant une conversation vocale (5 min au plus : un mail urgent n'attend pas plus)
+                    Box::pin(async move {
+                        w.calm.wait(Duration::ZERO, Some(Duration::from_secs(300))).await;
+                        w.ensure().await
+                    })
                 })),
         );
 
@@ -383,6 +389,7 @@ impl Engine {
             latency: Mutex::new(Default::default()),
             browser,
             tasks: Default::default(),
+            summary_pending: Default::default(),
         });
         // recherche par le sens dans la mémoire : modèle local chargé en fond, vecteurs calculés sans rien bloquer
         engine.tasks.spawn(crate::embedder::indexer(engine.db.clone()));

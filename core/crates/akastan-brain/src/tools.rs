@@ -41,6 +41,9 @@ pub struct Tool {
     pub ends_conversation: bool,
     /// Résultat pseudonymisé avant d'aller vers un modèle cloud (`None` : jamais).
     pub sensitive: Option<SensitiveFn>,
+    /// Ne change rien (lecture, affichage de ce qui est lu) : peut tourner en même temps que d'autres lectures du
+    /// même tour. Une écriture, une validation ou une action sur le Mac ne l'est jamais.
+    pub read_only: bool,
 }
 
 impl Tool {
@@ -55,7 +58,13 @@ impl Tool {
             taints: false,
             ends_conversation: false,
             sensitive: None,
+            read_only: false,
         }
+    }
+    /// Lecture seule : exécutable en parallèle des autres lectures du même tour.
+    pub fn read_only(mut self) -> Self {
+        self.read_only = true;
+        self
     }
     /// Résultat toujours sensible (mails, banque, agenda).
     pub fn sensitive(self) -> Self {
@@ -142,6 +151,11 @@ impl ToolBox {
     pub fn busy_ms(&self) -> Option<i64> {
         let since = self.busy_since.load(Ordering::Relaxed);
         (since > 0).then(|| now_ms() - since)
+    }
+
+    /// L'outil existe et ne fait que lire (voir [`Tool::read_only`]).
+    pub fn is_read_only(&self, name: &str) -> bool {
+        self.tools.get(name).is_some_and(|t| t.read_only)
     }
 
     pub fn specs(&self) -> Vec<ToolSpec> {

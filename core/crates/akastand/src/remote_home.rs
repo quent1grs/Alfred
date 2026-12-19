@@ -407,6 +407,7 @@ impl RemoteHome {
             };
             match cmd {
                 HomeCommand::Heard { text, wake } => {
+                    let picked = Instant::now();
                     // Monsieur parle pendant que l'alarme sonne : il est réveillé, la sonnerie s'arrête (Alfred
                     // peut encore la reporter s'il le demande)
                     if self.engine.alarms.is_ringing().await && conv.is_some() {
@@ -470,7 +471,9 @@ impl RemoteHome {
                         }
                     }
                     // alertes récentes d'Alfred : rappelées avant chaque demande (même dans une nouvelle conversation)
+                    let t_alerts = Instant::now();
                     self.remind_alerts(c).await;
+                    tracing::info!(ms = picked.elapsed().as_millis() as u64, alertes_ms = t_alerts.elapsed().as_millis() as u64, "minutage : phrase → début du tour");
                     match self.turn(c, &said, &mut rx, &mut queue, None).await {
                         TurnEnd::Hushed => self.end(&mut conv, &mut hide_at).await,
                         // une seule réponse, à la phrase entière (ou à la nouvelle demande)
@@ -648,6 +651,7 @@ impl RemoteHome {
         self.conversation(true);
         match (self.open)().await {
             Ok((session, tools)) => {
+                self.engine.ollama.calm.conversation(true); // Ollama attend la fin (voir `ollama::Calm`)
                 // rappels et alarmes : montrés d'office seulement si l'un tombe dans les 3 heures ; sinon Alfred décide
                 let tz = self.engine.settings.read().await.tz();
                 let soon = self.engine.reminders.upcoming(&["rappel", "alarme"]).await.ok().and_then(|l| l.first().map(|x| x.due_at)).is_some_and(|d| d - chrono::Utc::now() < chrono::Duration::hours(3));
@@ -706,6 +710,7 @@ impl RemoteHome {
     async fn end(&self, conv: &mut Option<Conversation>, hide_at: &mut Option<Instant>) {
         if let Some(mut c) = conv.take() {
             c.session.close().await;
+            self.engine.ollama.calm.conversation(false);
             // mémoire courte : résumé local en arrière-plan, en silence
             self.engine.session_ended();
         }
@@ -756,7 +761,9 @@ impl RemoteHome {
         self.hud(HudCommand::Presence(Presence::Thinking));
         let cancel = CancellationToken::new();
         let (text_tx, mut text_rx) = mpsc::unbounded_channel::<String>();
+        let t_tts = Instant::now();
         let tts = if quiet.is_some() { None } else { self.tts().await };
+        tracing::info!(ms = t_tts.elapsed().as_millis() as u64, "minutage : voix prête");
         let muted = quiet.is_some();
         // en silence : les phrases d'Alfred, gardées pour la carte
         let written = Arc::new(std::sync::Mutex::new(String::new()));

@@ -53,14 +53,8 @@ pub(crate) async fn say<S: Rounds>(s: &mut S, user: &str, out: &UnboundedSender<
             return Ok(());
         }
         s.history().push(Message { tool_calls: calls.clone(), ..Message::new("assistant", text) });
-        for c in calls {
-            let args = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
-            // « Stop » : l'outil en cours est abandonné ; chaque appel reçoit quand même un résultat
-            let result = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => json!({"erreur": "interrompu par Monsieur"}),
-                r = s.tools().call(&c.name, args) => r,
-            };
+        let results = run_calls(s.tools(), &calls, cancel).await;
+        for (c, result) in calls.iter().zip(results) {
             s.history().push(Message::tool(&c.id, result.to_string()));
         }
         if cancel.is_cancelled() || s.tools().ended() {
@@ -68,6 +62,36 @@ pub(crate) async fn say<S: Rounds>(s: &mut S, user: &str, out: &UnboundedSender<
         }
     }
     Ok(())
+}
+
+/// Les appels d'un tour, résultats dans l'ordre des appels. Les lectures qui se suivent partent ensemble (agenda +
+/// météo : le temps de la plus lente, pas la somme) ; une écriture attend la fin de tout ce qui la précède et passe
+/// seule, dans son ordre. « Stop » : les outils en cours sont abandonnés, chaque appel reçoit quand même un résultat.
+pub(crate) async fn run_calls(tools: &ToolBox, calls: &[ToolCall], cancel: &CancellationToken) -> Vec<serde_json::Value> {
+    let one = |c: &ToolCall| {
+        let args = serde_json::from_str(&c.arguments).unwrap_or(json!({}));
+        let name = c.name.clone();
+        async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => json!({"erreur": "interrompu par Monsieur"}),
+                r = tools.call(&name, args) => r,
+            }
+        }
+    };
+    let mut out = Vec::with_capacity(calls.len());
+    let mut i = 0;
+    while i < calls.len() {
+        let reads = calls[i..].iter().take_while(|c| tools.is_read_only(&c.name)).count();
+        if reads > 1 {
+            out.extend(futures_util::future::join_all(calls[i..i + reads].iter().map(one)).await);
+            i += reads;
+        } else {
+            out.push(one(&calls[i]).await);
+            i += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -134,6 +158,41 @@ mod tests {
             let results = s.history.iter().filter(|m| m.role == "tool").count();
             assert_eq!((calls, results), (MAX_TOOL_ROUNDS, MAX_TOOL_ROUNDS));
         }
+    }
+
+    /// Deux lectures de 150 ms : ~150 ms ensemble ; une écriture entre deux lectures garde sa place.
+    #[tokio::test]
+    async fn reads_run_together_writes_keep_their_order() {
+        let log = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let tool = |name: &'static str, ro: bool| {
+            let log = log.clone();
+            let t = Tool::new(name, "", json!({"type": "object"}), move |_, _| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(format!("{name}+"));
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    log.lock().unwrap().push(format!("{name}-"));
+                    json!({"de": name})
+                }
+            });
+            if ro { t.read_only() } else { t }
+        };
+        let tb = ToolBox::new(vec![tool("agenda", true), tool("meteo", true), tool("ecrire", false), tool("noter", false)]);
+        let call = |n: &str| ToolCall { id: n.into(), name: n.into(), arguments: "{}".into() };
+        let cancel = CancellationToken::new();
+
+        let t = std::time::Instant::now();
+        let r = run_calls(&tb, &[call("agenda"), call("meteo")], &cancel).await;
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(260), "lectures en parallèle : {took:?}");
+        assert_eq!((r[0]["de"].as_str(), r[1]["de"].as_str()), (Some("agenda"), Some("meteo")), "résultats dans l'ordre des appels");
+
+        log.lock().unwrap().clear();
+        let t = std::time::Instant::now();
+        let r = run_calls(&tb, &[call("agenda"), call("ecrire"), call("noter"), call("meteo")], &cancel).await;
+        assert!(t.elapsed() >= Duration::from_millis(590), "rien en parallèle autour des écritures : {:?}", t.elapsed());
+        assert_eq!(log.lock().unwrap().join(" "), "agenda+ agenda- ecrire+ ecrire- noter+ noter- meteo+ meteo-");
+        assert_eq!(r.iter().map(|v| v["de"].as_str().unwrap()).collect::<Vec<_>>(), ["agenda", "ecrire", "noter", "meteo"]);
     }
 
     /// « Stop » pendant un outil de 10 s : la boucle s'arrête tout de suite, l'appel a un résultat.

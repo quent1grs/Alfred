@@ -449,7 +449,7 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
                 }
                 out
             }
-        }));
+        }).read_only());
     }
     // actions enregistrées (connecteurs, tâches, rappels)
     let has_mcp = !mcp.tools.is_empty();
@@ -519,6 +519,10 @@ pub fn toolbox(actions: ActionService, hud: UnboundedSender<HudCommand>, weather
             }
         });
         let t = if sensitive(&name) { t.sensitive() } else { t };
+        // lecture déclarée au registre : peut partir en même temps que les autres lectures du tour. Sauf le
+        // navigateur d'Alfred : « ouvrir » puis « lire » portent sur la même page, l'ordre compte
+        let parallel = actions.registry().get(&name).is_ok_and(|a| a.read_only) && !name.starts_with("navigateur.");
+        let t = if parallel { t.read_only() } else { t };
         tools.push(if taints(&name) { t.tainting() } else { t });
     }
     // outils MCP : appelés au travers de l'action générique « mcp.call » (accord de Monsieur selon l'outil)

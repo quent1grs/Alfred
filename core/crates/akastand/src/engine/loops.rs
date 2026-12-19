@@ -611,6 +611,7 @@ impl Engine {
                     let llm: Option<Box<dyn akastan_core::llm::Backend>> = match night.kind {
                         akastan_core::settings::ProviderKind::Ollama => {
                             let m = if night.id == self.settings.read().await.brain.local_provider { model.clone() } else { night.model.clone() };
+                            self.ollama.calm.wait(Duration::ZERO, Some(Duration::from_secs(600))).await;
                             if self.ollama.ensure().await { Ollama::new(&night.base_url, &m, false, Duration::from_secs(timeout)).ok().map(|o| Box::new(o) as _) } else { None }
                         }
                         akastan_core::settings::ProviderKind::OpenAi => {

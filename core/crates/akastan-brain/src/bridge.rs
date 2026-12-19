@@ -81,7 +81,7 @@ impl BridgeServer {
 }
 
 async fn serve(conn: Stream, tools: ToolBox, expected: &str) -> std::io::Result<()> {
-    let (rx, mut tx) = tokio::io::split(conn);
+    let (rx, tx) = tokio::io::split(conn);
     let mut lines = BufReader::new(rx).lines();
     let Some(first) = lines.next_line().await? else { return Ok(()) };
     let ok = serde_json::from_str::<Value>(&first).ok().and_then(|v| v["token"].as_str().map(|t| same(t, expected))).unwrap_or(false);
@@ -89,17 +89,37 @@ async fn serve(conn: Stream, tools: ToolBox, expected: &str) -> std::io::Result<
         tracing::warn!("pont MCP : jeton refusé");
         return Ok(());
     }
+    // lectures en même temps (`claude` lance ensemble les outils marqués `readOnlyHint`) ; tout le reste passe un par
+    // un, dans l'ordre d'arrivée (verrou équitable) ; chaque réponse part dès qu'elle est prête, avec son numéro
+    let tx = std::sync::Arc::new(tokio::sync::Mutex::new(tx));
+    let writes = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+    let mut running = tokio::task::JoinSet::new();
     while let Some(line) = lines.next_line().await? {
         let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
-        let result = match req["method"].as_str() {
-            Some("list") => json!(tools.specs().into_iter().map(|t| json!({"name": t.name, "description": t.description, "inputSchema": t.parameters})).collect::<Vec<_>>()),
-            Some("call") => tools.call(req["name"].as_str().unwrap_or_default(), req["args"].clone()).await,
-            _ => json!({"erreur": "méthode inconnue"}),
+        let (tools, tx, writes) = (tools.clone(), tx.clone(), writes.clone());
+        let name = req["name"].as_str().unwrap_or_default().to_string();
+        // pris ici, avant la tâche : l'ordre des écritures est celui des demandes
+        let turn = match req["method"].as_str() {
+            Some("call") if !tools.is_read_only(&name) => Some(writes.lock_owned().await),
+            _ => None,
         };
-        let mut out = serde_json::to_vec(&json!({"id": req["id"], "result": result}))?;
-        out.push(b'\n');
-        tx.write_all(&out).await?;
+        running.spawn(async move {
+            let result = match req["method"].as_str() {
+                Some("list") => json!(tools.specs().into_iter().map(|t| {
+                    let ro = tools.is_read_only(&t.name);
+                    json!({"name": t.name, "description": t.description, "inputSchema": t.parameters, "annotations": {"readOnlyHint": ro}})
+                }).collect::<Vec<_>>()),
+                Some("call") => tools.call(&name, req["args"].clone()).await,
+                _ => json!({"erreur": "méthode inconnue"}),
+            };
+            drop(turn);
+            let mut out = serde_json::to_vec(&json!({"id": req["id"], "result": result})).unwrap_or_default();
+            out.push(b'\n');
+            let _ = tx.lock().await.write_all(&out).await;
+        });
+        while running.try_join_next().is_some() {}
     }
+    while running.join_next().await.is_some() {}
     Ok(())
 }
 
@@ -112,7 +132,31 @@ pub async fn run_bridge_process(address: String) -> Result<()> {
     tx.write_all(format!("{}\n", json!({"token": token})).as_bytes()).await.map_err(|e| Error::Bridge(e.to_string()))?;
 
     let mut stdin = BufReader::new(tokio::io::stdin()).lines();
-    let mut stdout = tokio::io::stdout();
+    let stdout = std::sync::Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    // demandes relayées en attente de leur réponse : numéro interne → (identifiant JSON-RPC, méthode) ; plusieurs
+    // à la fois, les réponses dans l'ordre où Akastan les rend
+    let pending: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, (Value, bool)>>> = Default::default();
+    let replies = {
+        let (pending, stdout) = (pending.clone(), stdout.clone());
+        tokio::spawn(async move {
+            while let Ok(Some(reply)) = upstream.next_line().await {
+                let r: Value = serde_json::from_str(&reply).unwrap_or(json!({}));
+                let Some((id, list)) = r["id"].as_u64().and_then(|n| pending.lock().unwrap().remove(&n)) else { continue };
+                let result = if list {
+                    json!({"tools": r["result"]})
+                } else {
+                    let text = match &r["result"] {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    json!({"content": [{"type": "text", "text": text}], "isError": r["result"].get("erreur").is_some()})
+                };
+                if write_rpc(&stdout, id, result).await.is_err() {
+                    return;
+                }
+            }
+        })
+    };
     let mut next = 0u64;
     while let Some(line) = stdin.next_line().await.map_err(|e| Error::Bridge(e.to_string()))? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
@@ -126,35 +170,33 @@ pub async fn run_bridge_process(address: String) -> Result<()> {
             })),
             "ping" => Some(json!({})),
             "tools/list" | "tools/call" => {
+                let Some(id) = id else { continue };
                 next += 1;
                 let req = if method == "tools/list" {
                     json!({"id": next, "method": "list"})
                 } else {
                     json!({"id": next, "method": "call", "name": msg["params"]["name"], "args": msg["params"]["arguments"]})
                 };
+                pending.lock().unwrap().insert(next, (id, method == "tools/list"));
                 tx.write_all(format!("{req}\n").as_bytes()).await.map_err(|e| Error::Bridge(e.to_string()))?;
-                let reply = upstream.next_line().await.map_err(|e| Error::Bridge(e.to_string()))?.unwrap_or_default();
-                let r: Value = serde_json::from_str(&reply).unwrap_or(json!({}));
-                Some(if method == "tools/list" {
-                    json!({"tools": r["result"]})
-                } else {
-                    let text = match &r["result"] {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    json!({"content": [{"type": "text", "text": text}], "isError": r["result"].get("erreur").is_some()})
-                })
+                continue;
             }
             _ => None, // notifications : pas de réponse
         };
         if let (Some(id), Some(result)) = (id, result) {
-            let mut out = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap_or_default();
-            out.push(b'\n');
-            stdout.write_all(&out).await.map_err(|e| Error::Bridge(e.to_string()))?;
-            stdout.flush().await.map_err(|e| Error::Bridge(e.to_string()))?;
+            write_rpc(&stdout, id, result).await.map_err(|e| Error::Bridge(e.to_string()))?;
         }
     }
+    replies.abort();
     Ok(())
+}
+
+async fn write_rpc(stdout: &tokio::sync::Mutex<tokio::io::Stdout>, id: Value, result: Value) -> std::io::Result<()> {
+    let mut out = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": id, "result": result})).unwrap_or_default();
+    out.push(b'\n');
+    let mut o = stdout.lock().await;
+    o.write_all(&out).await?;
+    o.flush().await
 }
 
 /// Chemin de l'exécutable d'Akastan, pour que `claude` lance le pont.
@@ -182,5 +224,35 @@ mod tests {
         tx.write_all(format!("{}\n{}\n", json!({"token": server.token}), json!({"id": 1, "method": "call", "name": "ping", "args": {}})).as_bytes()).await.unwrap();
         let line = BufReader::new(rx).lines().next_line().await.unwrap().unwrap();
         assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["result"]["pong"], true);
+    }
+
+    /// Deux lectures de 150 ms demandées ensemble : deux réponses en ~150 ms ; la liste déclare `readOnlyHint`.
+    #[tokio::test]
+    async fn reads_are_served_together() {
+        let slow = |n: &str| Tool::new(n, "", json!({"type": "object"}), |_, _| async {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            json!({"ok": true})
+        });
+        let tb = ToolBox::new(vec![slow("agenda").read_only(), slow("meteo").read_only(), slow("ecrire")]);
+        let server = BridgeServer::start(tb).unwrap();
+        let conn = Stream::connect(name_of(&server.address).unwrap()).await.unwrap();
+        let (rx, mut tx) = tokio::io::split(conn);
+        let mut lines = BufReader::new(rx).lines();
+        tx.write_all(format!("{}\n{}\n", json!({"token": server.token}), json!({"id": 1, "method": "list"})).as_bytes()).await.unwrap();
+        let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        let hint = |n: &str| list["result"].as_array().unwrap().iter().find(|t| t["name"] == n).unwrap()["annotations"]["readOnlyHint"].clone();
+        assert_eq!((hint("agenda"), hint("ecrire")), (json!(true), json!(false)));
+
+        let t = std::time::Instant::now();
+        let calls = format!("{}\n{}\n", json!({"id": 2, "method": "call", "name": "agenda", "args": {}}), json!({"id": 3, "method": "call", "name": "meteo", "args": {}}));
+        tx.write_all(calls.as_bytes()).await.unwrap();
+        let mut ids = vec![];
+        for _ in 0..2 {
+            let r: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            ids.push(r["id"].as_u64().unwrap());
+        }
+        ids.sort();
+        assert_eq!(ids, [2, 3]);
+        assert!(t.elapsed() < std::time::Duration::from_millis(260), "en parallèle : {:?}", t.elapsed());
     }
 }

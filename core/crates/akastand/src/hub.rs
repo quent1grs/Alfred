@@ -190,6 +190,9 @@ impl Hub {
     }
 
     pub fn heard(&self, id: &str, text: String, wake: bool) {
+        // minutage (taille seulement, jamais ce qui est dit) : l'heure d'arrivée au noyau, à comparer avec celle de
+        // l'envoi par l'appareil (« fin de parole → noyau »)
+        tracing::info!(car = text.chars().count(), reveil = wake, "minutage : phrase reçue par le noyau");
         self.take_floor(id);
         let _ = self.home.send(HomeCommand::Heard { text, wake });
     }
